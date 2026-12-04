@@ -5,7 +5,7 @@
 , gn, ninja, python3, pkg-config, protobuf, flatbuffers, cxx-rs, bison, flex, gperf
 , libchrome, modp_b64, sysprop, aconfig, pdl-compiler, grpcio-compiler
 , abseil-cpp, dbus, double-conversion, fmt, glib, gtest, libevent, liblc3
-, openssl, re2, tinyxml-2, libunwind, zlib }:
+, openssl, re2, tinyxml-2, libunwind, zlib, coreutils }:
 
 let
   basever = libchrome.version;
@@ -90,6 +90,19 @@ clangStdenv.mkDerivation {
     install -Dm755 $output/release/btadapterd $out/libexec/bluetooth/btadapterd
     install -Dm755 $output/release/btmanagerd $out/libexec/bluetooth/btmanagerd
     install -Dm755 $output/release/btclient   $out/bin/btclient
+
+    # D-Bus policy and systemd units from floss/build/dpkg/floss/package.
+    # btmanagerd starts adapters via `systemctl start btadapterd@<v>_<r>`, so
+    # the template unit must keep that name. The NixOS module adds the rest.
+    pkgdir=floss/build/dpkg/floss/package
+    install -Dm644 $pkgdir/etc/dbus-1/system.d/org.chromium.bluetooth.conf \
+      $out/share/dbus-1/system.d/org.chromium.bluetooth.conf
+    for u in btmanagerd.service btadapterd@.service; do
+      install -Dm644 $pkgdir/lib/systemd/system/$u $out/lib/systemd/system/$u
+      substituteInPlace $out/lib/systemd/system/$u \
+        --replace-fail /usr/libexec/bluetooth $out/libexec/bluetooth \
+        --replace-quiet /usr/bin/rm ${coreutils}/bin/rm
+    done
     runHook postInstall
   '';
 

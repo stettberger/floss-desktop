@@ -57,7 +57,8 @@ Plan: **Shim für die Steuerebene + PipeWire-Plugin für Audio + Paketierung.**
       USB-Abzug testen.
 
 ### Build und Paketierung
-- [ ] Auf Release-Branch pinnen (`android-latest-release`), nicht `main`.
+- [x] Auf Release-Stand pinnen: Einen Branch `android-latest-release` gibt es
+      upstream nicht; gepinnt ist das Tag `android-17.0.0_r2`.
 - [ ] Fehlende Abhängigkeiten: libchrome, modp_b64, platform2/common-mk,
       proto_logging, vendored Rust-Crates.
 - [ ] Googles `build/dpkg/floss` als Vorlage für Units und Dateilayout.
@@ -69,8 +70,13 @@ Plan: **Shim für die Steuerebene + PipeWire-Plugin für Audio + Paketierung.**
       `Conflicts=bluetooth.service`.
 - [ ] D-Bus-Policy für `org.chromium.bluetooth.*`: welche Nutzer/Gruppen
       Adapter und Pairing steuern dürfen.
-- [ ] Umschalter: btmanagerd liest `/var/lib/misc/bluetooth-daemon.current`
-      (`floss` oder `bluez`).
+- [ ] Umschalter: btmanagerd liest `/var/lib/bluetooth/bluetooth-daemon.current`
+      (`floss` oder `bluez`, fehlt die Datei: floss). `SetFlossEnabled` startet
+      und stoppt bluetoothd per `initctl` (Upstart) – unter systemd wirkungslos,
+      der Wechsel muss über systemd/NixOS laufen.
+- [ ] Suspend: btmanagerd koppelt sich an ChromeOS-powerd
+      (`powerd_suspend_manager.rs`). Auf dem Desktop braucht es stattdessen
+      logind-Inhibitor-Locks.
 - [ ] Pairings migrieren: BlueZ `/var/lib/bluetooth/<Adapter>/<Gerät>/info` ↔
       Floss `bt_config.conf`. Migrationscode in btmanagerd *(prüfen: beide
       Richtungen? auf Linux gebaut?)*.

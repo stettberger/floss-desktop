@@ -2,7 +2,7 @@
 # Debian patch series shipped with Floss).
 { lib, clangStdenv, sources, commonMk, gn, ninja, python3, pkg-config
 , modp_b64, abseil-cpp, glib, libevent, dbus, openssl, gtest, double-conversion
-, re2, protobuf, libunwind }:
+, re2, protobuf, libunwind, nss }:
 
 let
   bt = sources.bluetooth;
@@ -18,7 +18,7 @@ clangStdenv.mkDerivation {
   nativeBuildInputs = [ gn ninja python3 pkg-config ];
   buildInputs = [
     modp_b64 abseil-cpp glib libevent dbus openssl gtest double-conversion
-    re2 protobuf libunwind
+    re2 protobuf libunwind nss
   ];
 
   configurePhase = ''

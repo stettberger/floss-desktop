@@ -1,0 +1,260 @@
+//! End-to-end tests of the BlueZ side against a mock backend on a private
+//! dbus-daemon (no Floss and no Bluetooth hardware needed).
+
+use crate::address::Address;
+use crate::backend::*;
+use crate::tree::{self, Shared, State};
+use std::collections::HashMap;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{interface, Connection};
+
+#[derive(Default)]
+struct Mock {
+    calls: StdMutex<Vec<String>>,
+}
+
+impl Mock {
+    fn log(&self, s: String) {
+        self.calls.lock().unwrap().push(s);
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Backend for Mock {
+    fn set_powered(&self, hci: i32, on: bool) -> BoxFut<'_, ()> {
+        self.log(format!("powered {hci} {on}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn set_alias(&self, hci: i32, name: &str) -> BoxFut<'_, ()> {
+        self.log(format!("alias {hci} {name}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn set_discoverable(&self, hci: i32, on: bool, t: u32) -> BoxFut<'_, ()> {
+        self.log(format!("discoverable {hci} {on} {t}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn start_discovery(&self, hci: i32) -> BoxFut<'_, ()> {
+        self.log(format!("start_discovery {hci}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn stop_discovery(&self, hci: i32) -> BoxFut<'_, ()> {
+        self.log(format!("stop_discovery {hci}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn pair(&self, hci: i32, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("pair {hci} {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn cancel_pairing(&self, hci: i32, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("cancel_pairing {hci} {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn remove_device(&self, hci: i32, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("remove {hci} {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn connect(&self, hci: i32, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("connect {hci} {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn disconnect(&self, hci: i32, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("disconnect {hci} {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn set_device_alias(&self, hci: i32, a: Address, alias: &str) -> BoxFut<'_, ()> {
+        self.log(format!("device_alias {hci} {a} {alias}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn reply_pairing(&self, hci: i32, a: Address, req: &PairingRequest, reply: PairingReply) -> BoxFut<'_, ()> {
+        let r = match reply {
+            PairingReply::Confirm(b) => format!("confirm {b}"),
+            PairingReply::Passkey(p) => format!("passkey {p}"),
+            PairingReply::Pin(p) => format!("pin {p}"),
+            PairingReply::Reject => "reject".into(),
+        };
+        self.log(format!("reply {hci} {a} {req:?} {r}"));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Bus {
+    daemon: Child,
+    address: String,
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+    }
+}
+
+fn private_bus() -> Bus {
+    let mut daemon = Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--print-address"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("dbus-daemon must be in PATH for tests");
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    Bus { daemon, address: line.trim().to_string() }
+}
+
+async fn connect(bus: &Bus) -> Connection {
+    zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap()
+}
+
+async fn setup(bus: &Bus) -> (Arc<Shared>, Arc<Mock>, Connection) {
+    let server = connect(bus).await;
+    let mock = Arc::new(Mock::default());
+    let ctx = Arc::new(Shared { conn: server.clone(), backend: mock.clone(), state: Mutex::new(State::default()) });
+    tree::export_root(&ctx).await.unwrap();
+    server.request_name("org.bluez").await.unwrap();
+    (ctx, mock, connect(bus).await)
+}
+
+fn addr() -> Address {
+    "00:11:22:33:44:55".parse().unwrap()
+}
+
+async fn add_adapter_and_device(ctx: &Arc<Shared>) {
+    tree::handle_event(ctx, Event::AdapterAdded(AdapterInfo { hci: 0, ..Default::default() })).await.unwrap();
+    let info = AdapterInfo {
+        hci: 0,
+        address: Some("AA:AA:AA:AA:AA:AA".parse().unwrap()),
+        name: "floss".into(),
+        powered: true,
+        ..Default::default()
+    };
+    tree::handle_event(ctx, Event::AdapterChanged(info)).await.unwrap();
+    let mut d = DeviceInfo::new(addr());
+    d.name = Some("Kopfhörer".into());
+    d.class = Some(0x240404);
+    tree::handle_event(ctx, Event::DeviceFound { hci: 0, device: d }).await.unwrap();
+}
+
+type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+#[tokio::test]
+async fn object_tree_and_properties() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+
+    let om = zbus::fdo::ObjectManagerProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/").unwrap().build().await.unwrap();
+    let objs: Managed = om.get_managed_objects().await.unwrap()
+        .into_iter().map(|(k, v)| (k, v.into_iter().map(|(i, p)| (i.to_string(), p)).collect())).collect();
+
+    let adapter = &objs[&OwnedObjectPath::try_from("/org/bluez/hci0").unwrap()]["org.bluez.Adapter1"];
+    assert_eq!(String::try_from(adapter["Address"].try_clone().unwrap()).unwrap(), "AA:AA:AA:AA:AA:AA");
+    assert_eq!(bool::try_from(&adapter["Powered"]).unwrap(), true);
+
+    let dev = &objs[&OwnedObjectPath::try_from("/org/bluez/hci0/dev_00_11_22_33_44_55").unwrap()]["org.bluez.Device1"];
+    assert_eq!(String::try_from(dev["Alias"].try_clone().unwrap()).unwrap(), "Kopfhörer");
+    assert_eq!(String::try_from(dev["Icon"].try_clone().unwrap()).unwrap(), "audio-headset");
+    assert!(dev.contains_key("UUIDs") && dev.contains_key("RSSI"));
+
+    // Property writes go to the backend.
+    let props = zbus::fdo::PropertiesProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/org/bluez/hci0").unwrap().build().await.unwrap();
+    props.set("org.bluez.Adapter1".try_into().unwrap(), "Powered", Value::from(false)).await.unwrap();
+    assert!(mock.calls().contains(&"powered 0 false".to_string()));
+
+    client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.Adapter1"), "StartDiscovery", &())
+        .await.unwrap();
+    assert!(mock.calls().contains(&"start_discovery 0".to_string()));
+}
+
+#[tokio::test]
+async fn properties_changed_is_emitted() {
+    use futures_util::StreamExt;
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+
+    let props = zbus::fdo::PropertiesProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/org/bluez/hci0/dev_00_11_22_33_44_55").unwrap()
+        .build().await.unwrap();
+    let mut changes = props.receive_properties_changed().await.unwrap();
+
+    let mut d = DeviceInfo::new(addr());
+    d.name = Some("Kopfhörer".into());
+    d.class = Some(0x240404);
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+
+    let sig = tokio::time::timeout(Duration::from_secs(5), changes.next()).await.unwrap().unwrap();
+    let args = sig.args().unwrap();
+    assert_eq!(args.interface_name.as_str(), "org.bluez.Device1");
+    assert!(args.changed_properties.contains_key("Connected"));
+}
+
+struct TestAgent;
+
+#[interface(name = "org.bluez.Agent1")]
+impl TestAgent {
+    fn request_confirmation(&self, _device: ObjectPath<'_>, passkey: u32) -> zbus::fdo::Result<()> {
+        if passkey == 123456 { Ok(()) } else { Err(zbus::fdo::Error::AccessDenied("wrong".into())) }
+    }
+    fn request_passkey(&self, _device: ObjectPath<'_>) -> u32 {
+        4711
+    }
+}
+
+#[tokio::test]
+async fn pairing_goes_through_agent() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+
+    client.object_server().at("/test/agent", TestAgent).await.unwrap();
+    client.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.AgentManager1"), "RegisterAgent",
+        &(ObjectPath::try_from("/test/agent").unwrap(), "KeyboardDisplay")).await.unwrap();
+
+    // Device1.Pair() blocks until the bond finishes.
+    let c2 = client.clone();
+    let pair = tokio::spawn(async move {
+        c2.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+            "Pair", &()).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().iter().any(|c| c.starts_with("pair 0")));
+
+    tree::handle_event(&ctx, Event::PairingRequest { hci: 0, address: addr(),
+        request: PairingRequest::Confirm { passkey: 123456 } }).await.unwrap();
+    tree::handle_event(&ctx, Event::PairingRequest { hci: 0, address: addr(),
+        request: PairingRequest::EnterPasskey }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let calls = mock.calls();
+    assert!(calls.iter().any(|c| c.contains("Confirm { passkey: 123456 } confirm true")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.contains("EnterPasskey passkey 4711")), "{calls:?}");
+
+    tree::handle_event(&ctx, Event::BondFinished { hci: 0, address: addr(), status: 0 }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pair).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_bond_maps_to_bluez_error() {
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let c2 = client.clone();
+    let pair = tokio::spawn(async move {
+        c2.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+            "Pair", &()).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tree::handle_event(&ctx, Event::BondFinished { hci: 0, address: addr(), status: 9 }).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), pair).await.unwrap().unwrap().unwrap_err();
+    match err {
+        zbus::Error::MethodError(name, _, _) => assert_eq!(name.as_str(), "org.bluez.Error.AuthenticationFailed"),
+        e => panic!("unexpected {e}"),
+    }
+}

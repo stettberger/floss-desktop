@@ -1,0 +1,18 @@
+[package]
+name = "floss-bluez-shim"
+version = "0.1.0"
+edition = "2021"
+description = "Exports the BlueZ D-Bus API (org.bluez) on top of the Floss Bluetooth stack"
+license = "Apache-2.0"
+
+[[bin]]
+name = "floss-bluez-shim"
+path = "src/main.rs"
+
+[dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+futures-util = "0.3"
+log = "0.4"
+env_logger = "0.11"
+thiserror = "2"
