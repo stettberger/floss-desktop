@@ -23,6 +23,24 @@ in
       description = "The Floss package.";
     };
 
+    bluezShim = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Run floss-bluez-shim, which owns org.bluez and serves the BlueZ
+          D-Bus API on top of Floss, so that GNOME, KDE, blueman,
+          bluetoothctl and UPower keep working.
+        '';
+      };
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = flossPkgs.${pkgs.stdenv.hostPlatform.system}.floss-bluez-shim;
+        defaultText = lib.literalExpression "floss-bluez-shim";
+        description = "The shim package.";
+      };
+    };
+
     migrateBluezPairings = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -53,7 +71,6 @@ in
     }];
 
     environment.systemPackages = [ cfg.package ];
-    services.dbus.packages = [ cfg.package ];
     systemd.packages = [ cfg.package ];
 
     users.groups.bluetooth = { };
@@ -93,6 +110,40 @@ in
           touch ${stateDir}/.nixos-floss-migrated
         fi
       '';
+    };
+
+    services.dbus.packages = [ cfg.package ] ++ lib.optional cfg.bluezShim.enable
+      (pkgs.writeTextDir "share/dbus-1/system.d/floss-bluez-shim.conf" ''
+        <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+         "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+        <busconfig>
+          <policy user="root">
+            <allow own="org.bluez"/>
+            <allow send_destination="org.bluez"/>
+            <allow send_interface="org.bluez.Agent1"/>
+          </policy>
+          <policy context="default">
+            <allow send_destination="org.bluez"/>
+          </policy>
+        </busconfig>
+      '');
+
+    systemd.services.floss-bluez-shim = lib.mkIf cfg.bluezShim.enable {
+      description = "BlueZ D-Bus API on top of Floss";
+      wantedBy = [ "bluetooth.target" ];
+      after = [ "btmanagerd.service" ];
+      requires = [ "btmanagerd.service" ];
+      serviceConfig = {
+        Type = "dbus";
+        BusName = "org.bluez";
+        ExecStart = lib.getExe cfg.bluezShim.package;
+        Restart = "on-failure";
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+      };
+      unitConfig.Conflicts = [ "bluetooth.service" ];
     };
 
     systemd.services."btadapterd@" = {

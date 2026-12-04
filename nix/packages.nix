@@ -26,6 +26,7 @@ let
     pdl-compiler = callPackage ./pkgs/pdl-compiler.nix { };
     grpcio-compiler = callPackage ./pkgs/grpcio-compiler.nix { };
     floss = callPackage ./pkgs/floss.nix { };
+    floss-bluez-shim = callPackage ./pkgs/floss-bluez-shim.nix { };
   };
 in
 self

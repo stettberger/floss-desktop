@@ -1,0 +1,10 @@
+[package]
+name = "floss-a2dp-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Plays a test tone to a headset through Floss' A2DP PCM socket (Gate 2 probe, no PipeWire)"
+license = "Apache-2.0"
+
+[dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }

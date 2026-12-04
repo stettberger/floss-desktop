@@ -94,16 +94,47 @@ impl Drop for Bus {
     }
 }
 
+/// Starts a dbus-daemon with its own minimal config (the distribution's
+/// session.conf is not always usable, e.g. inside a Nix build).
 fn private_bus() -> Bus {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("floss-shim-test-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("bus");
+    let _ = std::fs::remove_file(&socket);
+    let conf = dir.join("bus.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+            socket.display()
+        ),
+    )
+    .unwrap();
     let mut daemon = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address"])
+        .arg(format!("--config-file={}", conf.display()))
+        .args(["--nofork", "--print-address"])
         .stdout(Stdio::piped())
         .spawn()
         .expect("dbus-daemon must be in PATH for tests");
     use std::io::BufRead;
     let mut line = String::new();
     std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    Bus { daemon, address: line.trim().to_string() }
+    assert!(!line.trim().is_empty(), "dbus-daemon did not print an address");
+    Bus { daemon, address: format!("unix:path={}", socket.display()) }
 }
 
 async fn connect(bus: &Bus) -> Connection {
