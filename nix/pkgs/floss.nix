@@ -5,7 +5,7 @@
 , gn, ninja, python3, pkg-config, protobuf, flatbuffers, cxx-rs, bison, flex, gperf
 , libchrome, modp_b64, sysprop, aconfig, pdl-compiler, grpcio-compiler
 , abseil-cpp, dbus, double-conversion, fmt, glib, gtest, libevent, liblc3
-, openssl, re2, tinyxml-2, libunwind, zlib, coreutils }:
+, openssl, re2, tinyxml-2, libunwind, zlib, coreutils, nss }:
 
 let
   basever = libchrome.version;
@@ -21,14 +21,14 @@ clangStdenv.mkDerivation {
   nativeBuildInputs = [
     gn ninja (python3.withPackages (p: [ p.six ])) pkg-config protobuf flatbuffers
     cxx-rs bison flex gperf llvmPackages.bintools
-    rustPlatform.cargoSetupHook cargo rustc
+    rustPlatform.cargoSetupHook rustPlatform.bindgenHook cargo rustc
     sysprop aconfig pdl-compiler grpcio-compiler
   ];
 
   buildInputs = [
     libchrome modp_b64
     abseil-cpp dbus double-conversion fmt glib gtest libevent liblc3 openssl
-    protobuf re2 tinyxml-2 libunwind zlib flatbuffers
+    protobuf re2 tinyxml-2 libunwind zlib flatbuffers nss
   ];
 
   # Upstream ships no Cargo.lock (ChromeOS uses a vendored crate repo); ours
@@ -36,6 +36,11 @@ clangStdenv.mkDerivation {
   # cargoSetupHook runs, which is also a postUnpack hook.
   postUnpack = ''
     cp ${./floss-Cargo.lock} $sourceRoot/Cargo.lock
+  '';
+
+  postPatch = ''
+    cxxVersion=${cxx-rs.version}
+    source ${./floss-fixups.sh}
   '';
 
   configurePhase = ''

@@ -72,6 +72,15 @@ clangStdenv.mkDerivation {
     mv $out/tmp/usr/include $out/include
     rm -rf $out/tmp
     echo ${basever} > $out/share/libchrome/BASE_VER
+    # The generated .pc files assume /usr.
+    for pc in $out/lib/pkgconfig/*.pc; do
+      substituteInPlace $pc --replace-quiet /usr/include $out/include
+      sed -i "s|^Libs: |Libs: -L$out/lib |" $pc
+      # pkgconf ignores Requires.private for --cflags, but libchrome's
+      # public headers include dbus, glib, … headers.
+      req=$(sed -n 's/^Requires.private: *//p' $pc)
+      sed -i -e "s|^Requires: *\(.*\)$|Requires: \1 $req|" -e '/^Requires.private:/d' $pc
+    done
     runHook postInstall
   '';
 

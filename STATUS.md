@@ -11,7 +11,7 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 | libchrome | siehe unten | |
 | Floss (btmanagerd, btadapterd, btclient) | Derivation geschrieben ([nix/pkgs/floss.nix](nix/pkgs/floss.nix)) | siehe unten |
 | NixOS-Modul | `services.floss` mit Units, D-Bus-Policy, Sysprops, einmaliger Pairing-Migration und Shim-Dienst ([nix/module.nix](nix/module.nix)) | lässt sich auswerten; der VM-Test ([nix/tests/module.nix](nix/tests/module.nix)) braucht das Floss-Paket |
-| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 9 Tests gegen ein Mock-Backend auf privatem dbus-daemon, auch im Nix-Build. **Gegen echtes Floss ungetestet.** |
+| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 10 Tests gegen ein Mock-Backend auf privatem dbus-daemon, auch im Nix-Build. **Gegen echtes Floss ungetestet.** |
 | A2DP-Probe | [tools/a2dp-probe](tools/a2dp-probe): spielt einen Testton über Floss' PCM-Socket, ohne PipeWire | kompiliert; ungetestet |
 | Doku | [docs/floss-dbus-api.md](docs/floss-dbus-api.md), [docs/floss-audio.md](docs/floss-audio.md) | aus dem Quelltext gelesen, mit Zeilenangaben |
 
@@ -20,7 +20,7 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 - **Kein `Cargo.lock` von upstream.** ChromeOS baut Floss gegen ein eigenes Crate-Repo (`rust_crates`). Ich habe stattdessen mit `cargo generate-lockfile` ein Lockfile gegen crates.io erzeugt ([nix/pkgs/floss-Cargo.lock](nix/pkgs/floss-Cargo.lock)). Wenn der Rust-Teil an Crate-Versionen scheitert, ist der Rückweg ein gepinntes `rust_crates`.
 - **abseil als C++17.** libchrome und Floss kompilieren mit `-std=gnu++17`. abseil schreibt den Standard, mit dem es gebaut wurde, fest in seine Header. Deshalb kommen abseil 2025-08 (C++17), protobuf 32 und re2 aus eigenem Build. Das kostet beim ersten Bau etwa eine Stunde.
 - **sysprop ohne Patches.** Die Debian-Patches aus `floss/build/dpkg/sysprop` sind im gepinnten Tag schon upstream.
-- **Shim und Floss laufen parallel.** Der Shim besitzt `org.bluez`, Floss `org.chromium.bluetooth*`. Trusted, Blocked und Pairable gibt es in Floss nicht; der Shim hält sie nur im Speicher (noch nicht persistent).
+- **Shim und Floss laufen parallel.** Der Shim besitzt `org.bluez`, Floss `org.chromium.bluetooth*`. Trusted, Blocked und Pairable gibt es in Floss nicht; der Shim speichert Trusted und Blocked unter seinem `StateDirectory` (`/var/lib/floss-bluez-shim/devices`), Pairable nur im Speicher.
 
 ## Befunde aus dem Floss-Quelltext
 

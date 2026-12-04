@@ -2,3 +2,4 @@ upstream/
 target/
 result
 result-*
+/build-floss/
