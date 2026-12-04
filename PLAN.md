@@ -19,6 +19,14 @@ Für die Steuerebene ja, für Audio nein.
 
 Plan: **Shim für die Steuerebene + PipeWire-Plugin für Audio + Paketierung.**
 
+**Grundsatz:** Unsere eigenen Bausteine so weit wie möglich in Rust.
+- Shim: Rust + zbus.
+- Audio: Rust bevorzugt. Ein PipeWire-Client mit `pipewire-rs`, der die
+  Nodes selbst anlegt, statt eines SPA-Plugins in C. Zu prüfen ist, ob das
+  für Latenz und Profilwechsel reicht oder ob ein dünnes SPA-Plugin in C nötig
+  ist.
+- Hilfswerkzeuge (Migration der Pairings, Umschalter) ebenfalls in Rust.
+
 ## Reihenfolge (Gates)
 
 1. Floss bauen, mit `btclient` Adapter einschalten und Gerät koppeln.

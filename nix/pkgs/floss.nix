@@ -1,0 +1,105 @@
+# Floss: the Linux build of the Android Bluetooth stack.
+# Mirrors build.py: stage a platform2-like tree, `gn gen`, `ninja bt:tools`,
+# `ninja bt:all`, then `cargo build --release` for the Rust daemons.
+{ lib, clangStdenv, sources, commonMk, rustPlatform, cargo, rustc, llvmPackages
+, gn, ninja, python3, pkg-config, protobuf, flatbuffers, cxx-rs, bison, flex, gperf
+, libchrome, modp_b64, sysprop, aconfig, pdl-compiler, grpcio-compiler
+, abseil-cpp, dbus, double-conversion, fmt, glib, gtest, libevent, liblc3
+, openssl, re2, tinyxml-2, libunwind, zlib }:
+
+let
+  basever = libchrome.version;
+in
+clangStdenv.mkDerivation {
+  pname = "floss";
+  version = "17.0.0_r2";
+
+  src = sources.bluetooth;
+
+  cargoDeps = rustPlatform.importCargoLock { lockFile = ./floss-Cargo.lock; };
+
+  nativeBuildInputs = [
+    gn ninja (python3.withPackages (p: [ p.six ])) pkg-config protobuf flatbuffers
+    cxx-rs bison flex gperf llvmPackages.bintools
+    rustPlatform.cargoSetupHook cargo rustc
+    sysprop aconfig pdl-compiler grpcio-compiler
+  ];
+
+  buildInputs = [
+    libchrome modp_b64
+    abseil-cpp dbus double-conversion fmt glib gtest libevent liblc3 openssl
+    protobuf re2 tinyxml-2 libunwind zlib flatbuffers
+  ];
+
+  # Upstream ships no Cargo.lock (ChromeOS uses a vendored crate repo); ours
+  # was made with `cargo generate-lockfile`. It must be in place before
+  # cargoSetupHook runs, which is also a postUnpack hook.
+  postUnpack = ''
+    cp ${./floss-Cargo.lock} $sourceRoot/Cargo.lock
+  '';
+
+  configurePhase = ''
+    runHook preConfigure
+
+    staging=$NIX_BUILD_TOP/staging
+    output=$NIX_BUILD_TOP/output
+    mkdir -p $staging/external $output
+    cp -r ${sources.platform2}/common-mk ${sources.platform2}/system_api ${sources.platform2}/.gn $staging/
+    cp -r ${sources.proto_logging} $staging/external/proto_logging
+    chmod -R u+w $staging
+    patchShebangs $staging/common-mk
+    ln -s $PWD $staging/bt
+
+    gn gen --root=$staging $output/out/Default --args='
+      platform_subdir="bt"
+      cc="clang" cxx="clang++" ar="llvm-ar"
+      pkg_config="pkg-config"
+      clang_cc=true clang_cxx=true
+      OS="linux"
+      sysroot="/"
+      libdir="/usr/lib"
+      build_root="'"$output"'"
+      platform2_root="'"$staging"'"
+      libbase_ver="${basever}"
+      enable_exceptions=false
+      external_cflags=[]
+      external_cxxflags=["-DNDEBUG", "-Wno-vla-cxx-extension", "-Wno-unknown-warning-option"]
+      enable_werror=false
+      use={${commonMk.use { android = false; bt_nonstandard_codecs = false; clang = true; }}}
+    '
+    runHook postConfigure
+  '';
+
+  buildPhase = ''
+    runHook preBuild
+    ninja -j$NIX_BUILD_CORES -C $output/out/Default bt:tools
+    ninja -j$NIX_BUILD_CORES -C $output/out/Default bt:all
+
+    export CARGO_TARGET_DIR=$output
+    export CXX_ROOT_PATH=$staging/bt
+    export CROS_SYSTEM_API_ROOT=$staging/system_api
+    export CXX_OUTDIR=$output/out/Default
+    export GRPC_RUST_PLUGIN_PATH=${grpcio-compiler}/bin/grpc_rust_plugin
+    export RUSTFLAGS="-L $output/out/Default -C link-arg=-Wl,--allow-multiple-definition -A improper_ctypes_definitions -A improper_ctypes -A unknown_lints"
+    (cd $staging/bt && cargo build --release --offline -j $NIX_BUILD_CORES)
+    runHook postBuild
+  '';
+
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 $output/release/btadapterd $out/libexec/bluetooth/btadapterd
+    install -Dm755 $output/release/btmanagerd $out/libexec/bluetooth/btmanagerd
+    install -Dm755 $output/release/btclient   $out/bin/btclient
+    runHook postInstall
+  '';
+
+  doCheck = false;
+  dontStrip = false;
+
+  meta = {
+    description = "Floss Bluetooth stack (Linux build of the Android Bluetooth stack)";
+    homepage = "https://android.googlesource.com/platform/packages/modules/Bluetooth";
+    license = lib.licenses.asl20;
+    platforms = [ "x86_64-linux" ];
+  };
+}
