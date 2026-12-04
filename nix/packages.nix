@@ -27,6 +27,7 @@ let
     grpcio-compiler = callPackage ./pkgs/grpcio-compiler.nix { };
     floss = callPackage ./pkgs/floss.nix { };
     floss-bluez-shim = callPackage ./pkgs/floss-bluez-shim.nix { };
+    floss-a2dp-probe = callPackage ./pkgs/floss-a2dp-probe.nix { };
   };
 in
 self
