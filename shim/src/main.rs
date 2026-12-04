@@ -31,7 +31,12 @@ async fn main() -> anyhow_lite::Result {
     };
 
     let floss = floss::Floss::new(conn.clone()).await?;
-    let ctx = Arc::new(Shared { conn: conn.clone(), backend: floss.clone(), state: Mutex::new(State::default()) });
+    // systemd's StateDirectory= sets $STATE_DIRECTORY.
+    let state_dir = std::env::var_os("STATE_DIRECTORY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/var/lib/floss-bluez-shim".into());
+    let state = State::load(state_dir.join("devices"));
+    let ctx = Arc::new(Shared { conn: conn.clone(), backend: floss.clone(), state: Mutex::new(state) });
     tree::export_root(&ctx).await?;
 
     // Take the name only once the root objects exist, so clients that start

@@ -203,6 +203,20 @@ async fn object_tree_and_properties() {
     assert!(mock.calls().contains(&"start_discovery 0".to_string()));
 }
 
+#[test]
+fn trusted_blocked_persist() {
+    let dir = std::env::temp_dir().join(format!("floss-shim-persist-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("devices");
+    let _ = std::fs::remove_file(&path);
+    let mut st = State::load(path.clone());
+    st.trusted.insert(addr());
+    st.save_for_test();
+    let st2 = State::load(path);
+    assert!(st2.trusted.contains(&addr()));
+    assert!(st2.blocked.is_empty());
+}
+
 #[tokio::test]
 async fn properties_changed_is_emitted() {
     use futures_util::StreamExt;

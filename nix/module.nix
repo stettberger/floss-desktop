@@ -142,6 +142,7 @@ in
         ProtectHome = true;
         PrivateTmp = true;
         NoNewPrivileges = true;
+        StateDirectory = "floss-bluez-shim";
       };
       unitConfig.Conflicts = [ "bluetooth.service" ];
     };

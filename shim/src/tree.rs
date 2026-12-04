@@ -28,6 +28,8 @@ pub struct State {
     pub blocked: BTreeSet<Address>,
     /// Pairable is a BlueZ-only notion as well.
     pub pairable: BTreeMap<i32, bool>,
+    /// Where trusted/blocked are persisted (None in tests).
+    pub persist: Option<std::path::PathBuf>,
     pub agents: Vec<Agent>,
     pub default_agent: Option<(OwnedUniqueName, OwnedObjectPath)>,
     pending_pair: HashMap<(i32, Address), oneshot::Sender<u32>>,
@@ -39,6 +41,34 @@ pub struct Agent {
     pub path: OwnedObjectPath,
     #[allow(dead_code)] // not used for decisions yet
     pub capability: String,
+}
+
+impl State {
+    /// Loads trusted/blocked addresses ("trusted AA:BB:…" per line).
+    pub fn load(path: std::path::PathBuf) -> State {
+        let mut st = State { persist: Some(path.clone()), ..Default::default() };
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                match line.split_once(' ') {
+                    Some(("trusted", a)) => { a.parse().map(|a| st.trusted.insert(a)).ok(); }
+                    Some(("blocked", a)) => { a.parse().map(|a| st.blocked.insert(a)).ok(); }
+                    _ => {}
+                }
+            }
+        }
+        st
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.persist else { return };
+        let mut out = String::new();
+        for a in &self.trusted { out += &format!("trusted {a}\n"); }
+        for a in &self.blocked { out += &format!("blocked {a}\n"); }
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, path)) {
+            warn!("saving {}: {e}", path.display());
+        }
+    }
 }
 
 pub struct Shared {
@@ -385,6 +415,7 @@ impl Device {
     async fn set_trusted(&self, on: bool) -> zbus::fdo::Result<()> {
         let mut st = self.ctx.state.lock().await;
         if on { st.trusted.insert(self.addr) } else { st.trusted.remove(&self.addr) };
+        st.save();
         Ok(())
     }
 
@@ -397,6 +428,7 @@ impl Device {
     async fn set_blocked(&self, on: bool) -> zbus::fdo::Result<()> {
         let mut st = self.ctx.state.lock().await;
         if on { st.blocked.insert(self.addr) } else { st.blocked.remove(&self.addr) };
+        st.save();
         Ok(())
     }
 
@@ -645,4 +677,11 @@ async fn ask_agent(ctx: &Ctx, hci: i32, addr: Address, req: &PairingRequest) -> 
 #[allow(dead_code)]
 pub fn emitter_for<'a>(conn: &'a Connection, path: &'a str) -> zbus::Result<SignalEmitter<'a>> {
     SignalEmitter::new(conn, path)
+}
+
+#[cfg(test)]
+impl State {
+    pub fn save_for_test(&self) {
+        self.save()
+    }
 }
