@@ -10,7 +10,7 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 | pdlc, grpc_rust_plugin, aconfig, sysprop_cpp, modp_b64, libchrome | bauen in Nix | `nix build` |
 | **Floss** (btmanagerd, btadapterd, btclient, Units, D-Bus-Policy) | **baut in Nix**: `nix build .#floss` (etwa 20 Minuten, abseil/protobuf eine Stunde beim ersten Mal) | `nix build`, VM-Test |
 | NixOS-Modul | `services.floss` mit Units, D-Bus-Policy, Sysprops, einmaliger Pairing-Migration und Shim-Dienst ([nix/module.nix](nix/module.nix)) | VM-Test |
-| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 14 Unit-Tests gegen ein Mock-Backend; **VM-Test gegen echtes Floss** |
+| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 16 Unit-Tests gegen ein Mock-Backend; **VM-Test gegen echtes Floss** |
 | VM-Test | [nix/tests/module.nix](nix/tests/module.nix): emulierter Controller (Bumble an `/dev/vhci`) und ein werbendes Bumble-Gerät als Gegenstelle. Prüft mit unverändertem `bluetoothctl`/`busctl`: Objektbaum, Power on/off, Adresse, Alias, LE-Discovery, **LE-Pairing (Just Works)**, Disconnect, RemoveDevice, Adapter bleibt nach Power off | `scripts/vm-test.sh`, dreimal hintereinander grün |
 | A2DP-Probe | [tools/a2dp-probe](tools/a2dp-probe): spielt einen Testton über Floss' PCM-Socket, ohne PipeWire | kompiliert; ungetestet (Bumble kann kein A2DP-Sink spielen, braucht echte Kopfhörer) |
 | Doku | [docs/floss-dbus-api.md](docs/floss-dbus-api.md), [docs/floss-audio.md](docs/floss-audio.md) | aus dem Quelltext gelesen, mit Zeilenangaben |
@@ -27,6 +27,35 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 - **sysprop ohne Patches.** Die Debian-Patches sind im gepinnten Tag schon upstream.
 - **Shim und Floss laufen parallel.** Der Shim besitzt `org.bluez`, Floss `org.chromium.bluetooth*`. Trusted, Blocked und Pairable gibt es in Floss nicht; der Shim speichert Trusted und Blocked unter seinem `StateDirectory` (`/var/lib/floss-bluez-shim/devices`), Pairable nur im Speicher.
 - **Bumble statt btvirt.** nixpkgs' bluez enthält kein `btvirt`. Bumble emuliert den Controller; die nötigen Workarounds (fehlende HCI-Befehle, Dual-Mode-Features, `/dev/vhci` ohne EOF-Problem) stehen begründet in [nix/tests/bumble-vhci.py](nix/tests/bumble-vhci.py).
+
+## Gate 1 auf echter Hardware (5.12.2026)
+
+Mit [scripts/gate1.sh](scripts/gate1.sh) (`up`/`down`/`status`): Floss und Shim aus dem Nix-Store, Units unter `/run`, `/var/lib/bluetooth` gesichert und bei `down` zurückgespielt, bluetoothd per `mask --runtime` gesperrt. MediaTek-Controller 0e8d:e616 (hci0).
+
+| Was | Ergebnis |
+|---|---|
+| Floss übernimmt den Controller (HCI User Channel, Firmware) | geht |
+| Adapter in `bluetoothctl show`, Alias = Hostname | geht |
+| Übernahme der BlueZ-Pairings | geht, seit gate1 nur den vorhandenen Adapter migrieren lässt (s. u.) |
+| Discovery (Classic + LE) | geht |
+| **Keychron K5 Pro: Pairing, HID-Verbindung, Tippen über Bluetooth** | **geht** (uhid-Tastatur und -Maus), erst nachdem die Tastatur ihre alte Kopplung aufgegeben hatte; mit BlueZ hatte sie dasselbe Flackern |
+| soundcore P40i verbinden | Page Timeout, die Kopfhörer antworten nicht (vermutlich mit einem anderen Gerät verbunden); ungeklärt |
+
+Gefunden:
+- **Floss-Migration mit mehreren Adapter-Verzeichnissen ist zufällig.** `migrate_bluez_devices` (mgmt/src/migrate.rs) schreibt `bt_config.conf` einmal pro Adapter in HashMap-Reihenfolge und wirft dabei die Geräte der anderen weg. Auf diesem Rechner liegen vier Adapter-Verzeichnisse; beim zweiten Lauf blieb nur das Handy eines alten Adapters übrig. gate1 legt die Verzeichnisse fremder Adapter vorher beiseite. **Das NixOS-Modul braucht dafür noch einen Patch an Floss.**
+- **Floss meldet ein abgebrochenes Pairing manchmal nicht** (Timeout in `WAIT_LOCAL_IOCAPS`, kein Bond-Status danach). Der Shim blieb dann bei „pairing in progress“ hängen. Braucht ein Timeout wie bluetoothd.
+- Shim: `Connect()` meldet Erfolg, obwohl die Verbindung mit Page Timeout scheitert (bluetoothd meldet einen Fehler).
+- Shim: Gerätenamen kommen von Floss teils mit Anführungszeichen; RSSI 0 bei Geräten außer Reichweite statt keinem RSSI; Agenten beendeter Clients bleiben registriert; Trusted wird nicht aus BlueZ übernommen.
+- Ein Aufruf von `bluetoothctl` startet bluetoothd per D-Bus-Aktivierung, wenn org.bluez fehlt (ist mir passiert, bevor gate1 lief).
+
+## Differentieller Test gegen bluetoothd
+
+[nix/tests/differential.nix](nix/tests/differential.nix): dasselbe Szenario auf bluetoothd und auf Floss + Shim, nach jedem Schritt `GetManagedObjects` verglichen, Bericht in `differential-report.txt` (`scripts/vm-test.sh differential`). Behoben: Pairable-Standard, Alias über Power-Zyklen, Adresse/Name im ausgeschalteten Zustand, Class/Appearance/Icon nur wenn bekannt, ohne Agent wird abgelehnt. Offen:
+- Pairable: bluetoothd schaltet es ein, sobald ein Agent registriert ist.
+- Discovery: Floss beendet sie nach ~40 s selbst, bluetoothd läuft weiter, solange der Client da ist (Discovery pro Client im Shim nötig).
+- Alias direkt nach dem Einschalten kurz noch „Floss“.
+- GATT-Objekte (service/char/desc) fehlen im Shim.
+- Just Works: bluetoothd fragt den Agenten (RequestAuthorization), Floss nicht. Bekannt, kein Fehler.
 
 ## Was der VM-Test gefunden hat (behoben)
 
@@ -57,7 +86,7 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 
 ## Was du entscheiden oder tun musst
 
-1. **Gate 1 auf echter Hardware.** Dafür muss bluetoothd gestoppt werden, und die Bluetooth-Geräte fallen solange aus. Das habe ich nicht gemacht.
+1. **Gate 1 auf echter Hardware:** läuft (siehe oben). Zurück zu BlueZ mit `scripts/gate1.sh down`.
 2. **Codecs:** Reicht SBC fürs Erste, oder soll AAC (MMC, FFmpeg) früh mit rein?
 3. **Branch:** Alles liegt auf `wip/nix-build`; `master` hat nur den Plan.
-4. **Differentieller Test gegen echtes bluetoothd** (deine Frage nach einer Testsuite): Mit dem Bumble-Aufbau aus dem VM-Test geht das jetzt einfach. Dasselbe Szenario einmal mit bluetoothd, einmal mit Floss und Shim, dann `GetManagedObjects` und Signale vergleichen. Noch nicht gebaut, weil du darauf nicht geantwortet hast.
+4. **Differentieller Test:** gebaut, siehe oben.
