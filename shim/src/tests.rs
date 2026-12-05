@@ -518,7 +518,7 @@ async fn pairing_times_out() {
 #[tokio::test]
 async fn connect_waits_for_the_link() {
     let bus = private_bus();
-    let (ctx, _mock, client) = setup(&bus).await;
+    let (ctx, mock, client) = setup(&bus).await;
     add_adapter_and_device(&ctx).await;
     let c2 = client.clone();
     let connect = move || {
@@ -541,6 +541,13 @@ async fn connect_waits_for_the_link() {
     d.connected = true;
     tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
+
+    // Connected already (e.g. the link pairing left): connect the profiles,
+    // as bluetoothd does, and return right away.
+    let before = mock.calls().iter().filter(|c| c.starts_with("connect ")).count();
+    tokio::time::timeout(Duration::from_secs(5), connect()).await.unwrap().unwrap().unwrap();
+    let after = mock.calls().iter().filter(|c| c.starts_with("connect ")).count();
+    assert_eq!(after, before + 1, "{:?}", mock.calls());
 }
 
 async fn adapter_prop(client: &Connection, name: &str) -> bool {

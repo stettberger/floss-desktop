@@ -57,8 +57,9 @@ Checkliste stehen in [PLAN.md](PLAN.md).
 | NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Übernahme der BlueZ-Pairings |
 | VM-Test gegen emuliertes Bluetooth | grün: Power, Discovery, LE-Pairing, Disconnect, Remove |
 | Vergleich mit echtem bluetoothd | keine Kernunterschiede (GATT als bekannte Lücke) |
-| Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur über Bluetooth gekoppelt, Tippen geht |
-| PipeWire-Backend | noch nicht angefangen |
+| VM-Test Audio | grün: emulierter A2DP-Kopfhörer, `pw-play` → SBC-Pakete kommen an, Pause, Trennen |
+| Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur gekoppelt und Tippen geht, soundcore P40i spielen Ton über PipeWire |
+| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, SBC über Floss; HFP (Mikrofon) fehlt noch |
 
 ## Aufbau
 
@@ -69,6 +70,8 @@ Checkliste stehen in [PLAN.md](PLAN.md).
   (Rust, zbus)
 - [`scripts/`](scripts/): Werkzeuge für VM-Tests, Hardwaretest und
   inkrementelles Bauen
+- [`audio/`](audio/): `floss-pipewire`, Kopfhörer als PipeWire-Ausgänge
+  (Rust, zbus, pipewire-rs)
 - [`tools/a2dp-probe`](tools/a2dp-probe): spielt einen Testton über Floss'
   PCM-Socket, ohne PipeWire
 - [`docs/`](docs/): Floss' D-Bus-API und Audio-Pfad, aus dem Quelltext
@@ -100,6 +103,11 @@ etwa eineinhalb Stunden. Für Änderungen an Floss baut
 }
 ```
 
+Wer über Bluetooth Audio hören will, muss in der Gruppe `bluetooth-audio`
+sein (`users.users.<name>.extraGroups`). `floss-pipewire` läuft als
+User-Dienst neben PipeWire und meldet jeden verbundenen Kopfhörer als Ausgang
+an. `services.floss.audio.enable = false` schaltet das ab.
+
 Beim ersten Start übernimmt das Modul die Pairings aus `/var/lib/bluetooth`.
 Verzeichnisse von Adaptern, die nicht mehr im Rechner stecken, legt es nach
 `/var/lib/bluetooth-other-adapters`, weil Floss' Migration sonst zufällig
@@ -116,7 +124,8 @@ scripts/gate1.sh down
 
 `up` sichert `/var/lib/bluetooth` und sperrt bluetoothd bis zum nächsten
 Neustart. Dann startet es Floss und den Shim direkt aus dem Nix-Store; die
-Units liegen unter `/run`. `down` stellt alles wieder her. Einzelheiten
+Units liegen unter `/run`. Zum Schluss startet es `floss-pipewire` als
+vorübergehende Unit in deiner Sitzung (`journalctl --user -u floss-pipewire`). `down` stellt alles wieder her. Einzelheiten
 stehen im Kopf von [scripts/gate1.sh](scripts/gate1.sh).
 
 ### Tests
@@ -130,10 +139,16 @@ scripts/vm-test.sh module
 ```bash
 scripts/vm-test.sh differential
 ```
+```bash
+scripts/vm-test.sh audio
+```
 
 Die VM-Tests emulieren Controller und Gegenstelle mit Bumble über
 `/dev/vhci`. `differential` spielt dasselbe Szenario gegen echtes bluetoothd
 und gegen Floss mit Shim und vergleicht nach jedem Schritt den
-D-Bus-Zustand; der Bericht landet in `differential-report.txt`. Das Skript
+D-Bus-Zustand; der Bericht landet in `differential-report.txt`. `audio`
+koppelt einen emulierten A2DP-Kopfhörer über BR/EDR, spielt mit `pw-play`
+auf seinen PipeWire-Ausgang und zählt, wie viele SBC-Pakete bei ihm
+ankommen. Das Skript
 startet nur den Testtreiber, deshalb braucht es kein `nixos-test` in den
 `system-features` der nix.conf.

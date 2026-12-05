@@ -116,6 +116,17 @@ do_up() {
   </policy>
 </busconfig>
 EOF
+    # Floss (root) calls back into floss-pipewire, a user's connection; the
+    # default policy forbids method calls to it.
+    cat > "$POLICY/floss-gate1-audio.conf" <<'EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
+  </policy>
+</busconfig>
+EOF
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     say "units in $UNITS"
@@ -176,7 +187,8 @@ do_down() {
     systemctl daemon-reload
     systemctl reset-failed 'btadapterd@*' btmanagerd floss-bluez-shim 2>/dev/null || true
 
-    rm -f "$POLICY/floss-gate1-org.chromium.bluetooth.conf" "$POLICY/floss-gate1-shim.conf"
+    rm -f "$POLICY/floss-gate1-org.chromium.bluetooth.conf" "$POLICY/floss-gate1-shim.conf" \
+        "$POLICY/floss-gate1-audio.conf"
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     if [ -e "$BACKUP" ]; then

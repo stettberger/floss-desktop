@@ -802,7 +802,12 @@ async fn connect_and_wait(ctx: &Ctx, hci: i32, addr: Address) -> Result<()> {
     let rx = {
         let mut st = ctx.state.lock().await;
         if st.devices.get(&(hci, addr)).is_some_and(|d| d.connected) {
-            return Err(BluezError::AlreadyConnected("already connected".into()));
+            // A link without profiles (left over from pairing or SDP):
+            // bluetoothd connects the missing profiles here. The shim does
+            // not see profile states, so it lets Floss connect all enabled
+            // ones; Floss skips those already connected.
+            drop(st);
+            return ctx.backend.connect(hci, addr).await;
         }
         let (tx, rx) = oneshot::channel();
         st.pending_connect.entry((hci, addr)).or_default().push(tx);

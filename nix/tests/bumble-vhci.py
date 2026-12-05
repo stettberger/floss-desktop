@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import logging
 import os
+import sys
 
 import bumble.logging
 from bumble import controller, hci, link
@@ -217,6 +218,67 @@ controller.Controller.lmp_features = (
 )
 
 
+def on_hci_set_connection_encryption_command(self, command):
+    """BR/EDR encryption, which Bumble lacks: switch it on for both ends of
+    the link, as LMP would after pairing."""
+    conn = self.find_classic_connection_by_handle(command.connection_handle)
+    if conn is None:
+        self._send_hci_command_status(
+            hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR, command.op_code
+        )
+        return
+    self._send_hci_command_status(hci.HCI_COMMAND_STATUS_PENDING, command.op_code)
+    on = int(command.encryption_enable)
+    self.send_hci_packet(
+        hci.HCI_Encryption_Change_Event(
+            status=hci.HCI_SUCCESS, connection_handle=conn.handle, encryption_enabled=on
+        )
+    )
+    peer = self.link.find_classic_controller(conn.peer_address)
+    peer_conn = peer and peer.classic_connections.get(self.public_address)
+    if peer_conn is not None:
+        peer.send_hci_packet(
+            hci.HCI_Encryption_Change_Event(
+                status=hci.HCI_SUCCESS, connection_handle=peer_conn.handle, encryption_enabled=on
+            )
+        )
+
+
+def on_hci_read_encryption_key_size_command(self, command):
+    """Floss drops links whose key is shorter than 7 bytes; the generic
+    fake above would report 0."""
+    return hci.HCI_Read_Encryption_Key_Size_ReturnParameters(
+        status=hci.HCI_SUCCESS, connection_handle=command.connection_handle, key_size=16
+    )
+
+
+_orig_rnr = controller.Controller.on_hci_remote_name_request_command
+
+
+def on_hci_remote_name_request_command(self, command):
+    """A real controller pages the device for a name request and reports
+    its host features (SSP, SC) before the name. Without them Floss takes
+    the device for a legacy one and waits for a PIN instead of connecting."""
+    peer = self.link.find_classic_controller(command.bd_addr)
+    result = _orig_rnr(self, command)
+    if peer is not None:
+        self.send_hci_packet(
+            hci.HCI_Remote_Host_Supported_Features_Notification_Event(
+                bd_addr=command.bd_addr, host_supported_features=peer.lmp_features_bytes[8:16]
+            )
+        )
+    return result
+
+
+controller.Controller.on_hci_remote_name_request_command = on_hci_remote_name_request_command
+controller.Controller.on_hci_set_connection_encryption_command = (
+    on_hci_set_connection_encryption_command
+)
+controller.Controller.on_hci_read_encryption_key_size_command = (
+    on_hci_read_encryption_key_size_command
+)
+
+
 class VhciSource(ParserSource):
     pass
 
@@ -260,6 +322,89 @@ def open_vhci():
 
 PEER_ADDRESS = "F0:F0:F0:F0:F0:01"
 PEER_NAME = "bumble-peer"
+HEADSET_ADDRESS = "F0:F0:F0:F0:F0:02"
+HEADSET_NAME = "bumble-headset"
+PACKETS = "/run/bumble-a2dp-packets"
+
+
+async def a2dp_headset(shared):
+    """A BR/EDR headset: A2DP sink with SBC. Counts the media packets it
+    receives in PACKETS and logs stream start and suspend."""
+    from bumble import a2dp, avdtp
+    from bumble.device import DeviceConfiguration
+
+    ctrl = controller.Controller("headset", link=shared, public_address=HEADSET_ADDRESS)
+    # BR/EDR only, like most headsets: a dual-mode device makes Floss pair
+    # over LE as well after BR/EDR, and when that fails it drops the bond.
+    ctrl.lmp_features = (
+        F.EXTENDED_FEATURES
+        | F.ENCRYPTION
+        | F.EXTENDED_INQUIRY_RESPONSE
+        | F.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT
+        | F.SECURE_SIMPLE_PAIRING_HOST_SUPPORT
+    )
+    config = DeviceConfiguration(
+        name=HEADSET_NAME,
+        address=hci.Address(HEADSET_ADDRESS),
+        classic_enabled=True,
+        # Bumble's emulated SSP yields a link key Floss does not take as
+        # Secure Connections; Bumble then tries key derivation over BR/EDR
+        # (CTKD), Floss refuses it and drops the whole bond. Like many real
+        # headsets, pair without Secure Connections.
+        classic_sc_enabled=False,
+        class_of_device=0x240404,  # audio, wearable headset
+    )
+    dev = Device.from_config_with_hci(config, ctrl, ctrl)
+    dev.sdp_service_records = {0x00010001: a2dp.make_audio_sink_service_sdp_records(0x00010001)}
+    await dev.power_on()
+    # No SMP over BR/EDR: Floss would try to derive LE keys through it
+    # (CTKD), which Bumble refuses without Secure Connections, and Floss
+    # then drops the bond. Headsets without LE do not offer the channel.
+    from bumble import smp
+
+    dev.l2cap_channel_manager.deregister_fixed_channel(smp.SMP_BR_CID)
+    await dev.set_discoverable(True)
+    await dev.set_connectable(True)
+
+    sbc = a2dp.SbcMediaCodecInformation
+    caps = avdtp.MediaCodecCapabilities(
+        media_type=avdtp.AVDTP_AUDIO_MEDIA_TYPE,
+        media_codec_type=a2dp.CodecType.SBC,
+        media_codec_information=sbc(
+            sampling_frequency=sbc.SamplingFrequency.SF_44100 | sbc.SamplingFrequency.SF_48000,
+            channel_mode=sbc.ChannelMode.JOINT_STEREO | sbc.ChannelMode.STEREO
+            | sbc.ChannelMode.DUAL_CHANNEL | sbc.ChannelMode.MONO,
+            block_length=sbc.BlockLength.BL_4 | sbc.BlockLength.BL_8
+            | sbc.BlockLength.BL_12 | sbc.BlockLength.BL_16,
+            subbands=sbc.Subbands.S_4 | sbc.Subbands.S_8,
+            allocation_method=sbc.AllocationMethod.LOUDNESS | sbc.AllocationMethod.SNR,
+            minimum_bitpool_value=2,
+            maximum_bitpool_value=53,
+        ),
+    )
+    count = 0
+    with open(PACKETS, "w") as f:
+        f.write("0\n")
+
+    def on_connection(server):
+        logger.info("a2dp: AVDTP connection")
+        sink = server.add_sink(caps)
+
+        def on_rtp(packet):
+            nonlocal count
+            count += 1
+            if count % 100 == 1:
+                logger.info("a2dp: %d media packets", count)
+                with open(PACKETS, "w") as f:
+                    f.write(f"{count}\n")
+
+        sink.on("rtp_packet", on_rtp)
+        sink.on("start", lambda: logger.info("a2dp: stream started"))
+        sink.on("suspend", lambda: logger.info("a2dp: stream suspended"))
+
+    avdtp.Listener.for_device(dev).on("connection", on_connection)
+    logger.info("headset %s (%s): A2DP sink ready", HEADSET_ADDRESS, HEADSET_NAME)
+    return dev
 
 
 async def main():
@@ -290,6 +435,9 @@ async def main():
     )
     await peer.start_advertising(own_address_type=hci.OwnAddressType.PUBLIC, auto_restart=True)
     logger.info("peer %s advertising as %s", PEER_ADDRESS, PEER_NAME)
+
+    if "a2dp" in sys.argv[1:]:
+        headset = await a2dp_headset(shared)  # noqa: F841 (keeps it alive)
 
     await asyncio.get_running_loop().create_future()
 

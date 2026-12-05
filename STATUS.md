@@ -49,6 +49,28 @@ Gefunden:
 - Kein Fehler: Die Keychron heißt wirklich `"Keychron K5 Pro"` mit Anführungszeichen (so steht es auch in Floss' Log).
 - Ein Aufruf von `bluetoothctl` startet bluetoothd per D-Bus-Aktivierung, wenn org.bluez fehlt (ist mir passiert, bevor gate1 lief).
 
+## Audio über Floss (5.12.2026)
+
+`floss-pipewire` ([audio/](audio/), Rust) läuft als User-Dienst neben PipeWire. Jeder Kopfhörer, den Floss meldet oder der beim Start schon verbunden ist, wird ein PipeWire-Ausgang (`Audio/Sink`, S16LE 44,1 kHz stereo). Spielt etwas darauf, startet es Floss' A2DP-Weg (`SetActiveDevice`, `StartAudioRequest`) und pumpt PCM in `/var/run/bluetooth/audio/.a2dp_data`. Untergelaufene Stellen füllt es mit Stille, weil Floss das nicht tut. Wird der Ausgang still (WirePlumber pausiert ihn nach 5 s), stoppt es den Stream.
+
+- **Echte Hardware:** soundcore P40i neu gekoppelt (SSP über den Shim), Testton mit `pw-play` auf dem Ausgang ist zu hören. 3,6 s Audio, 0,01 s Stille aufgefüllt (das Startpolster).
+- **VM-Test `audio`** (grün, 8 Schritte): Bumble emuliert einen BR/EDR-Kopfhörer mit A2DP-Sink und SBC. Floss koppelt ihn, `floss-pipewire` legt den Ausgang an, `pw-play` spielt darauf, beim Kopfhörer kommen SBC-Pakete an; Pause, erneutes Abspielen und Trennen werden geprüft.
+- **Gefunden und behoben:**
+  - Der D-Bus-Daemon verwarf Floss' Callbacks (root → Sitzung des Benutzers). Modul und gate1 erlauben jetzt `org.chromium.bluetooth.BluetoothMediaCallback` für root.
+  - Floss legt `/run/bluetooth/audio` nicht an. Das Modul tut es (`2770 root:bluetooth-audio`); gate1 legt es mit der Gruppe des Benutzers an (setgid, weil Floss den Socket nur auf `bluetooth-audio` umstellt, wenn es die Gruppe gibt).
+  - Shim: `Connect()` auf eine Verbindung, die vom Pairing übrig ist, gab „already connected“ zurück, ohne Profile zu verbinden. bluetoothd verbindet dann die fehlenden Profile; der Shim jetzt auch.
+- **Bumble kann jetzt Classic** für den Test: Host-Features bei der Namensabfrage, BR/EDR-Verschlüsselung, Schlüssellänge. Der emulierte Kopfhörer ist reines BR/EDR ohne Secure Connections, sonst versucht Floss CTKD und verwirft das Pairing.
+- **Grenzen jetzt:** Nur SBC und nur Wiedergabe. Lautstärke in Software. Laufen der Takt von PipeWire und der des Kopfhörers auseinander, gleicht das Backend mit kurzer Stille oder verworfenen Samples aus statt mit Ratenanpassung.
+
+### Fahrplan Audio „in alle Richtungen“
+
+1. **Mikrofon (HFP):** Quelle und Senke über `.sco_data` (mSBC 16 kHz, LC3-SWB 32 kHz, beides codiert Floss), Umschalten A2DP ↔ HFP, wenn eine Anwendung das Mikrofon öffnet.
+2. **AVRCP-Lautstärke:** Hardware-Lautstärke statt Software-Gain, synchron in beide Richtungen (`SetVolume`/`OnAbsoluteVolumeChanged`), Tasten am Kopfhörer.
+3. **Taktanpassung:** Den Füllstand regeln, indem `floss-pipewire` PipeWire die Rate leicht anpassen lässt (adaptive resampling), statt aufzufüllen oder zu verwerfen.
+4. **AAC:** Floss mit `bt_nonstandard_codecs`, MMC-Daemon und FFmpeg bauen.
+5. **LE Audio (LC3):** Floss' Host-Datenpfad `.lea_data` anbinden.
+6. **PC als Lautsprecher (A2DP-Sink):** Im Standard-Build nicht vorhanden, am aufwendigsten.
+
 ## Differentieller Test gegen bluetoothd
 
 [nix/tests/differential.nix](nix/tests/differential.nix): dasselbe Szenario auf bluetoothd und auf Floss + Shim, nach jedem Schritt `GetManagedObjects` verglichen, Bericht in `differential-report.txt` (`scripts/vm-test.sh differential`). **Stand: keine Kernunterschiede mehr.** Angeglichen: Pairable (Standard aus, an mit Agent), Alias über Power-Zyklen und sofort nach dem Einschalten, Adresse/Name im ausgeschalteten Zustand, Class/Appearance/Icon/RSSI nur wenn bekannt, ohne Agent wird abgelehnt, Discovery pro Client (läuft weiter, wenn Floss sie selbst beendet; endet mit dem Client). Bekannt und nur im Bericht:
@@ -78,8 +100,8 @@ Gefunden:
 
 ## Noch offen
 
-- **Pairing mit Passkey/Bestätigung** (Agent im Test) und eingehendes Pairing. LE Just Works läuft. Classic (Inquiry, A2DP) kann Bumbles Controller nicht emulieren, und LE-Privacy ist im Test aus, weil Bumbles virtueller Link mit privaten Adressen nicht klarkommt.
-- **PipeWire-Backend** (spa-floss) ist noch nicht angefangen.
+- **Pairing mit Passkey/Bestätigung** (Agent im Test) und eingehendes Pairing. LE Just Works läuft. Inquiry kann Bumbles Controller nicht emulieren (Classic-Pairing und A2DP gehen inzwischen, siehe Audio), und LE-Privacy ist im Test aus, weil Bumbles virtueller Link mit privaten Adressen nicht klarkommt.
+- **Audio, weitere Richtungen** (Fahrplan unten).
 - **GATT, Advertising, Profile** im Shim fehlen noch.
 
 ## Was du entscheiden oder tun musst

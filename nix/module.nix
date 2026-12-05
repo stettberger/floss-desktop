@@ -152,7 +152,19 @@ in
       '';
     };
 
-    services.dbus.packages = [ cfg.package ] ++ lib.optional cfg.bluezShim.enable
+    services.dbus.packages = [ cfg.package ] ++ lib.optional cfg.audio.enable
+      # btadapterd (root) calls back into floss-pipewire, a user's
+      # connection; the default policy forbids method calls to it.
+      (pkgs.writeTextDir "share/dbus-1/system.d/floss-pipewire.conf" ''
+        <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+         "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+        <busconfig>
+          <policy user="root">
+            <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
+          </policy>
+        </busconfig>
+      '')
+      ++ lib.optional cfg.bluezShim.enable
       (pkgs.writeTextDir "share/dbus-1/system.d/floss-bluez-shim.conf" ''
         <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
          "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">

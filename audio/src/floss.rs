@@ -48,6 +48,7 @@ trait Adapter {
     fn get_remote_connected(&self, device: Dict) -> zbus::Result<bool>;
     fn get_remote_uuids(&self, device: Dict) -> zbus::Result<Vec<Vec<u8>>>;
     fn get_remote_alias(&self, device: Dict) -> zbus::Result<String>;
+    fn get_remote_name(&self, device: Dict) -> zbus::Result<String>;
 }
 
 #[proxy(interface = "org.chromium.bluetooth.BluetoothMedia", default_service = "org.chromium.bluetooth")]
@@ -142,6 +143,10 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
             _ = watchdog.tick() => b.check_pump().await,
             Some(sig) = owners.next() => {
                 let args = sig.args()?;
+                // The name we found at startup, announced once more.
+                if args.old_owner().is_none() && args.new_owner().is_some() && b.media.is_some() {
+                    continue;
+                }
                 b.detach().await;
                 if args.new_owner().is_some() {
                     b.attach().await;
@@ -221,7 +226,14 @@ impl Bridge {
                 .iter()
                 .any(|u| is_audio_sink(u));
             if connected && sink {
-                let name = adapter.get_remote_alias(clone(&dev)).await.unwrap_or_default();
+                // Floss' alias is empty unless one was set; then the name.
+                let mut name = adapter.get_remote_alias(clone(&dev)).await.unwrap_or_default();
+                if name.is_empty() {
+                    name = adapter.get_remote_name(clone(&dev)).await.unwrap_or_default();
+                }
+                if name.is_empty() {
+                    name = dict_str(&dev, "name").unwrap_or_default();
+                }
                 log::info!("headset already connected: {addr} ({name})");
                 self.add(addr.to_uppercase(), name);
             }
