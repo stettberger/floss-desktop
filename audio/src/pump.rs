@@ -100,7 +100,21 @@ fn run(addr: &str, mut sock: UnixStream, ring: Ring, stop: &AtomicBool) {
         }
     }
 
+    let mut last_report = std::time::Instant::now();
+    let mut reported_padded = 0usize;
     while !stop.load(Ordering::Relaxed) {
+        // A running total now and then: browsers keep their stream open, so
+        // the sink may never go idle and the summary below never come.
+        if last_report.elapsed() >= Duration::from_secs(60) {
+            last_report = std::time::Instant::now();
+            log::info!(
+                "{addr}: {:.0} s of audio so far, {:.2} s silence filled in ({:.2} s in the last minute)",
+                played as f64 / BYTES_PER_SEC as f64,
+                padded as f64 / BYTES_PER_SEC as f64,
+                (padded - reported_padded) as f64 / BYTES_PER_SEC as f64
+            );
+            reported_padded = padded;
+        }
         let n = ring.pop_slice(&mut buf);
         let r = if n > 0 {
             played += n;
