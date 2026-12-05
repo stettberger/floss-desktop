@@ -110,8 +110,9 @@ impl Callback {
         log::debug!("HFP volume {addr}: {volume}");
     }
     fn on_hfp_audio_disconnected(&self, addr: String) {
-        // The SCO thread notices on its own when the socket closes.
-        log::info!("{addr}: call audio disconnected by Floss or the headset");
+        // Comes for every end of call, ours included; the SCO thread notices
+        // on its own when the socket closes.
+        log::debug!("{addr}: Floss reports call audio disconnected");
     }
 }
 
