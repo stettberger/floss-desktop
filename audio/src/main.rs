@@ -17,6 +17,8 @@
 //!   microphone node starts it: mic samples go to the source node, and what
 //!   plays to the headset's sink goes to the headset, downmixed and
 //!   resampled to the voice codec, since Floss cannot run A2DP meanwhile.
+//! - `volume`: the sink's volume as the headset's own (AVRCP absolute
+//!   volume, HFP speaker gain), both ways, where the headset supports it.
 //!
 //! The two halves talk through channels: `Cmd` to the PipeWire loop, `Up`
 //! back to the Floss side.
@@ -26,6 +28,7 @@ mod pump;
 mod pw;
 mod resample;
 mod sco;
+mod volume;
 
 use std::sync::{Arc, Mutex};
 
@@ -47,8 +50,13 @@ pub type MicRing = Arc<Mutex<ringbuf::HeapProd<u8>>>;
 pub enum Cmd {
     /// A headset is ready for audio: create its sink, and with HFP its
     /// microphone.
-    Add { addr: String, name: String, hfp: bool },
+    /// `hw_volume`: the headset takes AVRCP absolute volume.
+    Add { addr: String, name: String, hfp: bool, hw_volume: bool },
     Remove(String),
+    /// Whether the sink's volume is the headset's (else PipeWire applies it).
+    HwVolume { addr: String, on: bool },
+    /// The headset changed its volume: show it on the sink (linear).
+    Volume { addr: String, linear: f32 },
     /// btadapterd went away: drop all sinks.
     Clear,
 }
@@ -67,6 +75,9 @@ pub enum Up {
     /// Something records from the microphone: start a call (SCO).
     MicOn { addr: String },
     MicOff { addr: String },
+    /// The sink's volume changed (linear, mean of the channels); only sent
+    /// while the sink has hardware volume.
+    Volume { addr: String, linear: f32 },
 }
 
 fn main() {

@@ -71,10 +71,18 @@ Gefunden:
 - **Diagnose:** `FLOSS_PIPEWIRE_SCO_DUMP=<datei>` schreibt die Rohdaten vom SCO-Socket mit, `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS=6` erzwingt CVSD; Floss' Debug-Log: `busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/logging org.chromium.bluetooth.Logging SetDebugLogging b true` (zeigt Paketverlust und PLC-Statistik).
 - **`scripts/gate1.sh update`:** neue Builds einspielen, ohne `/var/lib/bluetooth` anzufassen (Pairings bleiben).
 
+### Lautstärke (5.12.2026)
+
+- **Hardware-Lautstärke:** Kann der Kopfhörer AVRCP Absolute Volume, ist der Regler seines PipeWire-Ausgangs seine eigene Lautstärke: `SetVolume` 0..127, im Call zusätzlich `SetHfpVolume` 0..15, kubisch abgebildet wie bei bluez5. PipeWire lässt die Samples dann in Ruhe (`softVolumes` 1, wie PipeWires RAOP-Ausgang). Meldet der Kopfhörer eine Lautstärke (Tasten, nach dem Verbinden), folgt der Regler; eine Meldung, die nur bestätigt, was wir geschickt haben, wird ignoriert, damit der Regler beim Ziehen nicht zurückspringt. Ohne Absolute Volume regelt PipeWire wie bisher.
+- **Startlautstärke kommt vom Rechner.** Floss reicht die erste Lautstärkemeldung des Kopfhörers absichtlich nicht weiter (`Device::HandleVolumeChanged`: die Interim-Antwort meldet nur Unterstützung; wie unter ChromeOS setzt der Rechner die Lautstärke). Die Brücke schickt deshalb beim Verbinden den Reglerwert, höchstens 50 % (kubisch), damit ein neuer Kopfhörer nicht mit 100 % startet. Spätere Änderungen am Kopfhörer meldet Floss nur für das aktive A2DP-Gerät; die Brücke macht einen neuen Kopfhörer deshalb gleich aktiv, wenn nichts anderes spielt.
+- **P40i:** kann Absolute Volume, Stufen klar hörbar.
+- **Lücke:** Ob ein Kopfhörer, der beim Start der Brücke schon verbunden ist, Absolute Volume kann, verrät Floss nicht (es gibt kein Getter); die Brücke schaltet um, sobald er eine Lautstärke meldet, sonst erst nach dem nächsten Verbinden. Abhilfe wäre, es je Adresse zu merken.
+- **Pegelanzeigen starten keinen Call mehr.** pavucontrol (und Desktop-Einstellungen) nehmen zur Pegelanzeige von jeder Quelle auf; das startete beim P40i einen Call, und Musik lief über SCO. Solche Aufnahmen sind passiv (`node.passive`, der Link bekommt `link.passive`); die Brücke zählt nur nicht-passive Links. PipeWires Link-Info trägt die Props nur in der ersten Meldung.
+
 ### Fahrplan Audio „in alle Richtungen“
 
 1. **Mikrofon (HFP):** erledigt (s. o.). Offen: Mikrofonpegel/Gain, LC3-SWB testen (braucht ein Headset damit).
-2. **AVRCP-Lautstärke:** Hardware-Lautstärke statt Software-Gain, synchron in beide Richtungen (`SetVolume`/`OnAbsoluteVolumeChanged`), Tasten am Kopfhörer.
+2. **AVRCP-Lautstärke:** erledigt (s. o.). Offen: Absolute-Volume-Fähigkeit je Adresse merken; Mikrofon-Gain (Floss bietet kein VGM, also in Software).
 3. **Taktanpassung:** Den Füllstand regeln, indem `floss-pipewire` PipeWire die Rate leicht anpassen lässt (adaptive resampling), statt aufzufüllen oder zu verwerfen.
 4. **AAC:** Floss mit `bt_nonstandard_codecs`, MMC-Daemon und FFmpeg bauen.
 5. **LE Audio (LC3):** Floss' Host-Datenpfad `.lea_data` anbinden.

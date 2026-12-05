@@ -132,11 +132,42 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=60)
             user("systemctl --user stop play2.service || true")
 
+        with subtest("the sink's volume is the headset's (AVRCP absolute volume)"):
+            machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'avrcp: connected'", timeout=60)
+            # Floss keeps the headset's own volume to itself at connect; the
+            # bridge sets one: the sink's 100 %, capped at half (64).
+            machine.wait_until_succeeds("grep -qx 64 /run/bumble-avrcp-volume", timeout=60)
+            sink_id = user("pw-cli info ${node} | sed -n 's/^[* \\t]*id: //p'").strip()
+
+            def volume():
+                return float(user(f"wpctl get-volume {sink_id}").split()[1])
+
+            # wpctl shows the cubic volume, the headset gets 127 times that.
+            assert abs(volume() - 64 / 127) < 0.01, f"sink volume {volume()}, not the headset's 64/127"
+            user(f"wpctl set-volume {sink_id} 0.25")
+            machine.wait_until_succeeds("grep -qx 32 /run/bumble-avrcp-volume", timeout=30)
+            # No double attenuation: PipeWire leaves the samples alone.
+            machine.succeed(
+                f"runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-dump {sink_id}"
+                " | tr -d ' \\n' | grep -Eq '\"softVolumes\":\\[1(\\.0+)?,1(\\.0+)?\\]'"
+            )
+            # The headset's buttons move the slider.
+            machine.succeed("echo 100 > /run/bumble-avrcp-press")
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q '${headset}: headset volume 100/127'", timeout=30
+            )
+            retry(lambda _: abs(volume() - 100 / 127) < 0.01, timeout_seconds=10)
+
         with subtest("the headset has a microphone"):
             machine.wait_until_succeeds(
                 "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${mic}",
                 timeout=30,
             )
+
+        with subtest("a level meter on the microphone does not start a call"):
+            # pavucontrol and desktop settings record passively for their meters.
+            user("timeout 4 pw-record -P '{ node.passive = true }' --target ${mic} /dev/null || true")
+            machine.fail("journalctl _UID=1000 | grep -q 'call audio up'")
 
         with subtest("recording from it starts a call and hears the headset"):
             user("systemd-run --user --unit=rec pw-record --target ${mic} /tmp/mic.wav")

@@ -375,7 +375,8 @@ SCO_RX = "/run/bumble-sco-rx"
 async def a2dp_headset(shared, with_hfp=False):
     """A BR/EDR headset: A2DP sink with SBC. Counts the media packets it
     receives in PACKETS and logs stream start and suspend. With HFP also a
-    hands-free unit (see hands_free)."""
+    hands-free unit (see hands_free). AVRCP with absolute volume (see
+    avrcp_volume)."""
     from bumble import a2dp, avdtp
     from bumble.device import DeviceConfiguration
 
@@ -405,6 +406,7 @@ async def a2dp_headset(shared, with_hfp=False):
     dev.sdp_service_records = {0x00010001: a2dp.make_audio_sink_service_sdp_records(0x00010001)}
     if with_hfp:
         hands_free(dev)
+    avrcp_volume(dev)
     await dev.power_on()
     # No SMP over BR/EDR: Floss would try to derive LE keys through it
     # (CTKD), which Bumble refuses without Secure Connections, and Floss
@@ -454,6 +456,48 @@ async def a2dp_headset(shared, with_hfp=False):
     avdtp.Listener.for_device(dev).on("connection", on_connection)
     logger.info("headset %s (%s): A2DP sink ready", HEADSET_ADDRESS, HEADSET_NAME)
     return dev
+
+
+AVRCP_VOLUME = "/run/bumble-avrcp-volume"
+AVRCP_PRESS = "/run/bumble-avrcp-press"
+
+
+def avrcp_volume(dev):
+    """AVRCP target with absolute volume, starting at 40 of 127. Writes every
+    volume the audio gateway sets to AVRCP_VOLUME. A step written to
+    AVRCP_PRESS is taken as the volume buttons: the headset goes there and
+    tells the gateway."""
+    from bumble import avrcp
+
+    class Volume(avrcp.Delegate):
+        async def set_absolute_volume(self, volume):
+            logger.info("avrcp: volume set to %d", volume)
+            self.volume = volume
+            with open(AVRCP_VOLUME, "w") as f:
+                f.write(f"{volume}\n")
+
+    delegate = Volume(supported_events=[avrcp.EventId.VOLUME_CHANGED])
+    delegate.volume = 40
+    protocol = avrcp.Protocol(delegate)
+    protocol.listen(dev)
+    protocol.on(protocol.EVENT_START, lambda: logger.info("avrcp: connected"))
+    dev.sdp_service_records[0x00010003] = avrcp.TargetServiceSdpRecord(0x00010003).to_service_attributes()
+    dev.sdp_service_records[0x00010004] = avrcp.ControllerServiceSdpRecord(0x00010004).to_service_attributes()
+
+    async def buttons():
+        while True:
+            await asyncio.sleep(0.2)
+            try:
+                with open(AVRCP_PRESS) as f:
+                    volume = int(f.read())
+                os.unlink(AVRCP_PRESS)
+            except (FileNotFoundError, ValueError):
+                continue
+            logger.info("avrcp: buttons to %d", volume)
+            delegate.volume = volume
+            protocol.notify_volume_changed(volume)
+
+    asyncio.get_event_loop().create_task(buttons())
 
 
 def hands_free(dev):

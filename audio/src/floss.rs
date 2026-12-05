@@ -15,9 +15,15 @@
 //!   the call audio; the listener gets one byte with the codec (1 CVSD,
 //!   2 mSBC, 4 LC3) or 0, and the stack creates .sco_data once the SCO link
 //!   is up. While a call runs, Floss refuses StartAudioRequest.
+//! - AVRCP absolute volume: SetVolume(0..127) goes to the one device with
+//!   AVRCP; OnAbsoluteVolumeChanged carries no address. Floss holds back a
+//!   volume that comes before the headset is fully connected and delivers it
+//!   right after OnBluetoothAudioDeviceAdded. HFP: SetHfpVolume(0..15, addr)
+//!   and OnHfpVolumeChanged (AT+VGS), the speaker gain during calls.
 
 use crate::pump::Pump;
 use crate::sco::Sco;
+use crate::volume::{self, AVRCP_MAX, HFP_MAX};
 use crate::{Cmd, MicRing, Ring, Up};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -71,11 +77,16 @@ trait Media {
     fn set_hfp_active_device(&self, address: &str) -> zbus::Result<()>;
     fn start_sco_call(&self, address: &str, sco_offload: bool, disabled_codecs: i32, listener: Fd<'_>) -> zbus::Result<bool>;
     fn stop_sco_call(&self, address: &str, listener: Fd<'_>) -> zbus::Result<()>;
+    fn set_volume(&self, volume: u8) -> zbus::Result<()>;
+    fn set_hfp_volume(&self, volume: u8, address: &str) -> zbus::Result<()>;
 }
 
 enum Note {
-    Added { addr: String, name: String, hfp: bool },
+    Added { addr: String, name: String, hfp: bool, hw_volume: bool },
     Removed(String),
+    AbsVolumeSupported(bool),
+    AbsVolume(u8),
+    HfpVolume { addr: String, volume: u8 },
 }
 
 struct Callback {
@@ -93,8 +104,9 @@ impl Callback {
         let name = dict_str(&device, "name").unwrap_or_default();
         // HfpCodecFormat bits; 0 when the headset has no HFP.
         let hfp = device.get("hfp_cap").and_then(|v| i32::try_from(v).ok()).unwrap_or(0) != 0;
+        let hw_volume = device.get("absolute_volume").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
         log::info!("headset ready: {addr} ({name}){}", if hfp { ", with microphone" } else { "" });
-        let _ = self.tx.send(Note::Added { addr: addr.to_uppercase(), name, hfp });
+        let _ = self.tx.send(Note::Added { addr: addr.to_uppercase(), name, hfp, hw_volume });
     }
     fn on_bluetooth_audio_device_removed(&self, addr: String) {
         log::info!("headset gone: {addr}");
@@ -102,12 +114,15 @@ impl Callback {
     }
     fn on_absolute_volume_supported_changed(&self, supported: bool) {
         log::debug!("absolute volume supported: {supported}");
+        let _ = self.tx.send(Note::AbsVolumeSupported(supported));
     }
     fn on_absolute_volume_changed(&self, volume: u8) {
         log::debug!("absolute volume: {volume}");
+        let _ = self.tx.send(Note::AbsVolume(volume));
     }
     fn on_hfp_volume_changed(&self, volume: u8, addr: String) {
         log::debug!("HFP volume {addr}: {volume}");
+        let _ = self.tx.send(Note::HfpVolume { addr: addr.to_uppercase(), volume });
     }
     fn on_hfp_audio_disconnected(&self, addr: String) {
         // Comes for every end of call, ours included; the SCO thread notices
@@ -129,6 +144,17 @@ const HANDSFREE: u16 = 0x111e;
 struct Rings {
     speaker: Ring,
     mic: Option<MicRing>,
+}
+
+/// A headset's hardware volume.
+#[derive(Default)]
+struct HwVolume {
+    hfp: bool,
+    /// It takes AVRCP absolute volume: the sink's volume is the headset's.
+    on: bool,
+    /// The last step sent or reported, so echoes are not sent again.
+    avrcp: Option<u8>,
+    hfp_step: Option<u8>,
 }
 
 /// What a headset's audio path is doing right now.
@@ -165,6 +191,7 @@ struct Bridge {
     cmd: pipewire::channel::Sender<Cmd>,
     media: Option<MediaProxy<'static>>,
     sinks: HashSet<String>,
+    volumes: HashMap<String, HwVolume>,
     rings: HashMap<String, Rings>,
     /// The headset whose sink plays, and the one whose mic records.
     playing: Option<String>,
@@ -186,6 +213,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
         cmd,
         media: None,
         sinks: HashSet::new(),
+        volumes: HashMap::new(),
         rings: HashMap::new(),
         playing: None,
         recording: None,
@@ -220,8 +248,14 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
                 }
             }
             Some(n) = notes.recv() => match n {
-                Note::Added { addr, name, hfp } => b.add(addr, name, hfp),
+                Note::Added { addr, name, hfp, hw_volume } => {
+                    b.add(addr.clone(), name, hfp, hw_volume);
+                    b.make_active(&addr).await;
+                }
                 Note::Removed(addr) => b.remove(&addr).await,
+                Note::AbsVolumeSupported(on) => b.abs_volume_supported(on),
+                Note::AbsVolume(step) => b.abs_volume(step),
+                Note::HfpVolume { addr, volume } => b.hfp_volume(&addr, volume),
             },
             Some(u) = up.recv() => {
                 match u {
@@ -242,6 +276,10 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
                         if b.recording.as_deref() == Some(&addr) {
                             b.recording = None;
                         }
+                    }
+                    Up::Volume { addr, linear } => {
+                        b.sink_volume(&addr, linear).await;
+                        continue;
                     }
                 }
                 b.reconcile().await;
@@ -311,8 +349,10 @@ impl Bridge {
                 if name.is_empty() {
                     name = dict_str(&dev, "name").unwrap_or_default();
                 }
+                // Whether it takes absolute volume shows with its first report.
                 log::info!("headset already connected: {addr} ({name})");
-                self.add(addr.to_uppercase(), name, hfp);
+                self.add(addr.to_uppercase(), name, hfp, false);
+                self.make_active(&addr.to_uppercase()).await;
             }
         }
         Ok(())
@@ -327,15 +367,119 @@ impl Bridge {
         }
         self.media = None;
         self.sinks.clear();
+        self.volumes.clear();
         self.rings.clear();
         self.playing = None;
         self.recording = None;
         let _ = self.cmd.send(Cmd::Clear);
     }
 
-    fn add(&mut self, addr: String, name: String, hfp: bool) {
+    fn add(&mut self, addr: String, name: String, hfp: bool, hw_volume: bool) {
         if self.sinks.insert(addr.clone()) {
-            let _ = self.cmd.send(Cmd::Add { addr, name, hfp });
+            self.volumes.insert(addr.clone(), HwVolume { hfp, on: hw_volume, ..Default::default() });
+            let _ = self.cmd.send(Cmd::Add { addr, name, hfp, hw_volume });
+        }
+    }
+
+    /// Makes a new headset Floss' active media device unless another one
+    /// plays: Floss passes on the headset's volume buttons only for the
+    /// active device.
+    async fn make_active(&self, addr: &str) {
+        if self.active.is_some() {
+            return;
+        }
+        let Some(media) = &self.media else { return };
+        if let Err(e) = media.set_active_device(addr).await {
+            log::debug!("{addr}: SetActiveDevice: {e}");
+        }
+    }
+
+    /// The headset Floss' address-less AVRCP volume callbacks are about:
+    /// Floss keeps one media device connected, so the only one we have, else
+    /// the one in use.
+    fn avrcp_headset(&self) -> Option<String> {
+        if self.sinks.len() == 1 {
+            return self.sinks.iter().next().cloned();
+        }
+        self.active.as_ref().map(|a| a.addr().to_string()).or_else(|| self.playing.clone())
+    }
+
+    fn set_hw_volume(&mut self, addr: &str, on: bool) {
+        let Some(v) = self.volumes.get_mut(addr) else { return };
+        if v.on != on {
+            v.on = on;
+            v.avrcp = None;
+            v.hfp_step = None;
+            let _ = self.cmd.send(Cmd::HwVolume { addr: addr.to_string(), on });
+        }
+    }
+
+    fn abs_volume_supported(&mut self, on: bool) {
+        if let Some(addr) = self.avrcp_headset() {
+            self.set_hw_volume(&addr, on);
+        }
+    }
+
+    /// The headset reports its AVRCP volume (its buttons, or right after
+    /// connecting). A report also proves it supports absolute volume, which
+    /// we cannot ask Floss for a headset that was connected before we started.
+    fn abs_volume(&mut self, step: u8) {
+        let Some(addr) = self.avrcp_headset() else {
+            log::debug!("absolute volume {step} for no headset of ours");
+            return;
+        };
+        self.set_hw_volume(&addr, true);
+        let Some(v) = self.volumes.get_mut(&addr) else { return };
+        // The headset confirming what we sent: the slider is right already
+        // (and may have moved on).
+        if v.avrcp == Some(step) {
+            return;
+        }
+        log::info!("{addr}: headset volume {step}/{AVRCP_MAX}");
+        v.avrcp = Some(step);
+        let linear = volume::from_hw(step, AVRCP_MAX);
+        v.hfp_step = Some(volume::to_hw(linear, HFP_MAX));
+        let _ = self.cmd.send(Cmd::Volume { addr, linear });
+    }
+
+    /// The headset reports its HFP speaker gain. That is the volume only
+    /// during a call; at other times AVRCP has the say.
+    fn hfp_volume(&mut self, addr: &str, step: u8) {
+        let in_call = matches!(&self.active, Some(Active::Sco { addr: a, .. }) if a == addr);
+        let Some(v) = self.volumes.get_mut(addr) else { return };
+        v.hfp_step = Some(step);
+        if !(v.on && in_call) {
+            return;
+        }
+        log::info!("{addr}: call volume {step}/{HFP_MAX}");
+        let linear = volume::from_hw(step, HFP_MAX);
+        v.avrcp = Some(volume::to_hw(linear, AVRCP_MAX));
+        let _ = self.cmd.send(Cmd::Volume { addr: addr.to_string(), linear });
+    }
+
+    /// A volume control changed the sink's volume: pass it to the headset,
+    /// for music and calls alike.
+    async fn sink_volume(&mut self, addr: &str, linear: f32) {
+        let Some(media) = &self.media else { return };
+        let Some(v) = self.volumes.get_mut(addr) else { return };
+        if !v.on {
+            return;
+        }
+        let step = volume::to_hw(linear, AVRCP_MAX);
+        if v.avrcp != Some(step) {
+            v.avrcp = Some(step);
+            log::debug!("{addr}: SetVolume {step}");
+            if let Err(e) = media.set_volume(step).await {
+                log::warn!("{addr}: SetVolume: {e}");
+            }
+        }
+        let step = volume::to_hw(linear, HFP_MAX);
+        if v.hfp && v.hfp_step != Some(step) {
+            v.hfp_step = Some(step);
+            log::debug!("{addr}: SetHfpVolume {step}");
+            if let Err(e) = media.set_hfp_volume(step, addr).await {
+                log::warn!("{addr}: SetHfpVolume: {e}");
+            }
         }
     }
 
@@ -350,6 +494,7 @@ impl Bridge {
             self.recording = None;
         }
         self.rings.remove(addr);
+        self.volumes.remove(addr);
         if self.sinks.remove(addr) {
             let _ = self.cmd.send(Cmd::Remove(addr.to_string()));
         }

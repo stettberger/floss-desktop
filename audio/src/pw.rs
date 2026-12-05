@@ -1,13 +1,14 @@
 //! The PipeWire half: per headset one `Audio/Sink` node, and with HFP one
 //! `Audio/Source` node for its microphone.
 
+use crate::volume;
 use crate::{Cmd, MicRing, Ring, Up, BYTES_PER_SEC, CHANNELS, FRAME, MIC_RATE, RATE};
 use pipewire as pw;
 use pw::properties::PropertiesBox;
 use pw::spa;
 use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,42 @@ struct Stream {
 struct Node {
     sink: Stream,
     mic: Option<Stream>,
+    vol: Rc<SinkVolume>,
+}
+
+/// The sink's volume as far as hardware volume needs it.
+#[derive(Default)]
+struct SinkVolume {
+    /// The headset applies the volume; PipeWire's soft volume stays at 1.
+    hw: Cell<bool>,
+    /// The last `channelVolumes`.
+    channel: RefCell<Vec<f32>>,
+}
+
+impl SinkVolume {
+    /// Hardware volume starts: the headset gets the sink's volume, at most
+    /// START_MAX, and the sink shows what it got.
+    fn start_hw(&self, stream: &pw::stream::Stream, addr: &str, up: &UnboundedSender<Up>) {
+        let current = {
+            let c = self.channel.borrow();
+            if c.is_empty() { 1.0 } else { volume::mean(&c) }
+        };
+        let linear = current.min(volume::START_MAX);
+        let channels = self.channel.borrow().len().max(CHANNELS as usize);
+        *self.channel.borrow_mut() = vec![linear; channels];
+        self.apply(stream);
+        let _ = up.send(Up::Volume { addr: addr.to_string(), linear });
+    }
+
+    /// Applies the current mode to the stream.
+    fn apply(&self, stream: &pw::stream::Stream) {
+        let channel = self.channel.borrow();
+        if channel.is_empty() {
+            return;
+        }
+        let soft = if self.hw.get() { vec![1.0; channel.len()] } else { channel.clone() };
+        volume::set(stream, &channel, &soft);
+    }
 }
 
 impl Node {
@@ -74,8 +111,8 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
     let _registry_listener = registry
         .add_listener_local()
         .global({
-            let (m, up) = (mic_links.clone(), up.clone());
-            move |g| m.borrow_mut().global(g, &up)
+            let (m, up, r) = (mic_links.clone(), up.clone(), registry.clone());
+            move |g| MicLinks::global(&m, &r, g, &up)
         })
         .global_remove({
             let (m, up) = (mic_links.clone(), up.clone());
@@ -88,15 +125,17 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
         let nodes = nodes.clone();
         let core = core.clone();
         move |cmd| match cmd {
-            Cmd::Add { addr, name, hfp } => {
+            Cmd::Add { addr, name, hfp, hw_volume } => {
                 if nodes.borrow().contains_key(&addr) {
                     return;
                 }
-                let (sink, speaker) = match make_sink(&core, &addr, &name, up.clone()) {
+                let vol = Rc::new(SinkVolume::default());
+                vol.hw.set(hw_volume);
+                let (sink, speaker) = match make_sink(&core, &addr, &name, up.clone(), vol.clone()) {
                     Ok(s) => s,
                     Err(e) => return log::error!("sink for {addr}: {e}"),
                 };
-                log::info!("sink for {addr} ({name})");
+                log::info!("sink for {addr} ({name}){}", if hw_volume { ", volume in the headset" } else { "" });
                 let (mic, mic_ring) = if hfp {
                     match make_mic(&core, &addr, &name) {
                         Ok((m, r)) => {
@@ -112,7 +151,31 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
                     (None, None)
                 };
                 let _ = up.send(Up::Nodes { addr: addr.clone(), speaker, mic: mic_ring });
-                nodes.borrow_mut().insert(addr, Node { sink, mic });
+                if hw_volume {
+                    vol.start_hw(&sink.stream, &addr, &up);
+                }
+                nodes.borrow_mut().insert(addr, Node { sink, mic, vol });
+            }
+            Cmd::HwVolume { addr, on } => {
+                if let Some(n) = nodes.borrow().get(&addr) {
+                    if n.vol.hw.replace(on) != on {
+                        log::info!("{addr}: volume {}", if on { "in the headset" } else { "in PipeWire" });
+                        if on {
+                            n.vol.start_hw(&n.sink.stream, &addr, &up);
+                        } else {
+                            n.vol.apply(&n.sink.stream);
+                        }
+                    }
+                }
+            }
+            Cmd::Volume { addr, linear } => {
+                if let Some(n) = nodes.borrow().get(&addr) {
+                    let channels = n.vol.channel.borrow().len().max(CHANNELS as usize);
+                    *n.vol.channel.borrow_mut() = vec![linear; channels];
+                    if n.vol.hw.get() {
+                        n.vol.apply(&n.sink.stream);
+                    }
+                }
             }
             Cmd::Remove(addr) => {
                 if let Some(n) = nodes.borrow_mut().remove(&addr) {
@@ -148,47 +211,100 @@ fn mic_node_addr(name: &str) -> Option<String> {
 }
 
 /// Counts links out of our microphone nodes and reports MicOn on the first,
-/// MicOff when the last is gone.
+/// MicOff when the last is gone. Passive links do not count: level meters
+/// (pavucontrol, desktop settings) record from every source that way, and
+/// must not start a call. Whether a link is passive is only in its info,
+/// so each is bound.
 #[derive(Default)]
 struct MicLinks {
     /// Node id -> headset address.
     nodes: HashMap<u32, String>,
-    /// Link id -> headset address.
-    links: HashMap<u32, String>,
+    links: HashMap<u32, MicLink>,
     users: HashMap<String, usize>,
 }
 
+struct MicLink {
+    addr: String,
+    /// Counted as a user (not passive).
+    counted: bool,
+    _proxy: pw::link::Link,
+    _listener: Option<pw::link::LinkListener>,
+}
+
 impl MicLinks {
-    fn global(&mut self, g: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>, up: &UnboundedSender<Up>) {
+    fn global(
+        this: &Rc<RefCell<MicLinks>>,
+        registry: &pw::registry::RegistryRc,
+        g: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>,
+        up: &UnboundedSender<Up>,
+    ) {
         let Some(props) = g.props else { return };
         match g.type_ {
             pw::types::ObjectType::Node => {
                 if let Some(addr) = props.get(*pw::keys::NODE_NAME).and_then(mic_node_addr) {
-                    self.nodes.insert(g.id, addr);
+                    this.borrow_mut().nodes.insert(g.id, addr);
                 }
             }
             pw::types::ObjectType::Link => {
                 let out = props.get(*pw::keys::LINK_OUTPUT_NODE).and_then(|n| n.parse::<u32>().ok());
-                let Some(addr) = out.and_then(|n| self.nodes.get(&n)).cloned() else { return };
-                let users = self.users.entry(addr.clone()).or_default();
-                *users += 1;
-                log::debug!("{addr} mic: link {} ({users} now)", g.id);
-                if *users == 1 {
-                    let _ = up.send(Up::MicOn { addr: addr.clone() });
-                }
-                self.links.insert(g.id, addr);
+                let Some(addr) = out.and_then(|n| this.borrow().nodes.get(&n).cloned()) else { return };
+                let proxy: pw::link::Link = match registry.bind(g) {
+                    Ok(p) => p,
+                    Err(e) => return log::warn!("{addr} mic: binding link {}: {e}", g.id),
+                };
+                let id = g.id;
+                let listener = proxy
+                    .add_listener_local()
+                    .info({
+                        let (this, up) = (Rc::downgrade(this), up.clone());
+                        move |info| {
+                            // Later infos (state changes) come without props.
+                            if !info.change_mask().contains(pw::link::LinkChangeMask::PROPS) {
+                                return;
+                            }
+                            let Some(props) = info.props() else { return };
+                            let passive = props.get("link.passive") == Some("true");
+                            if let Some(this) = this.upgrade() {
+                                this.borrow_mut().link_info(id, passive, &up);
+                            }
+                        }
+                    })
+                    .register();
+                this.borrow_mut()
+                    .links
+                    .insert(id, MicLink { addr, counted: false, _proxy: proxy, _listener: Some(listener) });
             }
             _ => {}
         }
     }
 
+    fn link_info(&mut self, id: u32, passive: bool, up: &UnboundedSender<Up>) {
+        let Some(link) = self.links.get_mut(&id) else { return };
+        if link.counted || passive {
+            if passive {
+                log::debug!("{} mic: link {id} is passive (a level meter?)", link.addr);
+            }
+            return;
+        }
+        link.counted = true;
+        let users = self.users.entry(link.addr.clone()).or_default();
+        *users += 1;
+        log::debug!("{} mic: link {id} ({users} now)", link.addr);
+        if *users == 1 {
+            let _ = up.send(Up::MicOn { addr: link.addr.clone() });
+        }
+    }
+
     fn remove(&mut self, id: u32, up: &UnboundedSender<Up>) {
-        if let Some(addr) = self.links.remove(&id) {
-            let users = self.users.entry(addr.clone()).or_default();
+        if let Some(link) = self.links.remove(&id) {
+            if !link.counted {
+                return;
+            }
+            let users = self.users.entry(link.addr.clone()).or_default();
             *users = users.saturating_sub(1);
-            log::debug!("{addr} mic: link {id} gone ({users} left)");
+            log::debug!("{} mic: link {id} gone ({users} left)", link.addr);
             if *users == 0 {
-                let _ = up.send(Up::MicOff { addr });
+                let _ = up.send(Up::MicOff { addr: link.addr });
             }
         } else if let Some(addr) = self.nodes.remove(&id) {
             self.users.remove(&addr);
@@ -224,6 +340,7 @@ fn make_sink(
     addr: &str,
     name: &str,
     up: UnboundedSender<Up>,
+    vol: Rc<SinkVolume>,
 ) -> Result<(Stream, Ring), pw::Error> {
     let mut props = PropertiesBox::new();
     for (k, v) in [
@@ -250,8 +367,23 @@ fn make_sink(
 
     let stream = StreamRc::new(core.clone(), &node_name(addr), props)?;
     let a = addr.to_string();
+    let a2 = addr.to_string();
+    let up2 = up.clone();
     let listener = stream
         .add_local_listener_with_user_data(())
+        // A volume control set the sink's volume. Our own set_param does not
+        // come back here.
+        .param_changed(move |stream, _, id, param| {
+            if id != spa::sys::SPA_PARAM_Props {
+                return;
+            }
+            let Some(channel) = param.and_then(volume::channel_volumes) else { return };
+            *vol.channel.borrow_mut() = channel.clone();
+            if vol.hw.get() {
+                vol.apply(stream);
+                let _ = up2.send(Up::Volume { addr: a2.clone(), linear: volume::mean(&channel) });
+            }
+        })
         .state_changed(move |_, _, old, new| {
             log::debug!("{a}: {old:?} -> {new:?}");
             match new {
