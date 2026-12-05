@@ -53,7 +53,7 @@ Gefunden:
 
 `floss-pipewire` ([audio/](audio/), Rust) läuft als User-Dienst neben PipeWire. Jeder Kopfhörer, den Floss meldet oder der beim Start schon verbunden ist, wird ein PipeWire-Ausgang (`Audio/Sink`, S16LE 44,1 kHz stereo). Spielt etwas darauf, startet es Floss' A2DP-Weg (`SetActiveDevice`, `StartAudioRequest`) und pumpt PCM in `/var/run/bluetooth/audio/.a2dp_data`. Untergelaufene Stellen füllt es mit Stille, weil Floss das nicht tut. Wird der Ausgang still (WirePlumber pausiert ihn nach 5 s), stoppt es den Stream.
 
-- **Echte Hardware:** soundcore P40i neu gekoppelt (SSP über den Shim), Testton mit `pw-play` auf dem Ausgang ist zu hören. 3,6 s Audio, 0,01 s Stille aufgefüllt (das Startpolster).
+- **Echte Hardware:** soundcore P40i neu gekoppelt (SSP über den Shim), Testton mit `pw-play` auf dem Ausgang ist zu hören. 3,6 s Audio, 0,01 s Stille aufgefüllt (das Startpolster). Danach echte Musik (Punk) über den GNOME-Ausgang: klingt, wie sie soll, ohne Aussetzer.
 - **VM-Test `audio`** (grün, 8 Schritte): Bumble emuliert einen BR/EDR-Kopfhörer mit A2DP-Sink und SBC. Floss koppelt ihn, `floss-pipewire` legt den Ausgang an, `pw-play` spielt darauf, beim Kopfhörer kommen SBC-Pakete an; Pause, erneutes Abspielen und Trennen werden geprüft.
 - **Gefunden und behoben:**
   - Der D-Bus-Daemon verwarf Floss' Callbacks (root → Sitzung des Benutzers). Modul und gate1 erlauben jetzt `org.chromium.bluetooth.BluetoothMediaCallback` für root.
