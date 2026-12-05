@@ -81,8 +81,10 @@ in
       "d /run/bluetooth 0755 root root -"
     ];
 
+    # Floss only reads keys under a [Sysprops] section
+    # (sysprop/src/system_properties_chromeos.cc).
     environment.etc."floss/sysprops.conf" = lib.mkIf (cfg.sysprops != { }) {
-      text = lib.concatStringsSep "\n"
+      text = "[Sysprops]\n" + lib.concatStringsSep "\n"
         (lib.mapAttrsToList (k: v:
           "${k}=${if lib.isBool v then lib.boolToString v else toString v}") cfg.sysprops) + "\n";
     };

@@ -15,7 +15,7 @@ import os
 
 import bumble.logging
 from bumble import controller, hci, link
-from bumble.core import AdvertisingData
+from bumble.core import AdvertisingData, PhysicalTransport
 from bumble.device import Device
 from bumble.transport.common import ParserSource
 
@@ -77,8 +77,113 @@ def on_hci_inquiry_command(self, command):
 controller.Controller.on_hci_inquiry_command = on_hci_inquiry_command
 
 
+def on_hci_read_remote_version_information_command(self, command):
+    """Floss asks for this on every new connection; Bumble lacks it."""
+    self.send_hci_packet(
+        hci.HCI_Command_Status_Event(
+            status=hci.HCI_COMMAND_STATUS_PENDING,
+            num_hci_command_packets=1,
+            command_opcode=command.op_code,
+        )
+    )
+    ok = self.find_connection_by_handle(command.connection_handle) is not None
+    self.send_hci_packet(
+        hci.HCI_Read_Remote_Version_Information_Complete_Event(
+            status=hci.HCI_SUCCESS if ok else hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR,
+            connection_handle=command.connection_handle,
+            version=hci.HCI_VERSION_BLUETOOTH_CORE_5_0,
+            manufacturer_name=0xFFFF,
+            subversion=0,
+        )
+    )
+
+
+controller.Controller.on_hci_read_remote_version_information_command = (
+    on_hci_read_remote_version_information_command
+)
+
+
+# Bumble ignores the LE filter accept list: a pending LE connection only
+# matches advertisements from its peer_address. Floss connects through the
+# accept list (initiator_filter_policy 1, peer_address unused), so keep the
+# list and connect to its newest entry. Enough for tests with one peer.
+def _accept_list(self):
+    return self.__dict__.setdefault("_accept_list", [])
+
+
+def _wrap(name, fn):
+    orig = getattr(controller.Controller, name)
+
+    def wrapper(self, command):
+        fn(self, command)
+        return orig(self, command)
+
+    setattr(controller.Controller, name, wrapper)
+
+
+def _add(self, c):
+    if c.address not in _accept_list(self):
+        _accept_list(self).append(c.address)
+
+
+def _remove(self, c):
+    if c.address in _accept_list(self):
+        _accept_list(self).remove(c.address)
+
+
+def _connect(self, c):
+    if c.initiator_filter_policy == 1 and _accept_list(self):
+        c.peer_address = _accept_list(self)[-1]
+        logger.info("--- accept-list connection to %s", c.peer_address)
+    # "Resolvable or public" (2) without a resolving list means public;
+    # Bumble takes anything but PUBLIC as its (unset) random address.
+    if c.own_address_type == hci.OwnAddressType.RESOLVABLE_OR_PUBLIC or (
+        c.own_address_type == hci.OwnAddressType.RANDOM and bytes(self.random_address) == bytes(6)
+    ):
+        c.own_address_type = hci.OwnAddressType.PUBLIC
+
+
+_orig_send_acl = link.LocalLink.send_acl_data
+
+
+def send_acl_data(self, sender_controller, destination_address, transport, data):
+    """Bumble's link sends LE data with the sender's random address as
+    source, whatever address the connection was made with; connections over
+    a public address then never see their data. Use the connection's own
+    address instead."""
+    conn = sender_controller.le_connections.get(destination_address)
+    if transport == PhysicalTransport.LE and conn is not None:
+        dest = self.find_le_controller(destination_address)
+        if dest is not None:
+            src = conn.self_address
+            asyncio.get_running_loop().call_soon(lambda: dest.on_link_acl_data(src, transport, data))
+        return
+    _orig_send_acl(self, sender_controller, destination_address, transport, data)
+
+
+link.LocalLink.send_acl_data = send_acl_data
+
+_wrap("on_hci_le_add_device_to_filter_accept_list_command", _add)
+_wrap("on_hci_le_remove_device_from_filter_accept_list_command", _remove)
+_wrap("on_hci_le_clear_filter_accept_list_command", lambda self, c: _accept_list(self).clear())
+_wrap("on_hci_le_create_connection_command", _connect)
+_wrap("on_hci_le_extended_create_connection_command", _connect)
+
+
 def on_hci_command_packet(self, command):
     handler = getattr(self, f"on_{command.name.lower()}", None)
+    if handler is None and isinstance(command, hci.HCI_AsyncCommand):
+        # Known command answered by an event later: the host waits for
+        # Command Status, a Command Complete makes Floss abort.
+        _orig_unsupported(self, command)  # logs the unsupported command
+        self.send_hci_packet(
+            hci.HCI_Command_Status_Event(
+                status=hci.HCI_ErrorCode.UNKNOWN_HCI_COMMAND_ERROR,
+                num_hci_command_packets=1,
+                command_opcode=command.op_code,
+            )
+        )
+        return
     if handler is None and not isinstance(command, hci.HCI_SyncCommand):
         _orig_unsupported(self, command)  # logs the unsupported command
         self.send_hci_packet(

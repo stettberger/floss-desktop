@@ -8,6 +8,9 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { pkgs, ... }: {
     imports = [ module ];
     services.floss.enable = true;
+    # Bumble's virtual link loses track of connections from a resolvable
+    # private address; connect with the public one. Also covers sysprops.
+    services.floss.sysprops."bluetooth.core.gap.le.privacy.enabled" = false;
     boot.kernelModules = [ "hci_vhci" ];
 
     # Emulated controller for Floss on /dev/vhci (hci0) and an advertising
@@ -101,6 +104,30 @@ pkgs.testers.runNixOSTest {
                 " | grep -q false",
                 timeout=30,
             )
+
+        with subtest("LE pairing with the Bumble peer (just works)"):
+            peer = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_01"
+            dev = "busctl --system {} org.bluez " + peer + " org.bluez.Device1 {}"
+            # Pair() returns when the bond is done.
+            machine.succeed(dev.format("--timeout=60 call", "Pair"))
+            machine.wait_until_succeeds(dev.format("get-property", "Paired") + " | grep -q true", timeout=30)
+            machine.wait_until_succeeds(dev.format("get-property", "Bonded") + " | grep -q true", timeout=30)
+            info = machine.succeed("bluetoothctl info F0:F0:F0:F0:F0:01")
+            print(info)
+            assert "Paired: yes" in info, info
+            machine.succeed("bluetoothctl devices Paired | grep -q F0:F0:F0:F0:F0:01")
+
+        with subtest("disconnect and remove the bonded peer"):
+            peer = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_01"
+            dev = "busctl --system {} org.bluez " + peer + " org.bluez.Device1 {}"
+            machine.wait_until_succeeds(dev.format("get-property", "Connected") + " | grep -q true", timeout=30)
+            machine.succeed(dev.format("call", "Disconnect"))
+            machine.wait_until_succeeds(dev.format("get-property", "Connected") + " | grep -q false", timeout=30)
+            machine.succeed(
+                "busctl --system call org.bluez /org/bluez/hci0 org.bluez.Adapter1 RemoveDevice o " + peer
+            )
+            machine.wait_until_fails("busctl --system introspect org.bluez " + peer, timeout=30)
+            machine.fail("bluetoothctl devices Paired | grep -q F0:F0:F0:F0:F0:01")
 
         with subtest("alias round trip"):
             machine.succeed("bluetoothctl system-alias floss-test")

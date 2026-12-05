@@ -621,6 +621,15 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             if old.discovering != info.discovering { a.discovering_changed(em).await?; }
             if old.uuids != info.uuids { a.u_u_i_ds_changed(em).await?; }
         }
+        // A change for a device we do not show is stale (e.g. Floss reports
+        // the bond state after RemoveDevice) unless it is in use: incoming
+        // connections and pairings create the object, as in bluetoothd.
+        Event::DeviceChanged { hci, device }
+            if !(device.paired || device.connected)
+                && !ctx.state.lock().await.devices.contains_key(&(hci, device.address)) =>
+        {
+            debug!("ignoring change of unknown device {}", device.address);
+        }
         Event::DeviceFound { hci, device } | Event::DeviceChanged { hci, device } => {
             update_device(ctx, hci, device).await?;
         }
@@ -692,6 +701,12 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
 async fn ask_agent(ctx: &Ctx, hci: i32, addr: Address, req: &PairingRequest) -> PairingReply {
     let agent = {
         let st = ctx.state.lock().await;
+        // Like bluetoothd: just-works pairing that we started ourselves (via
+        // Device1.Pair) needs no extra confirmation from the agent.
+        if matches!(req, PairingRequest::Consent) && st.pending_pair.contains_key(&(hci, addr)) {
+            debug!("just-works pairing initiated by Pair(): accepting");
+            return PairingReply::Confirm(true);
+        }
         st.default_agent
             .clone()
             .or_else(|| st.agents.last().map(|a| (a.owner.clone(), a.path.clone())))

@@ -355,3 +355,56 @@ async fn managed_objects_list_parents_first() {
         .destination("org.bluez").unwrap().path("/").unwrap().build().await.unwrap();
     assert_eq!(om.get_managed_objects().await.unwrap().len(), 1 + 2 + 16);
 }
+
+/// Just-works pairing started by Device1.Pair() is accepted without asking
+/// the agent, as bluetoothd does. (TestAgent has no RequestAuthorization, so
+/// asking it would end in a rejection.)
+#[tokio::test]
+async fn just_works_from_pair_needs_no_agent() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    client.object_server().at("/test/agent", TestAgent).await.unwrap();
+    client.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.AgentManager1"), "RegisterAgent",
+        &(ObjectPath::try_from("/test/agent").unwrap(), "KeyboardDisplay")).await.unwrap();
+
+    let c2 = client.clone();
+    let pair = tokio::spawn(async move {
+        c2.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+            "Pair", &()).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tree::handle_event(&ctx, Event::PairingRequest { hci: 0, address: addr(), request: PairingRequest::Consent })
+        .await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let calls = mock.calls();
+    assert!(calls.iter().any(|c| c.contains("Consent confirm true")), "{calls:?}");
+
+    tree::handle_event(&ctx, Event::BondFinished { hci: 0, address: addr(), status: 0 }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pair).await.unwrap().unwrap().unwrap();
+}
+
+/// After RemoveDevice, Floss still reports the (now cleared) bond state; that
+/// must not bring the object back. A connected unknown device does appear.
+#[tokio::test]
+async fn removed_device_stays_removed() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let path = "/org/bluez/hci0/dev_00_11_22_33_44_55";
+    client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.Adapter1"), "RemoveDevice",
+        &(ObjectPath::try_from(path).unwrap(),)).await.unwrap();
+    assert!(mock.calls().iter().any(|c| c.starts_with("remove")), "{:?}", mock.calls());
+
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: DeviceInfo::new(addr()) }).await.unwrap();
+    let om = zbus::fdo::ObjectManagerProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/").unwrap().build().await.unwrap();
+    let objs = om.get_managed_objects().await.unwrap();
+    assert!(!objs.contains_key(&OwnedObjectPath::try_from(path).unwrap()));
+
+    let mut d = DeviceInfo::new(addr());
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    let objs = om.get_managed_objects().await.unwrap();
+    assert!(objs.contains_key(&OwnedObjectPath::try_from(path).unwrap()));
+}
