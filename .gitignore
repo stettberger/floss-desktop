@@ -3,3 +3,4 @@ target/
 result
 result-*
 /build-floss/
+/vm-test.log

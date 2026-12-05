@@ -1,0 +1,16 @@
+--- a/floss/rust/linux/mgmt/src/config_util.rs
++++ b/floss/rust/linux/mgmt/src/config_util.rs
+@@ -169,7 +169,12 @@
+         Ok(p) => Some(p.into_os_string().into_string().ok()?),
+         Err(e) => {
+             log::debug!("Failed to get devpath for {} with error: {}", hci, e);
+-            None
++            // Virtual controllers (hci_vhci) have no parent device; use the
++            // hci node itself so they can be used for testing.
++            let p = std::fs::canonicalize(format!("{}/hci{}", HCI_DEVICES_DIR, hci.to_i32()))
++                .ok()?;
++            let p = p.into_os_string().into_string().ok()?;
++            p.starts_with("/sys/devices/virtual/").then_some(p)
+         }
+     }
+ }

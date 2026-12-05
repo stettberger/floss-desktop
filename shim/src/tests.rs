@@ -303,3 +303,55 @@ async fn failed_bond_maps_to_bluez_error() {
         e => panic!("unexpected {e}"),
     }
 }
+
+/// Floss can report an adapter as enabled (Changed) before it reports it as
+/// present (Added); seen in the VM test. Neither order may lose state.
+#[tokio::test]
+async fn adapter_changed_before_added() {
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    let info = AdapterInfo { hci: 0, name: "floss".into(), powered: true, ..Default::default() };
+    tree::handle_event(&ctx, Event::AdapterChanged(info)).await.unwrap();
+    tree::handle_event(&ctx, Event::AdapterAdded(AdapterInfo { hci: 0, ..Default::default() })).await.unwrap();
+
+    let props = zbus::fdo::PropertiesProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/org/bluez/hci0").unwrap().build().await.unwrap();
+    let powered = props.get("org.bluez.Adapter1".try_into().unwrap(), "Powered").await.unwrap();
+    assert_eq!(bool::try_from(&*powered).unwrap(), true);
+}
+
+/// bluetoothctl drops a Device1 that comes before its adapter in
+/// GetManagedObjects (seen in the VM test), so parents must come first.
+#[tokio::test]
+async fn managed_objects_list_parents_first() {
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    for hci in [1, 0] {
+        tree::handle_event(&ctx, Event::AdapterAdded(AdapterInfo { hci, ..Default::default() })).await.unwrap();
+        for last in 0..8u8 {
+            let d = DeviceInfo::new(Address([0x10, 0x20, 0x30, 0x40, 0x50, last]));
+            tree::handle_event(&ctx, Event::DeviceFound { hci, device: d }).await.unwrap();
+        }
+    }
+
+    let reply = client
+        .call_method(Some("org.bluez"), "/", Some("org.freedesktop.DBus.ObjectManager"), "GetManagedObjects", &())
+        .await
+        .unwrap();
+    let body = reply.body();
+    let raw: &[u8] = body.data();
+    let pos = |needle: &str| {
+        raw.windows(needle.len()).position(|w| w == needle.as_bytes()).unwrap_or_else(|| panic!("{needle} missing"))
+    };
+    let root = pos("/org/bluez\0");
+    for hci in [0, 1] {
+        let adapter = pos(&format!("/org/bluez/hci{hci}\0"));
+        let first_dev = pos(&format!("/org/bluez/hci{hci}/dev_"));
+        assert!(root < adapter && adapter < first_dev, "hci{hci}: {root} {adapter} {first_dev}");
+    }
+
+    // Still a plain a{oa{sa{sv}}} for ordinary clients.
+    let om = zbus::fdo::ObjectManagerProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/").unwrap().build().await.unwrap();
+    assert_eq!(om.get_managed_objects().await.unwrap().len(), 1 + 2 + 16);
+}

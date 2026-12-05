@@ -12,11 +12,10 @@ use log::{debug, info, warn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
-use zbus::fdo::ObjectManager;
 use zbus::message::Header;
 use zbus::names::{OwnedUniqueName, UniqueName};
-use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
+use zbus::object_server::{Interface, ObjectServer, SignalEmitter};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection};
 
 #[derive(Default)]
@@ -490,9 +489,82 @@ impl Battery {
 // ---------------------------------------------------------------------------
 // Setup and event handling
 
+// ---------------------------------------------------------------------------
+// org.freedesktop.DBus.ObjectManager at /
+
+/// Like `zbus::fdo::ObjectManager`, but `GetManagedObjects` lists parents
+/// before their children, as bluetoothd does. zbus returns a HashMap in
+/// arbitrary order, and bluetoothctl drops a Device1 whose adapter it has not
+/// seen yet (`client/main.c: device_added`), so devices went missing.
+/// Sorting by path puts every object after its ancestors.
+///
+/// zbus recognises an object manager by its interface name, so it still
+/// emits InterfacesAdded/InterfacesRemoved for everything below us.
+pub struct OrderedObjectManager {
+    ctx: Ctx,
+}
+
+type Props = HashMap<String, OwnedValue>;
+
+/// An object path that sorts by its string (`OwnedObjectPath` is not `Ord`)
+/// and goes on the wire as `o`.
+#[derive(PartialEq, Eq, PartialOrd, Ord, zbus::zvariant::Type)]
+#[zvariant(signature = "o")]
+pub struct SortedPath(String);
+
+impl serde::Serialize for SortedPath {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        ObjectPath::try_from(self.0.as_str()).map_err(serde::ser::Error::custom)?.serialize(s)
+    }
+}
+
+async fn props_of<I: Interface>(os: &ObjectServer, conn: &Connection, path: &str) -> Option<(String, Props)> {
+    let iface = os.interface::<_, I>(path).await.ok()?;
+    let props = iface.get().await.get_all(os, conn, None, iface.signal_emitter()).await.ok()?;
+    Some((I::name().to_string(), props))
+}
+
+#[interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl OrderedObjectManager {
+    async fn get_managed_objects(
+        &self,
+        #[zbus(object_server)] os: &ObjectServer,
+        #[zbus(connection)] conn: &Connection,
+    ) -> BTreeMap<SortedPath, HashMap<String, Props>> {
+        // Collect keys first: the property getters lock the state themselves.
+        let (adapters, devices): (Vec<i32>, Vec<(i32, Address)>) = {
+            let st = self.ctx.state.lock().await;
+            (st.adapters.keys().copied().collect(), st.devices.keys().copied().collect())
+        };
+        let mut objects: Vec<(String, Vec<Option<(String, Props)>>)> = vec![(
+            "/org/bluez".into(),
+            vec![props_of::<AgentManager>(os, conn, "/org/bluez").await],
+        )];
+        for hci in adapters {
+            let path = adapter_path(hci);
+            objects.push((path.clone(), vec![props_of::<Adapter>(os, conn, &path).await]));
+        }
+        for (hci, addr) in devices {
+            let path = device_path(hci, &addr);
+            let ifaces = vec![
+                props_of::<Device>(os, conn, &path).await,
+                props_of::<Battery>(os, conn, &path).await,
+            ];
+            objects.push((path, ifaces));
+        }
+        objects
+            .into_iter()
+            .filter_map(|(path, ifaces)| {
+                let ifaces: HashMap<_, _> = ifaces.into_iter().flatten().collect();
+                (!ifaces.is_empty()).then_some((SortedPath(path), ifaces))
+            })
+            .collect()
+    }
+}
+
 pub async fn export_root(ctx: &Ctx) -> zbus::Result<()> {
     let os = ctx.conn.object_server();
-    os.at("/", ObjectManager).await?;
+    os.at("/", OrderedObjectManager { ctx: ctx.clone() }).await?;
     os.at("/org/bluez", AgentManager { ctx: ctx.clone() }).await?;
     Ok(())
 }
@@ -510,7 +582,15 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
     debug!("event: {ev:?}");
     let os = ctx.conn.object_server();
     match ev {
+        // Floss may report an adapter as enabled before it reports it as
+        // present, so either event can come first. Added never overwrites
+        // what we already know; Changed for an unknown adapter adds it.
         Event::AdapterAdded(info) => {
+            let hci = info.hci;
+            ctx.state.lock().await.adapters.entry(hci).or_insert(info);
+            os.at(adapter_path(hci), Adapter { ctx: ctx.clone(), hci }).await?;
+        }
+        Event::AdapterChanged(info) if !ctx.state.lock().await.adapters.contains_key(&info.hci) => {
             let hci = info.hci;
             ctx.state.lock().await.adapters.insert(hci, info);
             os.at(adapter_path(hci), Adapter { ctx: ctx.clone(), hci }).await?;

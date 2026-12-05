@@ -130,7 +130,9 @@ in
 
     systemd.services.floss-bluez-shim = lib.mkIf cfg.bluezShim.enable {
       description = "BlueZ D-Bus API on top of Floss";
-      wantedBy = [ "bluetooth.target" ];
+      # Not bluetooth.target: a unit wanted by a target is ordered before it,
+      # btmanagerd after it, and After=btmanagerd would close a cycle.
+      wantedBy = [ "multi-user.target" ];
       after = [ "btmanagerd.service" ];
       requires = [ "btmanagerd.service" ];
       serviceConfig = {

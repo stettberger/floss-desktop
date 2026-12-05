@@ -9,6 +9,17 @@ pkgs.testers.runNixOSTest {
     imports = [ module ];
     services.floss.enable = true;
     boot.kernelModules = [ "hci_vhci" ];
+
+    # Emulated controller for Floss on /dev/vhci (hci0) and an advertising
+    # Bumble peer on the same virtual link, see bumble-vhci.py.
+    systemd.services.bumble-vhci = {
+      serviceConfig.ExecStart =
+        "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py}";
+    };
+
+    # bluetoothctl as an unchanged BlueZ client; bluetoothd stays off.
+    environment.systemPackages = [ pkgs.bluez ];
+    systemd.services.floss-bluez-shim.environment.RUST_LOG = "debug,zbus=info";
   };
 
   testScript = ''
@@ -18,14 +29,90 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test -e /etc/dbus-1/system.d/org.chromium.bluetooth.conf || ls /run/current-system/sw/share/dbus-1/system.d/ | grep chromium")
 
     # A virtual controller: opening /dev/vhci creates hci0.
-    machine.succeed("${pkgs.bluez}/bin/btvirt -l1 >/dev/null 2>&1 &")
-    machine.wait_until_succeeds("test -d /sys/class/bluetooth/hci0")
+    machine.systemctl("start bumble-vhci.service")
+    try:
+        machine.wait_until_succeeds("test -e /sys/class/bluetooth/hci0", timeout=30)
+    finally:
+        print(machine.execute("ls -l /dev/vhci /sys/class/bluetooth; journalctl -u bumble-vhci --no-pager | tail -20")[1])
 
     machine.systemctl("start btmanagerd.service")
     machine.wait_for_unit("btmanagerd.service")
-    machine.wait_until_succeeds(
-      "busctl --system introspect org.chromium.bluetooth.Manager /org/chromium/bluetooth/Manager"
-    )
-    print(machine.succeed("journalctl -u btmanagerd -u 'btadapterd@*' --no-pager | tail -50"))
+    try:
+        machine.wait_until_succeeds(
+          "busctl --system introspect org.chromium.bluetooth.Manager /org/chromium/bluetooth/Manager",
+          timeout=60,
+        )
+    finally:
+        print(machine.execute("journalctl -u btmanagerd -u 'btadapterd@*' --no-pager | tail -50")[1])
+
+    def logs():
+        print(machine.execute(
+            "journalctl -u btmanagerd -u 'btadapterd@*' -u floss-bluez-shim --no-pager | tail -80;"
+            " systemctl status bumble-vhci --no-pager; ls /sys/class/bluetooth;"
+            " echo vhci-fds:; ls -l /proc/$(systemctl show -p MainPID --value bumble-vhci)/fd | grep -c vhci;"
+            " journalctl -k --no-pager | grep -i -e bluetooth -e hci -e vhci | tail -20"
+        )[1])
+
+    try:
+        with subtest("shim owns org.bluez and shows hci0"):
+            machine.wait_for_unit("floss-bluez-shim.service")
+            machine.wait_until_succeeds(
+                "busctl --system call org.bluez / org.freedesktop.DBus.ObjectManager GetManagedObjects"
+                " | grep -q /org/bluez/hci0",
+                timeout=60,
+            )
+
+        with subtest("bluetoothctl powers the adapter through the shim"):
+            machine.succeed("bluetoothctl power on")
+            machine.wait_until_succeeds(
+                "busctl --system introspect org.chromium.bluetooth /org/chromium/bluetooth/hci0/adapter",
+                timeout=120,
+            )
+            machine.wait_until_succeeds("bluetoothctl show | grep -q 'Powered: yes'", timeout=120)
+            print(machine.succeed("bluetoothctl show"))
+
+        with subtest("address comes from the controller"):
+            machine.succeed("bluetoothctl show | grep -q 'Controller F0:F0:F0:F0:F0:00'")
+
+        with subtest("discovery finds the Bumble peer over LE"):
+            peer = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_01"
+            machine.succeed(
+                "busctl --system call org.bluez /org/bluez/hci0 org.bluez.Adapter1 StartDiscovery"
+            )
+            machine.wait_until_succeeds(
+                "busctl --system get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Discovering"
+                " | grep -q true",
+                timeout=30,
+            )
+            machine.wait_until_succeeds(
+                f"busctl --system get-property org.bluez {peer} org.bluez.Device1 Name"
+                " | grep -q bumble-peer",
+                timeout=60,
+            )
+            print(machine.execute("for i in 1 2 3 4 5; do bluetoothctl devices; sleep 0.3; done")[1])
+            machine.wait_until_succeeds(
+                "bluetoothctl devices | grep -q 'Device F0:F0:F0:F0:F0:01 bumble-peer'", timeout=30
+            )
+            machine.succeed(
+                "busctl --system call org.bluez /org/bluez/hci0 org.bluez.Adapter1 StopDiscovery"
+            )
+            machine.wait_until_succeeds(
+                "busctl --system get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Discovering"
+                " | grep -q false",
+                timeout=30,
+            )
+
+        with subtest("alias round trip"):
+            machine.succeed("bluetoothctl system-alias floss-test")
+            machine.wait_until_succeeds("bluetoothctl show | grep -q 'Alias: floss-test'", timeout=30)
+
+        with subtest("bluetoothctl powers the adapter off"):
+            machine.succeed("bluetoothctl power off")
+            machine.wait_until_succeeds("bluetoothctl show | grep -q 'Powered: no'", timeout=60)
+            # Powered off, the adapter stays (as with bluetoothd).
+            machine.sleep(3)
+            machine.succeed("bluetoothctl show | grep -q 'Powered: no'")
+    finally:
+        logs()
   '';
 }

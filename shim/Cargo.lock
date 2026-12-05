@@ -230,6 +230,7 @@ dependencies = [
  "env_logger",
  "futures-util",
  "log",
+ "serde",
  "thiserror",
  "tokio",
  "zbus",

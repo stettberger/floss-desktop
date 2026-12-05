@@ -38,6 +38,9 @@ clangStdenv.mkDerivation {
     cp ${./floss-Cargo.lock} $sourceRoot/Cargo.lock
   '';
 
+  # Lets btmanagerd use virtual controllers (hci_vhci), for the VM tests.
+  patches = [ ../patches/floss-virtual-hci-devpath.patch ];
+
   postPatch = ''
     cxxVersion=${cxx-rs.version}
     source ${./floss-fixups.sh}

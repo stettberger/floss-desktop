@@ -45,7 +45,15 @@ async fn main() -> anyhow_lite::Result {
     info!("serving org.bluez on top of Floss");
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let runner = tokio::spawn(floss.run(tx));
+    // If talking to Floss fails (btmanagerd gone, callback refused), exit and
+    // let systemd restart us rather than serving a tree that never updates.
+    let runner = tokio::spawn(async move {
+        match floss.run(tx).await {
+            Ok(()) => error!("lost the connection to Floss"),
+            Err(e) => error!("talking to Floss: {e}"),
+        }
+        std::process::exit(1);
+    });
 
     loop {
         tokio::select! {
