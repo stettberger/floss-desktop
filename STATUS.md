@@ -10,8 +10,8 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 | pdlc, grpc_rust_plugin, aconfig, sysprop_cpp, modp_b64, libchrome | bauen in Nix | `nix build` |
 | **Floss** (btmanagerd, btadapterd, btclient, Units, D-Bus-Policy) | **baut in Nix**: `nix build .#floss` (etwa 20 Minuten, abseil/protobuf eine Stunde beim ersten Mal) | `nix build`, VM-Test |
 | NixOS-Modul | `services.floss` mit Units, D-Bus-Policy, Sysprops, einmaliger Pairing-Migration und Shim-Dienst ([nix/module.nix](nix/module.nix)) | VM-Test |
-| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 12 Unit-Tests gegen ein Mock-Backend; **VM-Test gegen echtes Floss** |
-| VM-Test | [nix/tests/module.nix](nix/tests/module.nix): emulierter Controller (Bumble an `/dev/vhci`) und ein werbendes Bumble-Gerät als Gegenstelle. Prüft mit unverändertem `bluetoothctl`/`busctl`: Objektbaum, Power on/off, Adresse, Alias, LE-Discovery, Adapter bleibt nach Power off | `scripts/vm-test.sh`, dreimal hintereinander grün |
+| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 14 Unit-Tests gegen ein Mock-Backend; **VM-Test gegen echtes Floss** |
+| VM-Test | [nix/tests/module.nix](nix/tests/module.nix): emulierter Controller (Bumble an `/dev/vhci`) und ein werbendes Bumble-Gerät als Gegenstelle. Prüft mit unverändertem `bluetoothctl`/`busctl`: Objektbaum, Power on/off, Adresse, Alias, LE-Discovery, **LE-Pairing (Just Works)**, Disconnect, RemoveDevice, Adapter bleibt nach Power off | `scripts/vm-test.sh`, dreimal hintereinander grün |
 | A2DP-Probe | [tools/a2dp-probe](tools/a2dp-probe): spielt einen Testton über Floss' PCM-Socket, ohne PipeWire | kompiliert; ungetestet (Bumble kann kein A2DP-Sink spielen, braucht echte Kopfhörer) |
 | Doku | [docs/floss-dbus-api.md](docs/floss-dbus-api.md), [docs/floss-audio.md](docs/floss-audio.md) | aus dem Quelltext gelesen, mit Zeilenangaben |
 
@@ -33,6 +33,9 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 - **Ordnungszyklus im Modul:** Der Shim hing an `bluetooth.target`, btmanagerd startet *nach* `bluetooth.target`, der Shim nach btmanagerd. systemd hat den Shim-Job verworfen. Jetzt `multi-user.target`.
 - **Geräte fehlten in bluetoothctl:** zbus liefert `GetManagedObjects` als HashMap in beliebiger Reihenfolge, bluetoothctl verwirft ein Device1, dessen Adapter es noch nicht kennt (`client/main.c: device_added`). Der Shim hat jetzt einen eigenen ObjectManager, der Eltern vor Kindern liefert. Das hätte auch auf echter Hardware zufällig Geräte verschluckt.
 - **Startreihenfolge in Floss:** Floss meldet einen Adapter manchmal als „enabled“, bevor es ihn als „present“ meldet. Der Shim hat dabei den Zustand verloren; jetzt egal, in welcher Reihenfolge.
+- **Sysprops wirkungslos:** Das Modul schrieb die Datei ohne `[Sysprops]`-Abschnitt; Floss liest nur Schlüssel darin. Behoben, der VM-Test setzt jetzt einen Sysprop und prüft dessen Wirkung.
+- **RemoveDevice kam zurück:** Floss meldet nach dem Entfernen noch den Bond-Status, der Shim hat das Gerät daraufhin neu angelegt. Jetzt erzeugt nur Discovery, eine Verbindung oder ein Pairing ein Geräteobjekt.
+- **Just Works fragte den Agenten:** Bei selbst gestartetem Pairing ruft bluetoothd den Agenten nicht; der Shim tat es (GNOME hätte einen unnötigen Dialog gezeigt). Angeglichen.
 - **Stille Fehler:** Scheiterte die Verbindung zu Floss, lief der Shim weiter und zeigte einen eingefrorenen Baum. Jetzt beendet er sich und systemd startet ihn neu.
 
 ## Befunde aus dem Floss-Quelltext
@@ -48,7 +51,7 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 
 ## Noch offen
 
-- **Pairing und Verbindungen im VM-Test.** Der Bumble-Peer kann als Gegenstelle für LE-Pairing dienen; das ist der nächste Testschritt. Classic (Inquiry, A2DP) kann Bumbles Controller nicht emulieren.
+- **Pairing mit Passkey/Bestätigung** (Agent im Test) und eingehendes Pairing. LE Just Works läuft. Classic (Inquiry, A2DP) kann Bumbles Controller nicht emulieren, und LE-Privacy ist im Test aus, weil Bumbles virtueller Link mit privaten Adressen nicht klarkommt.
 - **PipeWire-Backend** (spa-floss) ist noch nicht angefangen.
 - **GATT, Advertising, Profile** im Shim fehlen noch.
 
