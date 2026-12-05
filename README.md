@@ -1,13 +1,139 @@
 # floss
 
-BlueZ auf dem Linux-Desktop durch Floss (Android/ChromeOS-Bluetooth-Stack)
-ersetzen.
+BlueZ auf dem Linux-Desktop durch **Floss** ersetzen, den Bluetooth-Stack von
+Android und ChromeOS. Gebaut wird alles mit Nix. Ein Shim in Rust stellt die
+BlueZ-D-Bus-API (`org.bluez`) bereit, sodass GNOME, KDE, blueman,
+`bluetoothctl` und UPower unverändert weiterlaufen.
 
-Bausteine:
+Den genauen Stand mit Befunden enthält [STATUS.md](STATUS.md), Plan und
+Checkliste stehen in [PLAN.md](PLAN.md).
 
-- `upstream/` – Floss-Quellen (Checkout, nicht eingecheckt)
-- `shim/` – `org.bluez` → `org.chromium.bluetooth` (Rust, zbus)
-- `spa-floss/` – PipeWire-SPA-Plugin für Audio über Floss
-- `nix/` – Derivation und NixOS-Modul
+## Warum Floss?
 
-Plan und Checkliste: [PLAN.md](PLAN.md).
+**Was dafür spricht:**
+
+- **Derselbe Stack wie in Android.** Floss ist die Linux-Ausgabe des
+  Android-Bluetooth-Stacks und auf ChromeOS der Standard. Gegen Kopfhörer,
+  Autoradios, Tastaturen und Uhren ist kaum ein Stack breiter getestet. Für
+  Geräte, die sich nicht an den Standard halten, bringt er eine
+  Interop-Datenbank mit rund 600 Sonderregeln in 74 Kategorien mit
+  (`system/conf/interop_database.conf`).
+- **Der ganze Host-Stack läuft im Userspace.** Floss öffnet den Controller
+  über den HCI User Channel. L2CAP, SMP (Pairing) und die Profile laufen im
+  Daemon, nicht im Kernel. Ein Absturz trifft nur `btadapterd`, und systemd
+  startet ihn neu. Fehlerkorrekturen brauchen kein Kernel-Update.
+- **Audio gehört zum Stack.** A2DP, AVRCP und HFP sind eingebaut. Die
+  Sprachcodecs mSBC und LC3 codiert der Stack im Host, LE Audio ist
+  mitkompiliert. Nach außen gibt Floss rohes PCM über einen Socket ab. Ein
+  PipeWire-Backend muss deshalb keine Codecs und keine Profil-Logik
+  mitbringen.
+- **Rust in den Diensten.** `btmanagerd`, die D-Bus-Dienste von `btadapterd`
+  und die Brücke zum C++-Kern sind in Rust geschrieben. Unser Shim ist es
+  auch.
+- **Fertige Bausteine:** Akkustand von Headsets, Admin-Richtlinien (erlaubte
+  Dienste, eingehendes Pairing), Bluetooth Quality Reports.
+
+**Was dagegen spricht (Stand jetzt):**
+
+- **Nur ein Adapter gleichzeitig.** Jeder `btadapterd` will denselben
+  Busnamen. Für Rechner mit internem Chip und USB-Dongle ist das ein Problem.
+- **Codecs:** Der Standard-Build kennt für A2DP nur SBC. AAC braucht
+  zusätzliche Bausteine (MMC-Daemon, FFmpeg), LDAC und aptX fehlen ganz.
+  BlueZ mit PipeWire kann hier mehr.
+- **Der Shim deckt die BlueZ-API noch nicht ganz ab.** Adapter, Geräte,
+  Pairing mit Agent, Discovery und Akkustand gehen. GATT, Advertising und die
+  Profile-API fehlen; Programme, die selbst über GATT mit BLE-Geräten
+  sprechen, laufen deshalb noch nicht.
+- **Für ChromeOS gebaut.** Upstart, powerd und Feature-Flags von ChromeOS
+  muss man auf dem Desktop umgehen oder ersetzen. Wo, steht in
+  [STATUS.md](STATUS.md).
+
+## Stand
+
+| Baustein | Stand |
+|---|---|
+| Floss in Nix (`nix build .#floss`) | baut vollständig (C++ und Rust) |
+| Shim `org.bluez` (`nix build .#floss-bluez-shim`) | Adapter1, Device1, AgentManager1/Agent1, Battery1, ObjectManager; 20 Unit-Tests |
+| NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Übernahme der BlueZ-Pairings |
+| VM-Test gegen emuliertes Bluetooth | grün: Power, Discovery, LE-Pairing, Disconnect, Remove |
+| Vergleich mit echtem bluetoothd | keine Kernunterschiede (GATT als bekannte Lücke) |
+| Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur über Bluetooth gekoppelt, Tippen geht |
+| PipeWire-Backend | noch nicht angefangen |
+
+## Aufbau
+
+- [`nix/`](nix/): Pakete (Floss und alle Abhängigkeiten,
+  [nix/pkgs/floss.nix](nix/pkgs/floss.nix)), NixOS-Modul
+  ([nix/module.nix](nix/module.nix)) und VM-Tests ([nix/tests/](nix/tests/))
+- [`shim/`](shim/): `org.bluez` auf Floss' `org.chromium.bluetooth`
+  (Rust, zbus)
+- [`scripts/`](scripts/): Werkzeuge für VM-Tests, Hardwaretest und
+  inkrementelles Bauen
+- [`tools/a2dp-probe`](tools/a2dp-probe): spielt einen Testton über Floss'
+  PCM-Socket, ohne PipeWire
+- [`docs/`](docs/): Floss' D-Bus-API und Audio-Pfad, aus dem Quelltext
+  gelesen
+- `upstream/`: Floss-Quellen zum Nachlesen (nicht eingecheckt)
+
+## Benutzen
+
+### Bauen
+
+```bash
+nix build .#floss
+```
+```bash
+nix build .#floss-bluez-shim
+```
+
+Der erste Build dauert lange: abseil, protobuf und Floss selbst zusammen
+etwa eineinhalb Stunden. Für Änderungen an Floss baut
+`scripts/dev-build-floss.sh` inkrementell in `./build-floss`.
+
+### NixOS
+
+```nix
+{
+  imports = [ floss.nixosModules.default ];
+  hardware.bluetooth.enable = false;   # Floss ersetzt BlueZ
+  services.floss.enable = true;        # inklusive Shim für org.bluez
+}
+```
+
+Beim ersten Start übernimmt das Modul die Pairings aus `/var/lib/bluetooth`.
+Verzeichnisse von Adaptern, die nicht mehr im Rechner stecken, legt es nach
+`/var/lib/bluetooth-other-adapters`, weil Floss' Migration sonst zufällig
+ausgeht.
+
+### Andere Distributionen: ausprobieren und zurück
+
+```bash
+scripts/gate1.sh up
+```
+```bash
+scripts/gate1.sh down
+```
+
+`up` sichert `/var/lib/bluetooth` und sperrt bluetoothd bis zum nächsten
+Neustart. Dann startet es Floss und den Shim direkt aus dem Nix-Store; die
+Units liegen unter `/run`. `down` stellt alles wieder her. Einzelheiten
+stehen im Kopf von [scripts/gate1.sh](scripts/gate1.sh).
+
+### Tests
+
+```bash
+cd shim && cargo test
+```
+```bash
+scripts/vm-test.sh module
+```
+```bash
+scripts/vm-test.sh differential
+```
+
+Die VM-Tests emulieren Controller und Gegenstelle mit Bumble über
+`/dev/vhci`. `differential` spielt dasselbe Szenario gegen echtes bluetoothd
+und gegen Floss mit Shim und vergleicht nach jedem Schritt den
+D-Bus-Zustand; der Bericht landet in `differential-report.txt`. Das Skript
+startet nur den Testtreiber, deshalb braucht es kein `nixos-test` in den
+`system-features` der nix.conf.
