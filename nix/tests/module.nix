@@ -6,7 +6,7 @@ pkgs.testers.runNixOSTest {
   name = "floss-module";
 
   nodes.machine = { pkgs, ... }: {
-    imports = [ module ];
+    imports = [ module ./agent.nix ];
     services.floss.enable = true;
     # Bumble's virtual link loses track of connections from a resolvable
     # private address; connect with the public one. Also covers sysprops.
@@ -108,6 +108,11 @@ pkgs.testers.runNixOSTest {
         with subtest("LE pairing with the Bumble peer (just works)"):
             peer = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_01"
             dev = "busctl --system {} org.bluez " + peer + " org.bluez.Device1 {}"
+            # A registered agent, as on a desktop. Floss does Just Works it
+            # started itself without asking, so the agent stays silent here
+            # (bluetoothd would call RequestAuthorization).
+            machine.succeed("systemctl start test-agent")
+            machine.wait_until_succeeds("grep -q registered /run/test-agent.log", timeout=30)
             # Pair() returns when the bond is done.
             machine.succeed(dev.format("--timeout=60 call", "Pair"))
             machine.wait_until_succeeds(dev.format("get-property", "Paired") + " | grep -q true", timeout=30)

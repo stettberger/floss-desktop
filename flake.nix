@@ -13,11 +13,19 @@
 
       nixosModules.default = import ./nix/module.nix self.packages;
 
-      # Evaluates the module and checks that the units and D-Bus policy end
-      # up in the system (no Bluetooth hardware needed).
-      checks.${system}.module = import ./nix/tests/module.nix {
-        inherit pkgs;
-        module = self.nixosModules.default;
+      checks.${system} = {
+        # Evaluates the module and drives Floss through the shim with
+        # bluetoothctl on an emulated controller.
+        module = import ./nix/tests/module.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
+        # The same scenario against bluetoothd and against Floss + shim,
+        # GetManagedObjects compared after every step.
+        differential = import ./nix/tests/differential.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
       };
     };
 }

@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Gate 1: Floss + floss-bluez-shim on this (non-NixOS) machine's real
+# controller, without installing anything.
+#
+#   scripts/gate1.sh up      build (as you), then via sudo: back up
+#                            /var/lib/bluetooth, block bluetoothd, start
+#                            Floss and the shim from the Nix store
+#   scripts/gate1.sh down    via sudo: stop them, restore /var/lib/bluetooth,
+#                            remove everything "up" added
+#   scripts/gate1.sh status  (as you) what runs, what org.bluez shows
+#
+# What "up" touches:
+#   /run/systemd/system/{btmanagerd,btadapterd@,floss-bluez-shim}.service
+#   systemctl mask --runtime bluetooth.service     (both gone after a reboot)
+#   /etc/dbus-1/system.d/floss-gate1-*.conf         (D-Bus reads no /run)
+#   /var/lib/bluetooth                              (Floss writes its config
+#                                                    there; backed up first)
+#   /var/lib/floss-gate1/                           (backup, shim state)
+# "down" removes all of it and restores /var/lib/bluetooth from the backup.
+# It does not start bluetoothd; `systemctl start bluetooth` does that.
+set -euo pipefail
+
+STATE=/var/lib/floss-gate1
+BACKUP=$STATE/var-lib-bluetooth.tar
+UNITS=/run/systemd/system
+POLICY=/etc/dbus-1/system.d
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+die() { echo "gate1: $*" >&2; exit 1; }
+say() { echo "gate1: $*"; }
+
+as_root() {
+    # Build as the calling user (root's Nix may differ), then come back as root
+    # with the store paths.
+    local cmd=$1
+    [ "$(id -u)" -eq 0 ] && die "run as your user; the script calls sudo itself"
+    say "building Floss and the shim"
+    local floss shim
+    floss=$(nix build --no-link --print-out-paths "$here#floss")
+    shim=$(nix build --no-link --print-out-paths "$here#floss-bluez-shim")
+    exec sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim"
+}
+
+stop_floss() {
+    systemctl stop floss-bluez-shim.service btmanagerd.service 2>/dev/null || true
+    systemctl stop 'btadapterd@*.service' 2>/dev/null || true
+}
+
+do_up() {
+    local floss=$1 shim=$2
+    [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
+    [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
+    [ -e "$BACKUP" ] && die "$BACKUP exists: already up? Run 'down' first."
+    compgen -G '/sys/class/bluetooth/hci*' >/dev/null || die "no Bluetooth controller"
+
+    say "blocking bluetoothd (runtime mask, until down or reboot)"
+    systemctl mask --runtime bluetooth.service
+    systemctl stop bluetooth.service 2>/dev/null || true
+
+    say "backing up /var/lib/bluetooth to $BACKUP"
+    install -d -m 0700 "$STATE"
+    tar -C /var/lib -cpf "$BACKUP" bluetooth
+
+    # btadapterd takes the controller through HCI_CHANNEL_USER, which the
+    # kernel refuses while the device is up.
+    for h in /sys/class/bluetooth/hci*; do
+        btmgmt --index "${h##*hci}" power off >/dev/null 2>&1 || true
+    done
+
+    say "D-Bus policies"
+    install -m 0644 "$floss/share/dbus-1/system.d/org.chromium.bluetooth.conf" \
+        "$POLICY/floss-gate1-org.chromium.bluetooth.conf"
+    cat > "$POLICY/floss-gate1-shim.conf" <<'EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow own="org.bluez"/>
+    <allow send_destination="org.bluez"/>
+    <allow send_interface="org.bluez.Agent1"/>
+  </policy>
+  <policy context="default">
+    <allow send_destination="org.bluez"/>
+  </policy>
+</busconfig>
+EOF
+    busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+
+    say "units in $UNITS"
+    for u in btmanagerd.service btadapterd@.service; do
+        sed 's/^\[Unit\]$/[Unit]\nConflicts=bluetooth.service/' \
+            "$floss/lib/systemd/system/$u" > "$UNITS/$u"
+    done
+    cat > "$UNITS/floss-bluez-shim.service" <<EOF
+[Unit]
+Description=BlueZ D-Bus API on top of Floss (gate1)
+After=btmanagerd.service
+Requires=btmanagerd.service
+Conflicts=bluetooth.service
+
+[Service]
+Type=dbus
+BusName=org.bluez
+ExecStart=$shim/bin/floss-bluez-shim
+Environment=RUST_LOG=floss_bluez_shim=debug,info
+Environment=STATE_DIRECTORY=$STATE/shim
+Restart=on-failure
+EOF
+    install -d -m 0700 "$STATE/shim"
+    install -d -m 0755 /run/bluetooth
+    systemctl daemon-reload
+
+    # Pairings stored by BlueZ: Floss imports them only when it is switched
+    # from BlueZ to Floss (see nix/module.nix).
+    local migrate=
+    if [ -n "$(find /var/lib/bluetooth -mindepth 3 -maxdepth 3 -name info -print -quit)" ]; then
+        echo bluez > /var/lib/bluetooth/bluetooth-daemon.current
+        migrate=1
+    fi
+
+    say "starting btmanagerd"
+    systemctl start btmanagerd.service
+    if [ -n "$migrate" ]; then
+        say "importing BlueZ pairings (SetFlossEnabled)"
+        busctl --system call org.chromium.bluetooth.Manager /org/chromium/bluetooth/Manager \
+            org.chromium.bluetooth.Manager SetFlossEnabled b true || say "migration call failed"
+    fi
+    say "starting the shim"
+    systemctl start floss-bluez-shim.service
+    say "up. Logs: journalctl -u btmanagerd -u 'btadapterd@*' -u floss-bluez-shim -f"
+    say "back to before: scripts/gate1.sh down"
+}
+
+do_down() {
+    say "stopping Floss and the shim"
+    stop_floss
+    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-bluez-shim.service"
+    systemctl daemon-reload
+    systemctl reset-failed 'btadapterd@*' btmanagerd floss-bluez-shim 2>/dev/null || true
+
+    rm -f "$POLICY/floss-gate1-org.chromium.bluetooth.conf" "$POLICY/floss-gate1-shim.conf"
+    busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+
+    if [ -e "$BACKUP" ]; then
+        say "restoring /var/lib/bluetooth"
+        local keep
+        keep=$STATE/floss-wrote-$(date +%Y%m%d-%H%M%S).tar
+        tar -C /var/lib -cpf "$keep" bluetooth   # what Floss left, for a look
+        rm -rf /var/lib/bluetooth
+        tar -C /var/lib -xpf "$BACKUP"
+        mv "$BACKUP" "$STATE/var-lib-bluetooth.restored-$(date +%Y%m%d-%H%M%S).tar"
+        say "kept: $keep and the restored backup in $STATE"
+    else
+        say "no backup at $BACKUP; /var/lib/bluetooth left as it is"
+    fi
+
+    systemctl unmask --runtime bluetooth.service
+    say "down. bluetoothd is not started; 'sudo systemctl start bluetooth' if you want it."
+}
+
+do_status() {
+    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-bluez-shim bluetooth 2>/dev/null \
+        | grep -E '^[●○×]|Active:' || true
+    rfkill list bluetooth || true
+    busctl --system tree org.bluez 2>/dev/null || echo "org.bluez: not on the bus"
+}
+
+case "${1:-}" in
+    up) as_root up ;;
+    down) as_root down ;;
+    status) do_status ;;
+    _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" ;;
+    _down) [ "$(id -u)" -eq 0 ] || die "internal"; do_down ;;
+    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

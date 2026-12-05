@@ -392,7 +392,9 @@ impl Floss {
         let dev = || dev_dict(addr);
         d.name = a.get_remote_name(dev()).await.ok().filter(|s| !s.is_empty());
         d.alias = a.get_remote_alias(dev()).await.ok().filter(|s| !s.is_empty());
-        d.class = a.get_remote_class(dev()).await.ok().filter(|c| *c != 0);
+        // 0x1F00 ("uncategorized") is what Floss reports for devices that
+        // sent no class (LE); bluetoothd shows no Class for those.
+        d.class = a.get_remote_class(dev()).await.ok().filter(|c| *c != 0 && *c != 0x1F00);
         d.appearance = a.get_remote_appearance(dev()).await.ok().filter(|c| *c != 0);
         d.connected = a.get_remote_connected(dev()).await.unwrap_or(false);
         d.address_type = match a.get_remote_address_type(dev()).await.unwrap_or(0) {

@@ -251,7 +251,12 @@ impl TestAgent {
     fn request_passkey(&self, _device: ObjectPath<'_>) -> u32 {
         4711
     }
+    fn request_authorization(&self, _device: ObjectPath<'_>) {
+        *AUTHORIZED.lock().unwrap() += 1;
+    }
 }
+
+static AUTHORIZED: StdMutex<u32> = StdMutex::new(0);
 
 #[tokio::test]
 async fn pairing_goes_through_agent() {
@@ -356,18 +361,23 @@ async fn managed_objects_list_parents_first() {
     assert_eq!(om.get_managed_objects().await.unwrap().len(), 1 + 2 + 16);
 }
 
-/// Just-works pairing started by Device1.Pair() is accepted without asking
-/// the agent, as bluetoothd does. (TestAgent has no RequestAuthorization, so
-/// asking it would end in a rejection.)
+/// Like bluetoothd on Linux >= 6.10: Just Works from our own Pair() still
+/// goes to the agent (RequestAuthorization); without an agent it fails.
 #[tokio::test]
-async fn just_works_from_pair_needs_no_agent() {
+async fn just_works_asks_agent_like_bluetoothd() {
     let bus = private_bus();
     let (ctx, mock, client) = setup(&bus).await;
     add_adapter_and_device(&ctx).await;
+
+    // No agent: rejected.
+    tree::handle_event(&ctx, Event::PairingRequest { hci: 0, address: addr(), request: PairingRequest::Consent })
+        .await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().iter().any(|c| c.contains("Consent reject")), "{:?}", mock.calls());
+
     client.object_server().at("/test/agent", TestAgent).await.unwrap();
     client.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.AgentManager1"), "RegisterAgent",
-        &(ObjectPath::try_from("/test/agent").unwrap(), "KeyboardDisplay")).await.unwrap();
-
+        &(ObjectPath::try_from("/test/agent").unwrap(), "NoInputNoOutput")).await.unwrap();
     let c2 = client.clone();
     let pair = tokio::spawn(async move {
         c2.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
@@ -377,11 +387,65 @@ async fn just_works_from_pair_needs_no_agent() {
     tree::handle_event(&ctx, Event::PairingRequest { hci: 0, address: addr(), request: PairingRequest::Consent })
         .await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let calls = mock.calls();
-    assert!(calls.iter().any(|c| c.contains("Consent confirm true")), "{calls:?}");
+    assert_eq!(*AUTHORIZED.lock().unwrap(), 1);
+    assert!(mock.calls().iter().any(|c| c.contains("Consent confirm true")), "{:?}", mock.calls());
 
     tree::handle_event(&ctx, Event::BondFinished { hci: 0, address: addr(), status: 0 }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), pair).await.unwrap().unwrap().unwrap();
+}
+
+/// Floss names the adapter "Floss" on every enable; the alias set through
+/// BlueZ (or the host name) has to come back, and a powered-off adapter
+/// keeps showing its address and name.
+#[tokio::test]
+async fn alias_survives_power_cycle() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    ctx.state.lock().await.default_alias = "myhost".into();
+    add_adapter_and_device(&ctx).await;
+    assert!(mock.calls().contains(&"alias 0 myhost".to_string()), "{:?}", mock.calls());
+
+    client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.freedesktop.DBus.Properties"), "Set",
+        &("org.bluez.Adapter1", "Alias", Value::from("desk"))).await.unwrap();
+    tree::handle_event(&ctx, Event::AdapterChanged(AdapterInfo { hci: 0, powered: false, ..Default::default() }))
+        .await.unwrap();
+    {
+        let st = ctx.state.lock().await;
+        let a = &st.adapters[&0];
+        assert_eq!(a.address, Some("AA:AA:AA:AA:AA:AA".parse().unwrap()));
+        assert_eq!(a.name, "floss");
+    }
+    let n = mock.calls().len();
+    let on = AdapterInfo {
+        hci: 0, address: Some("AA:AA:AA:AA:AA:AA".parse().unwrap()), name: "Floss".into(), powered: true,
+        ..Default::default()
+    };
+    tree::handle_event(&ctx, Event::AdapterChanged(on)).await.unwrap();
+    assert_eq!(mock.calls()[n..], ["alias 0 desk".to_string()]);
+}
+
+/// Class, Appearance and Icon are absent while unknown, as in bluetoothd.
+#[tokio::test]
+async fn unknown_class_is_left_out() {
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let other: Address = "00:11:22:33:44:66".parse().unwrap();
+    tree::handle_event(&ctx, Event::DeviceFound { hci: 0, device: DeviceInfo::new(other) }).await.unwrap();
+    let props = zbus::fdo::PropertiesProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/org/bluez/hci0/dev_00_11_22_33_44_66").unwrap()
+        .build().await.unwrap();
+    let all = props.get_all("org.bluez.Device1".try_into().unwrap()).await.unwrap();
+    for p in ["Class", "Appearance", "Icon"] {
+        assert!(!all.contains_key(p), "{p} present: {all:?}");
+    }
+    assert!(all.contains_key("Address"));
+    // A class arriving later is announced without errors.
+    let mut d = DeviceInfo::new(other);
+    d.class = Some(0x240404);
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    let all = props.get_all("org.bluez.Device1".try_into().unwrap()).await.unwrap();
+    assert!(all.contains_key("Icon"));
 }
 
 /// After RemoveDevice, Floss still reports the (now cleared) bond state; that

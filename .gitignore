@@ -3,4 +3,5 @@ target/
 result
 result-*
 /build-floss/
-/vm-test.log
+/vm-test*.log
+/differential-report.txt

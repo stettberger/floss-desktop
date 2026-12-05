@@ -27,6 +27,13 @@ pub struct State {
     pub blocked: BTreeSet<Address>,
     /// Pairable is a BlueZ-only notion as well.
     pub pairable: BTreeMap<i32, bool>,
+    /// Adapter aliases by adapter address. Floss sets its name back to
+    /// "Floss" on every enable; bluetoothd keeps the alias, so the shim
+    /// stores it and applies it again at power on.
+    pub aliases: BTreeMap<Address, String>,
+    /// Alias for adapters without a stored one: the host name, like
+    /// bluetoothd's default `Name = %h`.
+    pub default_alias: String,
     /// Where trusted/blocked are persisted (None in tests).
     pub persist: Option<std::path::PathBuf>,
     pub agents: Vec<Agent>,
@@ -51,6 +58,11 @@ impl State {
                 match line.split_once(' ') {
                     Some(("trusted", a)) => { a.parse().map(|a| st.trusted.insert(a)).ok(); }
                     Some(("blocked", a)) => { a.parse().map(|a| st.blocked.insert(a)).ok(); }
+                    Some(("alias", rest)) => {
+                        if let Some((a, name)) = rest.split_once(' ') {
+                            a.parse().map(|a| st.aliases.insert(a, name.to_string())).ok();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -63,6 +75,7 @@ impl State {
         let mut out = String::new();
         for a in &self.trusted { out += &format!("trusted {a}\n"); }
         for a in &self.blocked { out += &format!("blocked {a}\n"); }
+        for (a, name) in &self.aliases { out += &format!("alias {a} {}\n", name.replace('\n', " ")); }
         let tmp = path.with_extension("tmp");
         if let Err(e) = std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, path)) {
             warn!("saving {}: {e}", path.display());
@@ -77,6 +90,10 @@ pub struct Shared {
 }
 
 pub type Ctx = Arc<Shared>;
+
+fn unknown(prop: &str) -> zbus::fdo::Error {
+    zbus::fdo::Error::InvalidArgs(format!("No such property '{prop}'"))
+}
 
 fn fdo(e: BluezError) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(format!("{e:?}"))
@@ -205,7 +222,16 @@ impl Adapter {
 
     #[zbus(property)]
     async fn set_alias(&self, alias: String) -> zbus::fdo::Result<()> {
-        self.ctx.backend.set_alias(self.hci, &alias).await.map_err(fdo)
+        {
+            let mut st = self.ctx.state.lock().await;
+            if let Some(addr) = st.adapters.get(&self.hci).and_then(|a| a.address) {
+                // bluetoothd: an empty alias means "back to the default".
+                if alias.is_empty() { st.aliases.remove(&addr) } else { st.aliases.insert(addr, alias.clone()) };
+                st.save();
+            }
+        }
+        let name = if alias.is_empty() { self.ctx.state.lock().await.default_alias.clone() } else { alias };
+        self.ctx.backend.set_alias(self.hci, &name).await.map_err(fdo)
     }
 
     #[zbus(property)]
@@ -255,7 +281,7 @@ impl Adapter {
 
     #[zbus(property)]
     async fn pairable(&self) -> bool {
-        *self.ctx.state.lock().await.pairable.get(&self.hci).unwrap_or(&true)
+        *self.ctx.state.lock().await.pairable.get(&self.hci).unwrap_or(&false)
     }
 
     #[zbus(property)]
@@ -379,20 +405,24 @@ impl Device {
         self.ctx.backend.set_device_alias(self.hci, self.addr, &alias).await.map_err(fdo)
     }
 
+    /// Class, Appearance and Icon are left out while unknown, as in
+    /// bluetoothd (an error drops the property from GetAll).
     #[zbus(property)]
-    async fn class(&self) -> u32 {
-        self.info().await.class.unwrap_or(0)
+    async fn class(&self) -> zbus::fdo::Result<u32> {
+        self.info().await.class.ok_or_else(|| unknown("Class"))
     }
 
     #[zbus(property)]
-    async fn appearance(&self) -> u16 {
-        self.info().await.appearance.unwrap_or(0)
+    async fn appearance(&self) -> zbus::fdo::Result<u16> {
+        self.info().await.appearance.ok_or_else(|| unknown("Appearance"))
     }
 
     #[zbus(property)]
-    async fn icon(&self) -> String {
+    async fn icon(&self) -> zbus::fdo::Result<String> {
         let d = self.info().await;
-        d.icon.unwrap_or_else(|| crate::icon::from_class(d.class.unwrap_or(0)).to_string())
+        d.icon
+            .or_else(|| d.class.map(|c| crate::icon::from_class(c).to_string()))
+            .ok_or_else(|| unknown("Icon"))
     }
 
     #[zbus(property)]
@@ -606,9 +636,30 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             os.remove::<Adapter, _>(adapter_path(hci)).await?;
             ctx.state.lock().await.adapters.remove(&hci);
         }
-        Event::AdapterChanged(info) => {
+        Event::AdapterChanged(mut info) => {
             let hci = info.hci;
-            let old = ctx.state.lock().await.adapters.insert(hci, info.clone()).unwrap_or_default();
+            let (old, wanted) = {
+                let mut st = ctx.state.lock().await;
+                let old = st.adapters.get(&hci).cloned().unwrap_or_default();
+                // A powered-off Floss adapter has no btadapterd to ask;
+                // bluetoothd still shows address, name and class then.
+                if !info.powered {
+                    info.address = info.address.or(old.address);
+                    if info.name.is_empty() { info.name = old.name.clone(); }
+                    if info.class == 0 { info.class = old.class; }
+                    if info.uuids.is_empty() { info.uuids = old.uuids.clone(); }
+                }
+                let wanted = info.address.and_then(|a| st.aliases.get(&a).cloned())
+                    .unwrap_or_else(|| st.default_alias.clone());
+                st.adapters.insert(hci, info.clone());
+                (old, wanted)
+            };
+            if info.powered && !old.powered && !wanted.is_empty() && info.name != wanted {
+                debug!("hci{hci}: setting alias {wanted:?} (Floss says {:?})", info.name);
+                if let Err(e) = ctx.backend.set_alias(hci, &wanted).await {
+                    warn!("hci{hci}: restoring alias failed: {e:?}");
+                }
+            }
             let iface = os.interface::<_, Adapter>(adapter_path(hci)).await?;
             let a = iface.get().await;
             let em = iface.signal_emitter();
@@ -668,8 +719,14 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
             let em = iface.signal_emitter();
             if old.name != device.name { d.name_changed(em).await?; d.alias_changed(em).await?; }
             if old.alias != device.alias { d.alias_changed(em).await?; }
-            if old.class != device.class { d.class_changed(em).await?; d.icon_changed(em).await?; }
-            if old.appearance != device.appearance { d.appearance_changed(em).await?; }
+            // Their getters fail while unknown, and so would the signal.
+            if old.class != device.class && device.class.is_some() {
+                d.class_changed(em).await?;
+                d.icon_changed(em).await?;
+            }
+            if old.appearance != device.appearance && device.appearance.is_some() {
+                d.appearance_changed(em).await?;
+            }
             if old.paired != device.paired { d.paired_changed(em).await?; }
             if old.bonded != device.bonded { d.bonded_changed(em).await?; }
             if old.connected != device.connected {
@@ -701,25 +758,18 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
 async fn ask_agent(ctx: &Ctx, hci: i32, addr: Address, req: &PairingRequest) -> PairingReply {
     let agent = {
         let st = ctx.state.lock().await;
-        // Like bluetoothd: just-works pairing that we started ourselves (via
-        // Device1.Pair) needs no extra confirmation from the agent.
-        if matches!(req, PairingRequest::Consent) && st.pending_pair.contains_key(&(hci, addr)) {
-            debug!("just-works pairing initiated by Pair(): accepting");
-            return PairingReply::Confirm(true);
-        }
         st.default_agent
             .clone()
             .or_else(|| st.agents.last().map(|a| (a.owner.clone(), a.path.clone())))
     };
     let Some((owner, path)) = agent else {
-        // BlueZ without an agent accepts just-works pairing and rejects the rest.
+        // bluetoothd fails every request without an agent ("No agent
+        // available for request type ..."), Just Works included: since Linux
+        // 6.10 the kernel asks user space to confirm LE SC Just Works, and
+        // bluetoothd turns that into RequestAuthorization. Seen in the
+        // differential test against bluetoothd 5.87.
         warn!("pairing request without registered agent: {req:?}");
-        return match req {
-            PairingRequest::Consent | PairingRequest::DisplayPasskey { .. } | PairingRequest::DisplayPin { .. } => {
-                PairingReply::Confirm(true)
-            }
-            _ => PairingReply::Reject,
-        };
+        return PairingReply::Reject;
     };
     let dev = ObjectPath::try_from(device_path(hci, &addr)).unwrap();
     let dest = UniqueName::from(&owner);

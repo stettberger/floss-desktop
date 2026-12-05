@@ -35,7 +35,10 @@ async fn main() -> anyhow_lite::Result {
     let state_dir = std::env::var_os("STATE_DIRECTORY")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/var/lib/floss-bluez-shim".into());
-    let state = State::load(state_dir.join("devices"));
+    let mut state = State::load(state_dir.join("devices"));
+    state.default_alias = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default();
     let ctx = Arc::new(Shared { conn: conn.clone(), backend: floss.clone(), state: Mutex::new(state) });
     tree::export_root(&ctx).await?;
 
