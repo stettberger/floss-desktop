@@ -79,12 +79,21 @@ Gefunden:
 - **Gemerkt je Kopfhörer:** Ob ein Kopfhörer, der beim Start der Brücke schon verbunden ist, Absolute Volume kann, verrät Floss nicht (kein Getter). Die Brücke merkt es sich je Adresse in `$XDG_STATE_HOME/floss-pipewire/absolute-volume` (sonst `~/.local/state/…`); auf dem P40i nach Neustart der Brücke ohne neues Verbinden geprüft.
 - **Pegelanzeigen starten keinen Call mehr.** pavucontrol (und Desktop-Einstellungen) nehmen zur Pegelanzeige von jeder Quelle auf; das startete beim P40i einen Call, und Musik lief über SCO. Solche Aufnahmen sind passiv (`node.passive`, der Link bekommt `link.passive`); die Brücke zählt nur nicht-passive Links. PipeWires Link-Info trägt die Props nur in der ersten Meldung.
 
+### AAC (5.12.2026)
+
+- **Floss mit AAC gebaut:** `bt_nonstandard_codecs`, FFmpeg (`ffmpeg-headless`) und der MMC-Daemon (`mmc_service`, Systembus `org.chromium.mmc.CodecManager`, Sockets in `/run/mmc/sockets`), der den AAC-Encoder in einem eigenen Prozess fährt. Das NixOS-Modul startet ihn als `floss-mmc.service` unter eigenem Benutzer `mmc_service`; `gate1.sh` legt die Unit ebenfalls an (als root).
+- **Build-Patch `nix/patches/floss-aac-build.patch`:** Mit dem Flag fehlten beim Linken die LHDC-V5-Stubs (Datei nicht im GN) und `getTrackBitRate` der aptX/LDAC/Opus-Stubs (vtables). aptX, LDAC, Opus, LHDC bleiben Stubs.
+- **AAC wählt der Client.** Floss meldet AAC an, verhandelt aber nur SBC mit höchster Priorität (`btav_shim.cc`, `A2dpIntf::init`). Die Brücke ruft deshalb beim Verbinden `SetAudioConfig(Adresse, AAC, 44,1 kHz, 16 Bit, Stereo)`; Floss prüft das gegen die Fähigkeiten des Kopfhörers und lehnt sonst ab, dann bleibt SBC. 44,1 kHz fest, weil der Ausgang dieses PCM liefert. `FLOSS_PIPEWIRE_CODEC=sbc` bleibt bei SBC.
+- **btadapterd braucht die Gruppe `mmc_service`:** Die Codec-Sockets sind `mmc_service:mmc_service 0770`, und die btadapterd-Unit behält nur `CAP_NET_ADMIN`/`CAP_NET_BIND_SERVICE`; root ohne `CAP_DAC_OVERRIDE` bekam „Permission denied“, AAC wurde ausgehandelt und spielte nicht. Das Modul gibt btadapterd@ `SupplementaryGroups=mmc_service` (wie ChromeOS). In gate1 läuft MMC als root, der Socket gehört root.
+- **VM-Test:** Der Bumble-Kopfhörer bietet SBC und AAC; der Test verlangt, dass der Stream als AAC startet.
+- **Warnung „Invalid user-name bluetooth“** beim Laden der MMC-Policy: Die Policy erlaubt `CodecInit` einem Benutzer `bluetooth`, den es hier nicht gibt; btadapterd läuft als root, und für root hat die Policy einen eigenen Abschnitt. Harmlos.
+
 ### Fahrplan Audio „in alle Richtungen“
 
 1. **Mikrofon (HFP):** erledigt (s. o.). Offen: Mikrofonpegel/Gain, LC3-SWB testen (braucht ein Headset damit).
 2. **AVRCP-Lautstärke:** erledigt (s. o.). Offen: Mikrofon-Gain (Floss bietet kein VGM, also in Software).
 3. **Taktanpassung:** Den Füllstand regeln, indem `floss-pipewire` PipeWire die Rate leicht anpassen lässt (adaptive resampling), statt aufzufüllen oder zu verwerfen.
-4. **AAC:** Floss mit `bt_nonstandard_codecs`, MMC-Daemon und FFmpeg bauen.
+4. **AAC:** erledigt (s. o.). Offen: auf dem P40i hören.
 5. **LE Audio (LC3):** Floss' Host-Datenpfad `.lea_data` anbinden.
 6. **PC als Lautsprecher (A2DP-Sink):** Im Standard-Build nicht vorhanden, am aufwendigsten.
 

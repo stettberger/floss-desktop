@@ -5,7 +5,7 @@
 , gn, ninja, python3, pkg-config, protobuf, flatbuffers, cxx-rs, bison, flex, gperf
 , libchrome, modp_b64, sysprop, aconfig, pdl-compiler, grpcio-compiler
 , abseil-cpp, dbus, double-conversion, fmt, glib, gtest, libevent, liblc3
-, openssl, re2, tinyxml-2, libunwind, zlib, coreutils, nss }:
+, openssl, re2, tinyxml-2, libunwind, zlib, coreutils, nss, ffmpeg-headless }:
 
 let
   basever = libchrome.version;
@@ -29,6 +29,8 @@ clangStdenv.mkDerivation {
     libchrome modp_b64
     abseil-cpp dbus double-conversion fmt glib gtest libevent liblc3 openssl
     protobuf re2 tinyxml-2 libunwind zlib flatbuffers nss
+    # AAC: the MMC daemon encodes with FFmpeg's native encoder.
+    ffmpeg-headless
   ];
 
   # Upstream ships no Cargo.lock (ChromeOS uses a vendored crate repo); ours
@@ -44,6 +46,9 @@ clangStdenv.mkDerivation {
     # SCO over USB on mainline kernels: switch the btusb alt setting with HCI
     # Drv commands instead of ChromeOS-only MGMT opcodes.
     ../patches/floss-sco-hci-drv.patch
+    # AAC (bt_nonstandard_codecs): Linux stubs for the vendor codecs Floss
+    # references but only implements on Android (LHDC V5, getTrackBitRate).
+    ../patches/floss-aac-build.patch
   ];
 
   postPatch = ''
@@ -78,7 +83,7 @@ clangStdenv.mkDerivation {
       external_cflags=[]
       external_cxxflags=["-DNDEBUG", "-Wno-vla-cxx-extension", "-Wno-unknown-warning-option"]
       enable_werror=false
-      use={${commonMk.use { android = false; bt_nonstandard_codecs = false; clang = true; }}}
+      use={${commonMk.use { android = false; bt_nonstandard_codecs = true; clang = true; }}}
     '
     runHook postConfigure
   '';
@@ -103,6 +108,12 @@ clangStdenv.mkDerivation {
     install -Dm755 $output/release/btadapterd $out/libexec/bluetooth/btadapterd
     install -Dm755 $output/release/btmanagerd $out/libexec/bluetooth/btmanagerd
     install -Dm755 $output/release/btclient   $out/bin/btclient
+    # MMC: codecs out of process (AAC with FFmpeg, LC3 for HFP). btadapterd
+    # asks it over the system bus (org.chromium.mmc.CodecManager). Its unit
+    # comes from the NixOS module (and gate1.sh).
+    install -Dm755 $output/out/Default/mmc_service $out/libexec/bluetooth/mmc_service
+    install -Dm644 floss/mmc/dbus_permissions/org.chromium.mmc.CodecManager.conf \
+      $out/share/dbus-1/system.d/org.chromium.mmc.CodecManager.conf
 
     # D-Bus policy and systemd units from floss/build/dpkg/floss/package.
     # btmanagerd starts adapters via `systemctl start btadapterd@<v>_<r>`, so

@@ -369,13 +369,15 @@ PEER_NAME = "bumble-peer"
 HEADSET_ADDRESS = "F0:F0:F0:F0:F0:02"
 HEADSET_NAME = "bumble-headset"
 PACKETS = "/run/bumble-a2dp-packets"
+CODEC = "/run/bumble-a2dp-codec"
 SCO_RX = "/run/bumble-sco-rx"
 
 
-async def a2dp_headset(shared, with_hfp=False):
+async def a2dp_headset(shared, with_hfp=False, with_aac=False):
     """A BR/EDR headset: A2DP sink with SBC. Counts the media packets it
     receives in PACKETS and logs stream start and suspend. With HFP also a
-    hands-free unit (see hands_free). AVRCP with absolute volume (see
+    hands-free unit (see hands_free). With AAC also an AAC endpoint; the
+    codec the gateway picks goes to CODEC. AVRCP with absolute volume (see
     avrcp_volume)."""
     from bumble import a2dp, avdtp
     from bumble.device import DeviceConfiguration
@@ -433,13 +435,33 @@ async def a2dp_headset(shared, with_hfp=False):
             maximum_bitpool_value=53,
         ),
     )
+    aac_info = a2dp.AacMediaCodecInformation
+    aac_caps = avdtp.MediaCodecCapabilities(
+        media_type=avdtp.AVDTP_AUDIO_MEDIA_TYPE,
+        media_codec_type=a2dp.CodecType.MPEG_2_4_AAC,
+        media_codec_information=aac_info(
+            object_type=aac_info.ObjectType.MPEG_2_AAC_LC,
+            sampling_frequency=aac_info.SamplingFrequency.SF_44100 | aac_info.SamplingFrequency.SF_48000,
+            channels=aac_info.Channels.MONO | aac_info.Channels.STEREO,
+            vbr=0,
+            bitrate=320000,
+        ),
+    )
     count = 0
     with open(PACKETS, "w") as f:
         f.write("0\n")
 
     def on_connection(server):
         logger.info("a2dp: AVDTP connection")
-        sink = server.add_sink(caps)
+        attach(server.add_sink(caps), "SBC")
+        if with_aac:
+            attach(server.add_sink(aac_caps), "AAC")
+
+    def attach(sink, codec):
+        def on_configuration():
+            logger.info("a2dp: configured for %s", codec)
+            with open(CODEC, "w") as f:
+                f.write(f"{codec}\n")
 
         def on_rtp(packet):
             nonlocal count
@@ -449,8 +471,9 @@ async def a2dp_headset(shared, with_hfp=False):
                 with open(PACKETS, "w") as f:
                     f.write(f"{count}\n")
 
+        sink.on("configuration", on_configuration)
         sink.on("rtp_packet", on_rtp)
-        sink.on("start", lambda: logger.info("a2dp: stream started"))
+        sink.on("start", lambda: logger.info("a2dp: stream started (%s)", codec))
         sink.on("suspend", lambda: logger.info("a2dp: stream suspended"))
 
     avdtp.Listener.for_device(dev).on("connection", on_connection)
@@ -608,7 +631,7 @@ async def main():
     logger.info("peer %s advertising as %s", PEER_ADDRESS, PEER_NAME)
 
     if "a2dp" in sys.argv[1:]:
-        headset = await a2dp_headset(shared, with_hfp="hfp" in sys.argv[1:])  # noqa: F841 (keeps it alive)
+        headset = await a2dp_headset(shared, with_hfp="hfp" in sys.argv[1:], with_aac="aac" in sys.argv[1:])  # noqa: F841 (keeps it alive)
 
     await asyncio.get_running_loop().create_future()
 

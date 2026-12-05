@@ -15,7 +15,7 @@
 #   scripts/gate1.sh status  (as you) what runs, what org.bluez shows
 #
 # What "up" touches:
-#   /run/systemd/system/{btmanagerd,btadapterd@,floss-bluez-shim}.service
+#   /run/systemd/system/{btmanagerd,btadapterd@,floss-bluez-shim,floss-mmc}.service
 #   /run/bluetooth/audio                            (Floss' PCM sockets; group
 #                                                    of the calling user)
 #   systemctl mask --runtime bluetooth.service     (both gone after a reboot)
@@ -61,6 +61,7 @@ as_root() {
 stop_floss() {
     systemctl stop floss-bluez-shim.service btmanagerd.service 2>/dev/null || true
     systemctl stop 'btadapterd@*.service' 2>/dev/null || true
+    systemctl stop floss-mmc.service 2>/dev/null || true
 }
 
 # D-Bus policies, units and the audio directory for these store paths.
@@ -94,6 +95,18 @@ EOF
   </policy>
 </busconfig>
 EOF
+    # MMC: Floss' out-of-process codecs (AAC). Root here, so gate1 needs no
+    # system user; the NixOS module runs it as its own user.
+    cat > "$POLICY/floss-gate1-mmc.conf" <<'EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow own="org.chromium.mmc.CodecManager"/>
+    <allow send_destination="org.chromium.mmc.CodecManager"/>
+  </policy>
+</busconfig>
+EOF
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     say "units in $UNITS"
@@ -114,6 +127,18 @@ BusName=org.bluez
 ExecStart=$shim/bin/floss-bluez-shim
 Environment=RUST_LOG=floss_bluez_shim=debug,info
 Environment=STATE_DIRECTORY=$STATE/shim
+Restart=on-failure
+EOF
+    cat > "$UNITS/floss-mmc.service" <<EOF
+[Unit]
+Description=Floss media codecs (MMC, gate1)
+Conflicts=bluetooth.service
+
+[Service]
+Type=dbus
+BusName=org.chromium.mmc.CodecManager
+ExecStart=$floss/libexec/bluetooth/mmc_service
+RuntimeDirectory=mmc/sockets
 Restart=on-failure
 EOF
     install -d -m 0700 "$STATE/shim"
@@ -175,7 +200,8 @@ do_up() {
         migrate=1
     fi
 
-    say "starting btmanagerd"
+    say "starting the codec service and btmanagerd"
+    systemctl start floss-mmc.service
     systemctl start btmanagerd.service
     if [ -n "$migrate" ]; then
         say "importing BlueZ pairings (SetFlossEnabled)"
@@ -191,13 +217,14 @@ do_up() {
 do_down() {
     say "stopping Floss and the shim"
     stop_floss
-    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-bluez-shim.service"
+    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-bluez-shim.service" \
+        "$UNITS/floss-mmc.service"
     rm -rf /run/bluetooth/audio
     systemctl daemon-reload
-    systemctl reset-failed 'btadapterd@*' btmanagerd floss-bluez-shim 2>/dev/null || true
+    systemctl reset-failed 'btadapterd@*' btmanagerd floss-bluez-shim floss-mmc 2>/dev/null || true
 
     rm -f "$POLICY/floss-gate1-org.chromium.bluetooth.conf" "$POLICY/floss-gate1-shim.conf" \
-        "$POLICY/floss-gate1-audio.conf"
+        "$POLICY/floss-gate1-audio.conf" "$POLICY/floss-gate1-mmc.conf"
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     if [ -e "$BACKUP" ]; then
@@ -228,14 +255,15 @@ do_update() {
     say "stopping Floss and the shim"
     stop_floss
     install_floss "$floss" "$shim" "$group"
-    say "starting btmanagerd and the shim"
+    say "starting the codec service, btmanagerd and the shim"
+    systemctl start floss-mmc.service
     systemctl start btmanagerd.service
     systemctl start floss-bluez-shim.service
     say "updated to $floss"
 }
 
 do_status() {
-    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-bluez-shim bluetooth 2>/dev/null \
+    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-bluez-shim floss-mmc bluetooth 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true
     systemctl --user --no-pager --lines=0 status floss-pipewire 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true

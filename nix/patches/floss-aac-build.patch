@@ -1,0 +1,152 @@
+diff --git a/system/stack/BUILD.gn b/system/stack/BUILD.gn
+index c3ad659..64dfa9c 100644
+--- a/system/stack/BUILD.gn
++++ b/system/stack/BUILD.gn
+@@ -27,6 +27,7 @@ source_set("nonstandard_codecs") {
+       # Following are unimplemented
+       "a2dp/a2dp_vendor_aptx_linux.cc",
+       "a2dp/a2dp_vendor_ldac_linux.cc",
++      "a2dp/a2dp_vendor_lhdcv5_linux.cc",
+       "a2dp/a2dp_vendor_opus_linux.cc",
+     ]
+ 
+diff --git a/system/stack/a2dp/a2dp_vendor_aptx_hd_linux.cc b/system/stack/a2dp/a2dp_vendor_aptx_hd_linux.cc
+index 8206458..1418a82 100644
+--- a/system/stack/a2dp/a2dp_vendor_aptx_hd_linux.cc
++++ b/system/stack/a2dp/a2dp_vendor_aptx_hd_linux.cc
+@@ -92,3 +92,5 @@ tA2DP_STATUS A2dpCodecConfigAptxHd::setCodecConfig(const uint8_t* p_peer_codec_i
+ bool A2dpCodecConfigAptxHd::setPeerCodecCapabilities(const uint8_t* p_peer_codec_capabilities) {
+   return false;
+ }
++
++int A2dpCodecConfigAptxHd::getTrackBitRate() const { return -1; }
+diff --git a/system/stack/a2dp/a2dp_vendor_aptx_linux.cc b/system/stack/a2dp/a2dp_vendor_aptx_linux.cc
+index e288115..3764ccf 100644
+--- a/system/stack/a2dp/a2dp_vendor_aptx_linux.cc
++++ b/system/stack/a2dp/a2dp_vendor_aptx_linux.cc
+@@ -91,3 +91,5 @@ tA2DP_STATUS A2dpCodecConfigAptx::setCodecConfig(const uint8_t* p_peer_codec_inf
+ bool A2dpCodecConfigAptx::setPeerCodecCapabilities(const uint8_t* p_peer_codec_capabilities) {
+   return false;
+ }
++
++int A2dpCodecConfigAptx::getTrackBitRate() const { return -1; }
+diff --git a/system/stack/a2dp/a2dp_vendor_ldac_linux.cc b/system/stack/a2dp/a2dp_vendor_ldac_linux.cc
+index e816168..fcf9090 100644
+--- a/system/stack/a2dp/a2dp_vendor_ldac_linux.cc
++++ b/system/stack/a2dp/a2dp_vendor_ldac_linux.cc
+@@ -86,3 +86,5 @@ tA2DP_STATUS A2dpCodecConfigLdacBase::setCodecConfig(const uint8_t* p_peer_codec
+ bool A2dpCodecConfigLdacBase::setPeerCodecCapabilities(const uint8_t* p_peer_codec_capabilities) {
+   return false;
+ }
++
++int A2dpCodecConfigLdacBase::getTrackBitRate() const { return -1; }
+diff --git a/system/stack/a2dp/a2dp_vendor_lhdcv5_linux.cc b/system/stack/a2dp/a2dp_vendor_lhdcv5_linux.cc
+new file mode 100644
+index 0000000..a52fe14
+--- /dev/null
++++ b/system/stack/a2dp/a2dp_vendor_lhdcv5_linux.cc
+@@ -0,0 +1,94 @@
++/*
++ * Copyright 2025 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Stubbed non-standard codec, like a2dp_vendor_ldac_linux.cc.
++
++#include "stack/include/a2dp_vendor_lhdcv5.h"
++
++bool A2DP_IsCodecValidLhdcV5(const uint8_t* p_codec_info) { return false; }
++
++bool A2DP_VendorUsesRtpHeaderLhdcV5(bool content_protection_enabled, const uint8_t* p_codec_info) {
++  return false;
++}
++
++bool A2DP_VendorCodecTypeEqualsLhdcV5(const uint8_t* p_codec_info_a,
++                                      const uint8_t* p_codec_info_b) {
++  return false;
++}
++
++bool A2DP_VendorCodecEqualsLhdcV5(const uint8_t* p_codec_info_a, const uint8_t* p_codec_info_b) {
++  return false;
++}
++
++int A2DP_VendorGetTrackSampleRateLhdcV5(const uint8_t* p_codec_info) { return -1; }
++
++int A2DP_VendorGetTrackBitsPerSampleLhdcV5(const uint8_t* p_codec_info) { return -1; }
++
++int A2DP_VendorGetTrackChannelCountLhdcV5(const uint8_t* p_codec_info) { return -1; }
++
++A2dpBitrateRange A2DP_VendorGetBitRateRangeLhdcV5(int64_t codec_specific_1, int sample_rate_hz) {
++  return {-1, -1};
++}
++
++bool A2DP_VendorGetPacketTimestampLhdcV5(const uint8_t* p_codec_info, const uint8_t* p_data,
++                                         uint32_t* p_timestamp) {
++  return false;
++}
++
++bool A2DP_VendorBuildCodecHeaderLhdcV5(const uint8_t* p_codec_info, BT_HDR* p_buf,
++                                       uint16_t frames_per_packet) {
++  return false;
++}
++
++std::string A2DP_VendorCodecInfoStringLhdcV5(const uint8_t* p_codec_info) {
++  return "Unsupported codec: LHDC V5";
++}
++
++const tA2DP_ENCODER_INTERFACE* A2DP_VendorGetEncoderInterfaceLhdcV5(const uint8_t* p_codec_info) {
++  return nullptr;
++}
++
++bool A2DP_VendorInitCodecConfigLhdcV5(btav_a2dp_codec_sample_rate_t supported_pcm_sample_rates,
++                                      AvdtpSepConfig* p_cfg) {
++  return false;
++}
++
++A2dpCodecConfigLhdcV5Source::A2dpCodecConfigLhdcV5Source(
++        btav_a2dp_codec_priority_t codec_priority,
++        btav_a2dp_codec_sample_rate_t supported_pcm_sample_rates)
++    : A2dpCodecConfigLhdcV5Base(BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5, "LHDC V5", codec_priority,
++                                true) {}
++
++A2dpCodecConfigLhdcV5Source::~A2dpCodecConfigLhdcV5Source() {}
++
++bool A2dpCodecConfigLhdcV5Source::init() { return false; }
++
++bool A2dpCodecConfigLhdcV5Source::useRtpHeaderMarkerBit() const { return false; }
++
++void A2dpCodecConfigLhdcV5Source::debug_codec_dump(int fd) {}
++
++int A2dpCodecConfigLhdcV5Base::getTrackBitRate() const { return -1; }
++
++tA2DP_STATUS A2dpCodecConfigLhdcV5Base::setCodecConfig(const uint8_t* p_peer_codec_info,
++                                                       bool is_capability,
++                                                       uint8_t* p_result_codec_config) {
++  return AVDTP_UNSUPPORTED_CONFIGURATION;
++}
++
++bool A2dpCodecConfigLhdcV5Base::setPeerCodecCapabilities(
++        const uint8_t* p_peer_codec_capabilities) {
++  return false;
++}
+diff --git a/system/stack/a2dp/a2dp_vendor_opus_linux.cc b/system/stack/a2dp/a2dp_vendor_opus_linux.cc
+index bf7866c..76a88db 100644
+--- a/system/stack/a2dp/a2dp_vendor_opus_linux.cc
++++ b/system/stack/a2dp/a2dp_vendor_opus_linux.cc
+@@ -107,3 +107,5 @@ A2dpCodecConfigOpusSink::~A2dpCodecConfigOpusSink() {}
+ bool A2dpCodecConfigOpusSink::init() { return false; }
+ 
+ bool A2dpCodecConfigOpusSink::useRtpHeaderMarkerBit() const { return false; }
++
++int A2dpCodecConfigOpusBase::getTrackBitRate() const { return -1; }

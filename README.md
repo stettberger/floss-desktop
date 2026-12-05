@@ -37,8 +37,8 @@ Checkliste stehen in [PLAN.md](PLAN.md).
 
 - **Nur ein Adapter gleichzeitig.** Jeder `btadapterd` will denselben
   Busnamen. Für Rechner mit internem Chip und USB-Dongle ist das ein Problem.
-- **Codecs:** Der Standard-Build kennt für A2DP nur SBC. AAC braucht
-  zusätzliche Bausteine (MMC-Daemon, FFmpeg), LDAC und aptX fehlen ganz.
+- **Codecs:** A2DP kann SBC und AAC (AAC über Floss' MMC-Daemon mit
+  FFmpeg, gebaut von diesem Flake). LDAC und aptX sind in Floss nur Stubs.
   BlueZ mit PipeWire kann hier mehr.
 - **Der Shim deckt die BlueZ-API noch nicht ganz ab.** Adapter, Geräte,
   Pairing mit Agent, Discovery und Akkustand gehen. GATT, Advertising und die
@@ -57,9 +57,9 @@ Checkliste stehen in [PLAN.md](PLAN.md).
 | NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Übernahme der BlueZ-Pairings |
 | VM-Test gegen emuliertes Bluetooth | grün: Power, Discovery, LE-Pairing, Disconnect, Remove |
 | Vergleich mit echtem bluetoothd | keine Kernunterschiede (GATT als bekannte Lücke) |
-| VM-Test Audio | grün: emulierter Kopfhörer mit A2DP und HFP, `pw-play` → SBC-Pakete kommen an, Pause, Lautstärke über AVRCP in beide Richtungen, Pegelanzeige startet keinen Call, Aufnahme vom Mikrofon startet einen Call (CVSD), Ton in beide Richtungen, zurück zu A2DP, Trennen |
+| VM-Test Audio | grün: emulierter Kopfhörer mit A2DP und HFP, `pw-play` → AAC kommt an, Pause, Lautstärke über AVRCP in beide Richtungen, Pegelanzeige startet keinen Call, Aufnahme vom Mikrofon startet einen Call (CVSD), Ton in beide Richtungen, zurück zu A2DP, Trennen |
 | Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur gekoppelt und Tippen geht, soundcore P40i spielen Musik über PipeWire, ihr Mikrofon geht mit mSBC |
-| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, SBC über Floss; je Kopfhörer mit HFP ein PipeWire-Eingang fürs Mikrofon (Call über SCO, mSBC/CVSD); Lautstärke im Kopfhörer (AVRCP Absolute Volume, HFP) |
+| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, AAC (sonst SBC) über Floss; je Kopfhörer mit HFP ein PipeWire-Eingang fürs Mikrofon (Call über SCO, mSBC/CVSD); Lautstärke im Kopfhörer (AVRCP Absolute Volume, HFP) |
 
 ## Aufbau
 
@@ -151,7 +151,7 @@ Die VM-Tests emulieren Controller und Gegenstelle mit Bumble über
 und gegen Floss mit Shim und vergleicht nach jedem Schritt den
 D-Bus-Zustand; der Bericht landet in `differential-report.txt`. `audio`
 koppelt einen emulierten A2DP-Kopfhörer über BR/EDR, spielt mit `pw-play`
-auf seinen PipeWire-Ausgang und zählt, wie viele SBC-Pakete bei ihm
+auf seinen PipeWire-Ausgang und prüft, dass AAC-Pakete bei ihm
 ankommen. Danach nimmt es von seinem Mikrofon auf: Das startet einen Call,
 der Kopfhörer sendet einen 1-kHz-Ton, und was gleichzeitig auf den Ausgang
 spielt, muss über SCO bei ihm ankommen. Das Skript

@@ -79,6 +79,8 @@ trait Media {
     fn stop_sco_call(&self, address: &str, listener: Fd<'_>) -> zbus::Result<()>;
     fn set_volume(&self, volume: u8) -> zbus::Result<()>;
     fn set_hfp_volume(&self, volume: u8, address: &str) -> zbus::Result<()>;
+    fn set_audio_config(&self, address: &str, codec_type: u32, sample_rate: i32, bits_per_sample: i32, channel_mode: i32)
+        -> zbus::Result<bool>;
 }
 
 enum Note {
@@ -252,6 +254,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
             Some(n) = notes.recv() => match n {
                 Note::Added { addr, name, hfp, hw_volume } => {
                     b.add(addr.clone(), name, hfp, hw_volume);
+                    b.prefer_codec(&addr).await;
                     b.make_active(&addr).await;
                 }
                 Note::Removed(addr) => b.remove(&addr).await,
@@ -357,6 +360,7 @@ impl Bridge {
                 let hw_volume = self.remembered.contains(&addr);
                 log::info!("headset already connected: {addr} ({name})");
                 self.add(addr.to_uppercase(), name, hfp, hw_volume);
+                self.prefer_codec(&addr.to_uppercase()).await;
                 self.make_active(&addr.to_uppercase()).await;
             }
         }
@@ -386,6 +390,23 @@ impl Bridge {
             }
             self.volumes.insert(addr.clone(), HwVolume { hfp, on: hw_volume, ..Default::default() });
             let _ = self.cmd.send(Cmd::Add { addr, name, hfp, hw_volume });
+        }
+    }
+
+    /// Asks Floss for AAC where the headset has it: Floss offers only SBC
+    /// unless its client picks a codec. Always 44.1 kHz, 16 bit, stereo, the
+    /// PCM the sink delivers; Floss refuses what the headset cannot take.
+    /// FLOSS_PIPEWIRE_CODEC=sbc keeps SBC.
+    async fn prefer_codec(&self, addr: &str) {
+        if std::env::var("FLOSS_PIPEWIRE_CODEC").is_ok_and(|c| c.eq_ignore_ascii_case("sbc")) {
+            return;
+        }
+        let Some(media) = &self.media else { return };
+        // topshim: A2dpCodecIndex::SrcAac, RATE_44100, SAMPLE_16, MODE_STEREO.
+        match media.set_audio_config(addr, 1, 0x01, 0x01, 0x02).await {
+            Ok(true) => log::info!("{addr}: asked for AAC"),
+            Ok(false) => log::info!("{addr}: no AAC at 44.1 kHz, staying with SBC"),
+            Err(e) => log::debug!("{addr}: SetAudioConfig: {e}"),
         }
     }
 

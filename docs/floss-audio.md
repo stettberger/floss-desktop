@@ -137,6 +137,8 @@ Socket: `/var/run/bluetooth/audio/.sco_data`, same UIPC mechanics (SOCK_STREAM, 
 | LE Audio LC3 | needs **liblc3** | `bta/BUILD.gn:203` |
 
 With `EXCLUDE_NONSTANDARD_CODECS` (the default; `system/BUILD.gn:124-126`) the stack offers only **SBC** for A2DP. Enabling AAC additionally requires the MMC daemon + FFmpeg (with an AAC encoder, which in Debian's ffmpeg is the native `aac`) and the MMC D-Bus policy file `floss/mmc/dbus_permissions/org.chromium.mmc.CodecManager.conf`. For a PipeWire replacement, SBC-XQ bitpool etc. are controlled inside the stack (bitpool range from SBC caps `A2DP_SBC_MAX_BITPOOL`; whether high-quality SBC-XQ bitpools are offered is [U]); LDAC/aptX/LC3plus/Opus would require implementing them inside Floss (large) - the ChromeOS design does not route any of them through the PCM socket.
+**Selecting AAC [V, this repo's VM test]:** even with AAC built, `A2dpIntf::init` (`floss/rust/topshim/btav/btav_shim.cc`) registers only SBC at `BTAV_A2DP_CODEC_PRIORITY_HIGHEST`, so SBC is negotiated. The client must call `SetAudioConfig(address, codec_type=1 /*SrcAac*/, sample_rate=0x01 /*44100*/, bits_per_sample=0x01 /*16*/, channel_mode=0x02 /*stereo*/)` once A2DP is connected; Floss checks it against the peer's `a2dp_caps` and returns false otherwise (`bluetooth_media.rs`, `set_audio_config`). The PCM on the audio socket then follows the chosen sample rate. Linking with `bt_nonstandard_codecs` also needed stubs (`nix/patches/floss-aac-build.patch`).
+
 Alternative worth noting [U, not evaluated]: the MMC proto/daemon pattern (`floss/mmc/README.md`) is the intended extension point for 3rd-party codecs.
 
 ## 4. Delay, presentation position, volume

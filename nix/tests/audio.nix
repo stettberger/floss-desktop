@@ -1,9 +1,10 @@
-# End-to-end audio: PipeWire -> floss-pipewire -> Floss (SBC, A2DP) -> an
+# End-to-end audio: PipeWire -> floss-pipewire -> Floss (AAC, A2DP) -> an
 # emulated headset, and calls: the headset's microphone (HFP, SCO) ->
 # Floss -> floss-pipewire -> PipeWire and back. The headset is a Bumble A2DP
-# sink and HFP hands-free unit on the same virtual link as Floss' controller
-# (bumble-vhci.py a2dp hfp); it counts the media packets it receives and
-# sends a 1 kHz tone as its microphone during calls.
+# sink (SBC and AAC), HFP hands-free unit and AVRCP target with absolute
+# volume on the same virtual link as Floss' controller (bumble-vhci.py
+# a2dp hfp aac); it counts the media packets it receives and sends a 1 kHz
+# tone as its microphone during calls.
 { pkgs, module }:
 
 let
@@ -20,7 +21,7 @@ pkgs.testers.runNixOSTest {
     boot.kernelModules = [ "hci_vhci" ];
 
     systemd.services.bumble-vhci.serviceConfig.ExecStart =
-      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} a2dp hfp";
+      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} a2dp hfp aac";
 
     # A desktop user with PipeWire, logged in through lingering.
     services.pipewire = {
@@ -109,13 +110,17 @@ pkgs.testers.runNixOSTest {
             )
             print(user("wpctl status"))
 
-        with subtest("playing reaches the headset as SBC"):
+        with subtest("playing reaches the headset as AAC"):
             user("sox -n -r 48000 -c 2 /tmp/tone.wav synth 300 sine 440 gain -10")
             user("systemd-run --user --unit=play pw-play --target ${node} /tmp/tone.wav")
             machine.wait_until_succeeds(
                 "journalctl _UID=1000 | grep -q '${headset}: playing'", timeout=60
             )
             machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'a2dp: stream started'", timeout=30)
+            # Floss prefers AAC when the headset takes it; the encoder runs in
+            # floss-mmc (FFmpeg).
+            machine.succeed("grep -qx AAC /run/bumble-a2dp-codec")
+            machine.succeed("systemctl is-active floss-mmc.service")
             machine.wait_until_succeeds("test $(cat /run/bumble-a2dp-packets) -ge 300", timeout=60)
             print(machine.succeed("cat /run/bumble-a2dp-packets"))
 
