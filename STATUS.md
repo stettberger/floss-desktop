@@ -46,6 +46,7 @@ Gefunden:
 - **Floss lehnt eingehendes Just-Works-Pairing selbst ab**, ohne den Shim zu fragen (`bluetooth.rs: ssp_request`, Admin-Policy `accept_ssp_request`, Standard aus). So scheiterte das Pairing, das die P40i selbst begonnen haben. **Behoben:** Der Shim setzt die Policy gleich BlueZ' Pairable (an, solange ein Agent registriert ist oder Pairable gesetzt wurde). Auf Hardware noch nicht erneut geprüft.
 - **Floss meldet ein abgebrochenes Pairing manchmal nicht** (Timeout in `WAIT_LOCAL_IOCAPS`). **Behoben:** `Pair()` bricht nach 90 s ab (AuthenticationTimeout) und storniert den Bond.
 - **Behoben im Shim:** `Connect()` wartet auf die Verbindung und meldet Fehler wie bluetoothd (`br-connection-page-timeout`); RSSI fehlt bei Geräten außer Reichweite; Agenten und Discovery enden mit ihrem D-Bus-Client; Trusted/Blocked werden beim ersten Start aus BlueZ übernommen.
+- **`gate1 down`/`up` verliert Pairings, die nur in Floss entstanden sind** (`down` spielt die BlueZ-Sicherung zurück). Die Geräte behalten ihren Schlüssel, verbinden sich selbst und werden nach ~250 ms getrennt, ohne Pairing-Versuch. Abhilfe: Gerät in den Pairing-Modus und neu koppeln (Keychron 5.12. so wieder gekoppelt, Tippen geht).
 - Kein Fehler: Die Keychron heißt wirklich `"Keychron K5 Pro"` mit Anführungszeichen (so steht es auch in Floss' Log).
 - Ein Aufruf von `bluetoothctl` startet bluetoothd per D-Bus-Aktivierung, wenn org.bluez fehlt (ist mir passiert, bevor gate1 lief).
 
