@@ -61,6 +61,49 @@ pub fn set(stream: &pw::stream::Stream, channel: &[f32], soft: &[f32]) {
     }
 }
 
+/// Headsets known to take absolute volume, kept across restarts: Floss
+/// tells only when AVRCP connects, not for a headset that was connected
+/// before we started.
+pub struct Remembered {
+    path: Option<std::path::PathBuf>,
+    addrs: std::collections::BTreeSet<String>,
+}
+
+impl Remembered {
+    /// `$XDG_STATE_HOME/floss-pipewire/absolute-volume`, else under
+    /// `~/.local/state`.
+    pub fn load() -> Remembered {
+        let dir = std::env::var_os("XDG_STATE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/state")));
+        Remembered::at(dir.map(|d| d.join("floss-pipewire/absolute-volume")))
+    }
+
+    pub fn at(path: Option<std::path::PathBuf>) -> Remembered {
+        let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let addrs = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_uppercase).collect();
+        Remembered { path, addrs }
+    }
+
+    pub fn contains(&self, addr: &str) -> bool {
+        self.addrs.contains(&addr.to_uppercase())
+    }
+
+    pub fn set(&mut self, addr: &str, on: bool) {
+        let addr = addr.to_uppercase();
+        let changed = if on { self.addrs.insert(addr) } else { self.addrs.remove(&addr) };
+        if !changed {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        let text: String = self.addrs.iter().map(|a| format!("{a}\n")).collect();
+        let r = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, text));
+        if let Err(e) = r {
+            log::warn!("{}: {e}", path.display());
+        }
+    }
+}
+
 /// The mean of a node's channel volumes.
 pub fn mean(v: &[f32]) -> f32 {
     if v.is_empty() { 1.0 } else { v.iter().sum::<f32>() / v.len() as f32 }
@@ -93,6 +136,21 @@ mod tests {
     fn cubic_like_bluez5() {
         // 50 % on a cubic slider is 0.125 linear; the headset gets its middle.
         assert_eq!(to_hw(0.125, AVRCP_MAX), 64);
+    }
+
+    #[test]
+    fn remembers_across_loads() {
+        let dir = std::env::temp_dir().join(format!("floss-pipewire-test-{}", std::process::id()));
+        let path = dir.join("sub/absolute-volume");
+        let mut r = Remembered::at(Some(path.clone()));
+        assert!(!r.contains("84:9d:4b:be:30:0d"));
+        r.set("84:9d:4b:be:30:0d", true);
+        r.set("F0:F0:F0:F0:F0:02", true);
+        r.set("F0:F0:F0:F0:F0:02", false);
+        let r = Remembered::at(Some(path));
+        assert!(r.contains("84:9D:4B:BE:30:0D"));
+        assert!(!r.contains("F0:F0:F0:F0:F0:02"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

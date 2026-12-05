@@ -192,6 +192,7 @@ struct Bridge {
     media: Option<MediaProxy<'static>>,
     sinks: HashSet<String>,
     volumes: HashMap<String, HwVolume>,
+    remembered: volume::Remembered,
     rings: HashMap<String, Rings>,
     /// The headset whose sink plays, and the one whose mic records.
     playing: Option<String>,
@@ -214,6 +215,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
         media: None,
         sinks: HashSet::new(),
         volumes: HashMap::new(),
+        remembered: volume::Remembered::load(),
         rings: HashMap::new(),
         playing: None,
         recording: None,
@@ -349,9 +351,12 @@ impl Bridge {
                 if name.is_empty() {
                     name = dict_str(&dev, "name").unwrap_or_default();
                 }
-                // Whether it takes absolute volume shows with its first report.
+                // Floss does not say whether it takes absolute volume; we
+                // may know from an earlier connection, else its first report
+                // shows.
+                let hw_volume = self.remembered.contains(&addr);
                 log::info!("headset already connected: {addr} ({name})");
-                self.add(addr.to_uppercase(), name, hfp, false);
+                self.add(addr.to_uppercase(), name, hfp, hw_volume);
                 self.make_active(&addr.to_uppercase()).await;
             }
         }
@@ -376,6 +381,9 @@ impl Bridge {
 
     fn add(&mut self, addr: String, name: String, hfp: bool, hw_volume: bool) {
         if self.sinks.insert(addr.clone()) {
+            if hw_volume {
+                self.remembered.set(&addr, true);
+            }
             self.volumes.insert(addr.clone(), HwVolume { hfp, on: hw_volume, ..Default::default() });
             let _ = self.cmd.send(Cmd::Add { addr, name, hfp, hw_volume });
         }
@@ -408,6 +416,7 @@ impl Bridge {
         let Some(v) = self.volumes.get_mut(addr) else { return };
         if v.on != on {
             v.on = on;
+            self.remembered.set(addr, on);
             v.avrcp = None;
             v.hfp_step = None;
             let _ = self.cmd.send(Cmd::HwVolume { addr: addr.to_string(), on });

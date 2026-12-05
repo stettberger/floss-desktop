@@ -158,6 +158,16 @@ pkgs.testers.runNixOSTest {
             )
             retry(lambda _: abs(volume() - 100 / 127) < 0.01, timeout_seconds=10)
 
+        with subtest("after a restart of the bridge the headset keeps hardware volume"):
+            # Floss does not say so for a headset that is already connected;
+            # the bridge remembers it.
+            machine.succeed("test -s /home/alice/.local/state/floss-pipewire/absolute-volume")
+            user("systemctl --user restart floss-pipewire.service")
+            machine.wait_until_succeeds(
+                "test $(journalctl _UID=1000 | grep -c 'sink for ${headset} .*volume in the headset') -ge 1",
+                timeout=60,
+            )
+
         with subtest("the headset has a microphone"):
             machine.wait_until_succeeds(
                 "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${mic}",
