@@ -99,6 +99,19 @@ in
       '' + lib.optionalString cfg.migrateBluezPairings ''
         if [ ! -e ${stateDir}/.nixos-floss-migrated ] && \
            [ -n "$(find ${stateDir} -mindepth 3 -maxdepth 3 -name info -print -quit)" ]; then
+          # Floss migrates every adapter directory, each pass overwriting
+          # bt_config.conf in HashMap order (mgmt/src/migrate.rs): with
+          # directories of old adapters, which pairings survive is random.
+          # Keep only the present controller's directory in place.
+          addr=$(${pkgs.bluez}/bin/btmgmt --index 0 info 2>/dev/null \
+                 | ${pkgs.gawk}/bin/awk '$1 == "addr" { print toupper($2); exit }')
+          if [ -n "$addr" ] && [ -d "${stateDir}/$addr" ]; then
+            for d in ${stateDir}/*:*; do
+              [ "$(basename "$d")" = "$addr" ] && continue
+              mkdir -p /var/lib/bluetooth-other-adapters
+              mv "$d" /var/lib/bluetooth-other-adapters/
+            done
+          fi
           echo bluez > ${stateDir}/bluetooth-daemon.current
           touch ${stateDir}/.nixos-floss-migrate-pending
         fi

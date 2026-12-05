@@ -43,6 +43,10 @@ impl Backend for Mock {
         self.log(format!("start_discovery {hci}"));
         Box::pin(async { Ok(()) })
     }
+    fn set_accept_incoming(&self, hci: i32, on: bool) -> BoxFut<'_, ()> {
+        self.log(format!("accept_incoming {hci} {on}"));
+        Box::pin(async { Ok(()) })
+    }
     fn stop_discovery(&self, hci: i32) -> BoxFut<'_, ()> {
         self.log(format!("stop_discovery {hci}"));
         Box::pin(async { Ok(()) })
@@ -167,6 +171,7 @@ async fn add_adapter_and_device(ctx: &Arc<Shared>) {
     let mut d = DeviceInfo::new(addr());
     d.name = Some("Kopfhörer".into());
     d.class = Some(0x240404);
+    d.rssi = Some(-60);
     tree::handle_event(ctx, Event::DeviceFound { hci: 0, device: d }).await.unwrap();
 }
 
@@ -209,10 +214,11 @@ fn trusted_blocked_persist() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("devices");
     let _ = std::fs::remove_file(&path);
-    let mut st = State::load(path.clone());
+    let none = dir.join("no-bluez");
+    let mut st = State::load_with_bluez(path.clone(), &none);
     st.trusted.insert(addr());
     st.save_for_test();
-    let st2 = State::load(path);
+    let st2 = State::load_with_bluez(path, &none);
     assert!(st2.trusted.contains(&addr()));
     assert!(st2.blocked.is_empty());
 }
@@ -413,7 +419,8 @@ async fn alias_survives_power_cycle() {
         let st = ctx.state.lock().await;
         let a = &st.adapters[&0];
         assert_eq!(a.address, Some("AA:AA:AA:AA:AA:AA".parse().unwrap()));
-        assert_eq!(a.name, "floss");
+        // The alias set at power on was shown at once, and stays.
+        assert_eq!(a.name, "myhost");
     }
     let n = mock.calls().len();
     let on = AdapterInfo {
@@ -421,7 +428,9 @@ async fn alias_survives_power_cycle() {
         ..Default::default()
     };
     tree::handle_event(&ctx, Event::AdapterChanged(on)).await.unwrap();
-    assert_eq!(mock.calls()[n..], ["alias 0 desk".to_string()]);
+    let after: Vec<_> = mock.calls()[n..].iter().filter(|c| c.starts_with("alias")).cloned().collect();
+    assert_eq!(after, ["alias 0 desk".to_string()]);
+    assert_eq!(ctx.state.lock().await.adapters[&0].name, "desk");
 }
 
 /// Class, Appearance and Icon are absent while unknown, as in bluetoothd.
@@ -436,7 +445,7 @@ async fn unknown_class_is_left_out() {
         .destination("org.bluez").unwrap().path("/org/bluez/hci0/dev_00_11_22_33_44_66").unwrap()
         .build().await.unwrap();
     let all = props.get_all("org.bluez.Device1".try_into().unwrap()).await.unwrap();
-    for p in ["Class", "Appearance", "Icon"] {
+    for p in ["Class", "Appearance", "Icon", "RSSI"] {
         assert!(!all.contains_key(p), "{p} present: {all:?}");
     }
     assert!(all.contains_key("Address"));
@@ -471,4 +480,115 @@ async fn removed_device_stays_removed() {
     tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
     let objs = om.get_managed_objects().await.unwrap();
     assert!(objs.contains_key(&OwnedObjectPath::try_from(path).unwrap()));
+}
+
+/// BlueZ' Trusted/Blocked come along on the first start.
+#[test]
+fn trusted_imported_from_bluez() {
+    let dir = std::env::temp_dir().join(format!("floss-shim-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dev = dir.join("bluez/AA:AA:AA:AA:AA:AA/00:11:22:33:44:55");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("info"), "[General]\nName=x\nTrusted=true\nBlocked=false\n\n[LinkKey]\nKey=00\n").unwrap();
+    let st = State::load_with_bluez(dir.join("devices"), &dir.join("bluez"));
+    assert!(st.trusted.contains(&addr()));
+    assert!(st.blocked.is_empty());
+    assert!(dir.join("devices").exists(), "import is saved");
+}
+
+/// Floss sometimes never reports the end of a failed pairing; Pair() must
+/// not hang and a new attempt must be possible.
+#[tokio::test]
+async fn pairing_times_out() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    ctx.state.lock().await.pair_timeout = Some(Duration::from_millis(300));
+    let pair = || client.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55",
+        Some("org.bluez.Device1"), "Pair", &());
+    let err = pair().await.unwrap_err();
+    assert!(format!("{err:?}").contains("AuthenticationTimeout"), "{err:?}");
+    assert!(mock.calls().iter().any(|c| c.starts_with("cancel_pairing")), "{:?}", mock.calls());
+    let err = pair().await.unwrap_err();
+    assert!(!format!("{err:?}").contains("InProgress"), "{err:?}");
+}
+
+/// Connect() returns when the link is up, and fails like bluetoothd when
+/// Floss reports a page timeout.
+#[tokio::test]
+async fn connect_waits_for_the_link() {
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let c2 = client.clone();
+    let connect = move || {
+        let c = c2.clone();
+        tokio::spawn(async move {
+            c.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+                "Connect", &()).await
+        })
+    };
+    let call = connect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!call.is_finished(), "Connect returned before the link was up");
+    tree::handle_event(&ctx, Event::ConnectionFailed { hci: 0, address: addr(), status: 15 }).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("br-connection-page-timeout"), "{err:?}");
+
+    let call = connect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut d = ctx.state.lock().await.devices[&(0, addr())].clone();
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
+}
+
+async fn adapter_prop(client: &Connection, name: &str) -> bool {
+    let props = zbus::fdo::PropertiesProxy::builder(client)
+        .destination("org.bluez").unwrap().path("/org/bluez/hci0").unwrap().build().await.unwrap();
+    bool::try_from(props.get("org.bluez.Adapter1".try_into().unwrap(), name).await.unwrap()).unwrap()
+}
+
+/// Agents and discovery sessions belong to their D-Bus client: Pairable is
+/// on while an agent is there, discovery keeps going while a client wants
+/// it (also when Floss ends it) and stops when the client leaves.
+#[tokio::test]
+async fn agent_and_discovery_follow_their_client() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    assert!(!adapter_prop(&client, "Pairable").await);
+
+    let other = connect(&bus).await;
+    other.object_server().at("/test/agent", TestAgent).await.unwrap();
+    other.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.AgentManager1"), "RegisterAgent",
+        &(ObjectPath::try_from("/test/agent").unwrap(), "NoInputNoOutput")).await.unwrap();
+    other.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.Adapter1"), "StartDiscovery", &())
+        .await.unwrap();
+    assert!(adapter_prop(&client, "Pairable").await);
+    assert!(adapter_prop(&client, "Discovering").await);
+    assert!(mock.calls().contains(&"accept_incoming 0 true".to_string()), "{:?}", mock.calls());
+
+    // Floss reports discovery on, later off by itself: started again.
+    let mut info = ctx.state.lock().await.adapters[&0].clone();
+    info.discovering = true;
+    tree::handle_event(&ctx, Event::AdapterChanged(info.clone())).await.unwrap();
+    info.discovering = false;
+    tree::handle_event(&ctx, Event::AdapterChanged(info)).await.unwrap();
+    assert_eq!(mock.calls().iter().filter(|c| *c == "start_discovery 0").count(), 2, "{:?}", mock.calls());
+    assert!(adapter_prop(&client, "Discovering").await);
+
+    drop(other);
+    let mut gone = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if ctx.state.lock().await.agents.is_empty() && mock.calls().contains(&"stop_discovery 0".to_string()) {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "client exit not noticed: {:?}", mock.calls());
+    assert!(!adapter_prop(&client, "Pairable").await);
+    assert!(!adapter_prop(&client, "Discovering").await);
+    assert!(mock.calls().contains(&"accept_incoming 0 false".to_string()), "{:?}", mock.calls());
 }

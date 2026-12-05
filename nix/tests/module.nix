@@ -79,9 +79,9 @@ pkgs.testers.runNixOSTest {
 
         with subtest("discovery finds the Bumble peer over LE"):
             peer = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_01"
-            machine.succeed(
-                "busctl --system call org.bluez /org/bluez/hci0 org.bluez.Adapter1 StartDiscovery"
-            )
+            # Discovery belongs to the client that started it (as in
+            # bluetoothd), so scan from one that stays.
+            machine.succeed("systemd-run --unit=scan bluetoothctl --timeout 300 scan on")
             machine.wait_until_succeeds(
                 "busctl --system get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Discovering"
                 " | grep -q true",
@@ -96,9 +96,8 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(
                 "bluetoothctl devices | grep -q 'Device F0:F0:F0:F0:F0:01 bumble-peer'", timeout=30
             )
-            machine.succeed(
-                "busctl --system call org.bluez /org/bluez/hci0 org.bluez.Adapter1 StopDiscovery"
-            )
+            # Ending the client ends its discovery.
+            machine.succeed("systemctl stop scan")
             machine.wait_until_succeeds(
                 "busctl --system get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Discovering"
                 " | grep -q false",

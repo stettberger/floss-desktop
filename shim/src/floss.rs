@@ -112,6 +112,11 @@ pub trait FlossAdapter {
     fn disconnect_all_enabled_profiles(&self, device: DevDict) -> zbus::Result<bool>;
 }
 
+#[proxy(interface = "org.chromium.bluetooth.BluetoothAdmin", default_service = "org.chromium.bluetooth")]
+pub trait FlossAdmin {
+    fn set_accept_ssp_request(&self, enable: bool) -> zbus::Result<bool>;
+}
+
 #[proxy(interface = "org.chromium.bluetooth.BatteryManager", default_service = "org.chromium.bluetooth")]
 pub trait BatteryManager {
     fn register_battery_callback(&self, cb: &ObjectPath<'_>) -> zbus::Result<u32>;
@@ -129,6 +134,7 @@ enum Note {
     DeviceFound(i32, Address),
     DeviceChanged(i32, Address),
     DeviceCleared(i32, Address),
+    ConnFailed(i32, Address, u32),
     Ssp { hci: i32, addr: Address, variant: u32, passkey: u32 },
     PinRequest(i32, Address),
     PinDisplay(i32, Address, String),
@@ -236,6 +242,9 @@ impl ConnectionCallback {
     }
     fn on_device_connection_failed(&self, device: DevDict, status: u32) {
         debug!("connection to {device:?} failed: {status}");
+        if let Some(a) = dict_addr(&device) {
+            let _ = self.tx.send(Note::ConnFailed(self.hci, a, status));
+        }
     }
 }
 
@@ -401,7 +410,8 @@ impl Floss {
             1 | 3 => AddressType::Random,
             _ => AddressType::Public,
         };
-        d.rssi = a.get_remote_rssi(dev()).await.ok().filter(|r| *r != 127);
+        // 127 is Floss' "invalid"; bonded devices never seen get 0.
+        d.rssi = a.get_remote_rssi(dev()).await.ok().filter(|r| *r != 127 && *r != 0);
         d.uuids = uuids(a.get_remote_uuids(dev()).await.unwrap_or_default());
         let bonded = a.get_bond_state(dev()).await.unwrap_or(0) == 2;
         d.paired = bonded;
@@ -475,6 +485,7 @@ impl Floss {
             Note::PinDisplay(hci, addr, pin) => {
                 send(Event::PairingRequest { hci, address: addr, request: PairingRequest::DisplayPin { pin } });
             }
+            Note::ConnFailed(hci, address, status) => send(Event::ConnectionFailed { hci, address, status }),
             Note::BondState { hci, addr, status, state } => {
                 let device = self.device_info(hci, addr).await;
                 send(Event::DeviceChanged { hci, device });
@@ -543,6 +554,23 @@ impl Backend for Floss {
             }
             let ok = a.cancel_discovery().await.map_err(|e| floss_err(e, "CancelDiscovery"))?;
             check(ok, "CancelDiscovery")
+        })
+    }
+
+    fn set_accept_incoming(&self, hci: i32, on: bool) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            self.adapter(hci).await?; // only while powered
+            // Floss rejects incoming Just Works and passkey-notification
+            // pairing unless this admin policy allows it (bluetooth.rs
+            // ssp_request); it is BlueZ' Pairable as far as Floss has one.
+            let admin = FlossAdminProxy::builder(&self.conn)
+                .path(format!("/org/chromium/bluetooth/hci{hci}/admin"))
+                .map_err(|e| floss_err(e, "BluetoothAdmin"))?
+                .build()
+                .await
+                .map_err(|e| floss_err(e, "BluetoothAdmin"))?;
+            admin.set_accept_ssp_request(on).await.map_err(|e| floss_err(e, "SetAcceptSspRequest"))?;
+            Ok(())
         })
     }
 

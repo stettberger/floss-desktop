@@ -87,6 +87,8 @@ pub enum Event {
     PairingRequest { hci: i32, address: Address, request: PairingRequest },
     /// Bonding finished; `status` is a Floss BtStatus (0 = success).
     BondFinished { hci: i32, address: Address, status: u32 },
+    /// An outgoing connection failed; `status` is a Floss BtStatus.
+    ConnectionFailed { hci: i32, address: Address, status: u32 },
 }
 
 pub enum PairingReply {
@@ -109,6 +111,9 @@ pub trait Backend: Send + Sync + 'static {
         -> BoxFut<'_, ()>;
     fn start_discovery(&self, hci: i32) -> BoxFut<'_, ()>;
     fn stop_discovery(&self, hci: i32) -> BoxFut<'_, ()>;
+    /// Whether the stack may accept pairing that the remote starts (BlueZ'
+    /// Pairable).
+    fn set_accept_incoming(&self, hci: i32, on: bool) -> BoxFut<'_, ()>;
 
     fn pair(&self, hci: i32, addr: Address) -> BoxFut<'_, ()>;
     fn cancel_pairing(&self, hci: i32, addr: Address) -> BoxFut<'_, ()>;

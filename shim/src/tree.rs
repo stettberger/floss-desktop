@@ -11,6 +11,7 @@ use crate::error::{BluezError, Result};
 use log::{debug, info, warn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{oneshot, Mutex};
 use zbus::message::Header;
 use zbus::names::{OwnedUniqueName, UniqueName};
@@ -39,6 +40,34 @@ pub struct State {
     pub agents: Vec<Agent>,
     pub default_agent: Option<(OwnedUniqueName, OwnedObjectPath)>,
     pending_pair: HashMap<(i32, Address), oneshot::Sender<u32>>,
+    /// Callers of Device1.Connect waiting for the link (Floss status, 0 = up).
+    pending_connect: HashMap<(i32, Address), Vec<oneshot::Sender<u32>>>,
+    /// D-Bus clients that called StartDiscovery, per adapter. bluetoothd
+    /// keeps discovering while one is left and stops when the last leaves.
+    pub discovery_clients: BTreeMap<i32, BTreeSet<OwnedUniqueName>>,
+    /// Overrides for tests; None means the defaults below.
+    pub pair_timeout: Option<Duration>,
+    pub connect_timeout: Option<Duration>,
+}
+
+/// Floss does not always report the end of a failed pairing (seen: timeout
+/// in WAIT_LOCAL_IOCAPS without a bond state change).
+const PAIR_TIMEOUT: Duration = Duration::from_secs(90);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+
+impl State {
+    /// Pairable as bluetoothd shows it: set explicitly, or on while an agent
+    /// is registered (seen in the differential test).
+    pub fn pairable_of(&self, hci: i32) -> bool {
+        self.pairable.get(&hci).copied().unwrap_or(!self.agents.is_empty())
+    }
+
+    /// Discovering as bluetoothd shows it: Floss discovers, or a client wants
+    /// it (Floss ends discovery by itself; the shim restarts it).
+    pub fn discovering_of(&self, hci: i32) -> bool {
+        self.adapters.get(&hci).is_some_and(|a| a.discovering)
+            || self.discovery_clients.get(&hci).is_some_and(|c| !c.is_empty())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -52,7 +81,20 @@ pub struct Agent {
 impl State {
     /// Loads trusted/blocked addresses ("trusted AA:BB:…" per line).
     pub fn load(path: std::path::PathBuf) -> State {
+        Self::load_with_bluez(path, std::path::Path::new("/var/lib/bluetooth"))
+    }
+
+    /// Like `load`; without a state file yet, takes Trusted/Blocked from
+    /// BlueZ' device files (`<bluez>/<adapter>/<device>/info`, [General]).
+    pub fn load_with_bluez(path: std::path::PathBuf, bluez: &std::path::Path) -> State {
         let mut st = State { persist: Some(path.clone()), ..Default::default() };
+        if !path.exists() {
+            st.import_bluez(bluez);
+            if !st.trusted.is_empty() || !st.blocked.is_empty() {
+                info!("imported {} trusted, {} blocked devices from BlueZ", st.trusted.len(), st.blocked.len());
+                st.save();
+            }
+        }
         if let Ok(text) = std::fs::read_to_string(&path) {
             for line in text.lines() {
                 match line.split_once(' ') {
@@ -68,6 +110,27 @@ impl State {
             }
         }
         st
+    }
+
+    fn import_bluez(&mut self, dir: &std::path::Path) {
+        let Ok(adapters) = std::fs::read_dir(dir) else { return };
+        for adapter in adapters.flatten() {
+            let Ok(devices) = std::fs::read_dir(adapter.path()) else { continue };
+            for dev in devices.flatten() {
+                let Some(addr) = dev.file_name().to_str().and_then(|n| n.parse::<Address>().ok()) else { continue };
+                let Ok(text) = std::fs::read_to_string(dev.path().join("info")) else { continue };
+                let mut general = false;
+                for line in text.lines().map(str::trim) {
+                    if line.starts_with('[') {
+                        general = line == "[General]";
+                    } else if general && line == "Trusted=true" {
+                        self.trusted.insert(addr);
+                    } else if general && line == "Blocked=true" {
+                        self.blocked.insert(addr);
+                    }
+                }
+            }
+        }
     }
 
     fn save(&self) {
@@ -120,7 +183,12 @@ impl AgentManager {
             return Err(BluezError::AlreadyExists("agent already registered".into()));
         }
         info!("agent registered: {owner} {agent} ({capability})");
+        let first = st.agents.is_empty();
         st.agents.push(Agent { owner, path: agent.into(), capability });
+        drop(st);
+        if first {
+            sync_pairable(&self.ctx).await;
+        }
         Ok(())
     }
 
@@ -134,6 +202,11 @@ impl AgentManager {
         }
         if st.default_agent.as_ref().is_some_and(|(o, p)| *o == owner && p.as_str() == agent.as_str()) {
             st.default_agent = None;
+        }
+        let last = st.agents.is_empty();
+        drop(st);
+        if last {
+            sync_pairable(&self.ctx).await;
         }
         Ok(())
     }
@@ -171,12 +244,48 @@ impl Adapter {
 
 #[interface(name = "org.bluez.Adapter1")]
 impl Adapter {
-    async fn start_discovery(&self) -> Result<()> {
-        self.ctx.backend.start_discovery(self.hci).await
+    async fn start_discovery(&self, #[zbus(header)] hdr: Header<'_>) -> Result<()> {
+        let client = sender(&hdr)?;
+        let (first, before) = {
+            let mut st = self.ctx.state.lock().await;
+            let before = st.discovering_of(self.hci);
+            let clients = st.discovery_clients.entry(self.hci).or_default();
+            if clients.contains(&client) {
+                return Err(BluezError::InProgress("discovery already started".into()));
+            }
+            let first = clients.is_empty();
+            clients.insert(client.clone());
+            (first, before)
+        };
+        if first {
+            if let Err(e) = self.ctx.backend.start_discovery(self.hci).await {
+                if let Some(c) = self.ctx.state.lock().await.discovery_clients.get_mut(&self.hci) {
+                    c.remove(&client);
+                }
+                return Err(e);
+            }
+        }
+        emit_discovering(&self.ctx, self.hci, before).await;
+        Ok(())
     }
 
-    async fn stop_discovery(&self) -> Result<()> {
-        self.ctx.backend.stop_discovery(self.hci).await
+    async fn stop_discovery(&self, #[zbus(header)] hdr: Header<'_>) -> Result<()> {
+        let client = sender(&hdr)?;
+        let (last, before) = {
+            let mut st = self.ctx.state.lock().await;
+            let before = st.discovering_of(self.hci);
+            let clients = st.discovery_clients.entry(self.hci).or_default();
+            if !clients.remove(&client) {
+                return Err(BluezError::Failed("No discovery started".into()));
+            }
+            (clients.is_empty(), before)
+        };
+        if last {
+            // Floss may have ended it already.
+            let _ = self.ctx.backend.stop_discovery(self.hci).await;
+        }
+        emit_discovering(&self.ctx, self.hci, before).await;
+        Ok(())
     }
 
     async fn remove_device(&self, device: ObjectPath<'_>) -> Result<()> {
@@ -281,12 +390,15 @@ impl Adapter {
 
     #[zbus(property)]
     async fn pairable(&self) -> bool {
-        *self.ctx.state.lock().await.pairable.get(&self.hci).unwrap_or(&false)
+        self.ctx.state.lock().await.pairable_of(self.hci)
     }
 
     #[zbus(property)]
     async fn set_pairable(&self, on: bool) -> zbus::fdo::Result<()> {
         self.ctx.state.lock().await.pairable.insert(self.hci, on);
+        if let Err(e) = self.ctx.backend.set_accept_incoming(self.hci, on).await {
+            debug!("hci{}: accept incoming pairing: {e:?}", self.hci);
+        }
         Ok(())
     }
 
@@ -297,7 +409,7 @@ impl Adapter {
 
     #[zbus(property)]
     async fn discovering(&self) -> bool {
-        self.info().await.discovering
+        self.ctx.state.lock().await.discovering_of(self.hci)
     }
 
     #[zbus(property, name = "UUIDs")]
@@ -329,8 +441,9 @@ impl Device {
 
 #[interface(name = "org.bluez.Device1")]
 impl Device {
+    /// Returns once the link is up or failed, like bluetoothd.
     async fn connect(&self) -> Result<()> {
-        self.ctx.backend.connect(self.hci, self.addr).await
+        connect_and_wait(&self.ctx, self.hci, self.addr).await
     }
 
     async fn disconnect(&self) -> Result<()> {
@@ -339,7 +452,7 @@ impl Device {
 
     /// Floss can only connect all enabled profiles at once.
     async fn connect_profile(&self, _uuid: String) -> Result<()> {
-        self.ctx.backend.connect(self.hci, self.addr).await
+        connect_and_wait(&self.ctx, self.hci, self.addr).await
     }
 
     async fn disconnect_profile(&self, _uuid: String) -> Result<()> {
@@ -364,10 +477,17 @@ impl Device {
             self.ctx.state.lock().await.pending_pair.remove(&(self.hci, self.addr));
             return Err(e);
         }
-        match rx.await {
-            Ok(0) => Ok(()),
-            Ok(status) => Err(crate::error::from_bt_status(status, "pairing failed")),
-            Err(_) => Err(BluezError::AuthenticationCanceled("pairing aborted".into())),
+        let timeout = self.ctx.state.lock().await.pair_timeout.unwrap_or(PAIR_TIMEOUT);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(0)) => Ok(()),
+            Ok(Ok(status)) => Err(crate::error::from_bt_status(status, "pairing failed")),
+            Ok(Err(_)) => Err(BluezError::AuthenticationCanceled("pairing aborted".into())),
+            Err(_) => {
+                warn!("pairing with {} got no result from Floss, cancelling", self.addr);
+                self.ctx.state.lock().await.pending_pair.remove(&(self.hci, self.addr));
+                let _ = self.ctx.backend.cancel_pairing(self.hci, self.addr).await;
+                Err(BluezError::AuthenticationTimeout("pairing timed out".into()))
+            }
         }
     }
 
@@ -477,9 +597,10 @@ impl Device {
         self.info().await.connected
     }
 
+    /// Absent unless the device was seen recently, as in bluetoothd.
     #[zbus(property, name = "RSSI")]
-    async fn rssi(&self) -> i16 {
-        self.info().await.rssi.unwrap_or(0)
+    async fn rssi(&self) -> zbus::fdo::Result<i16> {
+        self.info().await.rssi.ok_or_else(|| unknown("RSSI"))
     }
 
     #[zbus(property, name = "UUIDs")]
@@ -596,7 +717,112 @@ pub async fn export_root(ctx: &Ctx) -> zbus::Result<()> {
     let os = ctx.conn.object_server();
     os.at("/", OrderedObjectManager { ctx: ctx.clone() }).await?;
     os.at("/org/bluez", AgentManager { ctx: ctx.clone() }).await?;
+
+    // Agents and discovery sessions end with their D-Bus client.
+    let dbus = zbus::fdo::DBusProxy::new(&ctx.conn).await?;
+    let mut changes = dbus.receive_name_owner_changed().await?;
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        use futures_util::StreamExt;
+        while let Some(sig) = changes.next().await {
+            let Ok(args) = sig.args() else { continue };
+            if args.new_owner().is_none() {
+                if let zbus::names::BusName::Unique(name) = args.name() {
+                    client_gone(&ctx, &OwnedUniqueName::from(name.to_owned())).await;
+                }
+            }
+        }
+    });
     Ok(())
+}
+
+/// A D-Bus client left: drop its agents and discovery sessions.
+pub async fn client_gone(ctx: &Ctx, name: &OwnedUniqueName) {
+    let (agents_gone, stop, befores) = {
+        let mut st = ctx.state.lock().await;
+        let had_agents = !st.agents.is_empty();
+        st.agents.retain(|a| a.owner != *name);
+        if st.default_agent.as_ref().is_some_and(|(o, _)| o == name) {
+            st.default_agent = None;
+        }
+        let mut stop = vec![];
+        let mut befores = vec![];
+        let hcis: Vec<i32> = st.discovery_clients.keys().copied().collect();
+        for hci in hcis {
+            let before = st.discovering_of(hci);
+            let clients = st.discovery_clients.get_mut(&hci).unwrap();
+            if clients.remove(name) {
+                befores.push((hci, before));
+                if clients.is_empty() {
+                    stop.push(hci);
+                }
+            }
+        }
+        (had_agents && st.agents.is_empty(), stop, befores)
+    };
+    for hci in stop {
+        debug!("hci{hci}: last discovery client {name} left, stopping");
+        let _ = ctx.backend.stop_discovery(hci).await;
+    }
+    for (hci, before) in befores {
+        emit_discovering(ctx, hci, before).await;
+    }
+    if agents_gone {
+        sync_pairable(ctx).await;
+    }
+}
+
+/// Tells Floss whether to accept incoming pairing and announces Pairable,
+/// for every adapter whose Pairable was not set explicitly.
+async fn sync_pairable(ctx: &Ctx) {
+    let todo: Vec<(i32, bool)> = {
+        let st = ctx.state.lock().await;
+        st.adapters.keys().filter(|h| !st.pairable.contains_key(h)).map(|h| (*h, st.pairable_of(*h))).collect()
+    };
+    for (hci, on) in todo {
+        if let Err(e) = ctx.backend.set_accept_incoming(hci, on).await {
+            debug!("hci{hci}: accept incoming pairing: {e:?}");
+        }
+        if let Ok(iface) = ctx.conn.object_server().interface::<_, Adapter>(adapter_path(hci)).await {
+            let _ = iface.get().await.pairable_changed(iface.signal_emitter()).await;
+        }
+    }
+}
+
+async fn emit_discovering(ctx: &Ctx, hci: i32, before: bool) {
+    if ctx.state.lock().await.discovering_of(hci) == before {
+        return;
+    }
+    if let Ok(iface) = ctx.conn.object_server().interface::<_, Adapter>(adapter_path(hci)).await {
+        let _ = iface.get().await.discovering_changed(iface.signal_emitter()).await;
+    }
+}
+
+async fn connect_and_wait(ctx: &Ctx, hci: i32, addr: Address) -> Result<()> {
+    let rx = {
+        let mut st = ctx.state.lock().await;
+        if st.devices.get(&(hci, addr)).is_some_and(|d| d.connected) {
+            return Err(BluezError::AlreadyConnected("already connected".into()));
+        }
+        let (tx, rx) = oneshot::channel();
+        st.pending_connect.entry((hci, addr)).or_default().push(tx);
+        rx
+    };
+    if let Err(e) = ctx.backend.connect(hci, addr).await {
+        ctx.state.lock().await.pending_connect.remove(&(hci, addr));
+        return Err(e);
+    }
+    let timeout = ctx.state.lock().await.connect_timeout.unwrap_or(CONNECT_TIMEOUT);
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(0)) => Ok(()),
+        // bluetoothd's reasons (src/error.h), as clients match on them.
+        Ok(Ok(15)) => Err(BluezError::Failed("br-connection-page-timeout".into())),
+        Ok(Ok(s)) => Err(BluezError::Failed(format!("br-connection-unknown (Floss status {s})"))),
+        Ok(Err(_)) | Err(_) => {
+            ctx.state.lock().await.pending_connect.remove(&(hci, addr));
+            Err(BluezError::Failed("br-connection-timeout".into()))
+        }
+    }
 }
 
 async fn remove_device_object(ctx: &Ctx, hci: i32, addr: Address) {
@@ -654,10 +880,33 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
                 st.adapters.insert(hci, info.clone());
                 (old, wanted)
             };
-            if info.powered && !old.powered && !wanted.is_empty() && info.name != wanted {
+            let powered_on = info.powered && !old.powered;
+            if powered_on && !wanted.is_empty() && info.name != wanted {
                 debug!("hci{hci}: setting alias {wanted:?} (Floss says {:?})", info.name);
-                if let Err(e) = ctx.backend.set_alias(hci, &wanted).await {
-                    warn!("hci{hci}: restoring alias failed: {e:?}");
+                match ctx.backend.set_alias(hci, &wanted).await {
+                    // Show it at once; Floss confirms with a name change.
+                    Ok(()) => {
+                        info.name = wanted.clone();
+                        if let Some(a) = ctx.state.lock().await.adapters.get_mut(&hci) {
+                            a.name = wanted.clone();
+                        }
+                    }
+                    Err(e) => warn!("hci{hci}: restoring alias failed: {e:?}"),
+                }
+            }
+            if powered_on {
+                let on = ctx.state.lock().await.pairable_of(hci);
+                if let Err(e) = ctx.backend.set_accept_incoming(hci, on).await {
+                    debug!("hci{hci}: accept incoming pairing: {e:?}");
+                }
+            }
+            // Floss ends discovery by itself; bluetoothd keeps it up while
+            // a client wants it.
+            let wanted_discovery = ctx.state.lock().await.discovery_clients.get(&hci).is_some_and(|c| !c.is_empty());
+            if old.discovering && !info.discovering && info.powered && wanted_discovery {
+                debug!("hci{hci}: Floss ended discovery, clients remain: restarting");
+                if let Err(e) = ctx.backend.start_discovery(hci).await {
+                    warn!("hci{hci}: restarting discovery: {e:?}");
                 }
             }
             let iface = os.interface::<_, Adapter>(adapter_path(hci)).await?;
@@ -669,7 +918,15 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             if old.powered != info.powered { a.powered_changed(em).await?; a.power_state_changed(em).await?; }
             if old.discoverable != info.discoverable { a.discoverable_changed(em).await?; }
             if old.discoverable_timeout != info.discoverable_timeout { a.discoverable_timeout_changed(em).await?; }
-            if old.discovering != info.discovering { a.discovering_changed(em).await?; }
+            let clients = {
+                let mut st = ctx.state.lock().await;
+                // Powering off ends all discovery sessions, as in bluetoothd.
+                if !info.powered { st.discovery_clients.remove(&hci); }
+                st.discovery_clients.get(&hci).is_some_and(|c| !c.is_empty())
+            };
+            if (old.discovering || clients) != (info.discovering || clients) || (!info.powered && old.discovering) {
+                a.discovering_changed(em).await?;
+            }
             if old.uuids != info.uuids { a.u_u_i_ds_changed(em).await?; }
         }
         // A change for a device we do not show is stale (e.g. Floss reports
@@ -685,6 +942,11 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             update_device(ctx, hci, device).await?;
         }
         Event::DeviceRemoved { hci, address } => remove_device_object(ctx, hci, address).await,
+        Event::ConnectionFailed { hci, address, status } => {
+            for tx in ctx.state.lock().await.pending_connect.remove(&(hci, address)).unwrap_or_default() {
+                let _ = tx.send(status.max(1));
+            }
+        }
         Event::BondFinished { hci, address, status } => {
             if let Some(tx) = ctx.state.lock().await.pending_pair.remove(&(hci, address)) {
                 let _ = tx.send(status);
@@ -708,7 +970,15 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
     let os = ctx.conn.object_server();
     let addr = device.address;
     let path = device_path(hci, &addr);
-    let old = ctx.state.lock().await.devices.insert((hci, addr), device.clone());
+    let old = {
+        let mut st = ctx.state.lock().await;
+        if device.connected {
+            for tx in st.pending_connect.remove(&(hci, addr)).unwrap_or_default() {
+                let _ = tx.send(0);
+            }
+        }
+        st.devices.insert((hci, addr), device.clone())
+    };
     match old {
         None => {
             os.at(path.as_str(), Device { ctx: ctx.clone(), hci, addr }).await?;
@@ -733,7 +1003,7 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
                 d.connected_changed(em).await?;
                 d.services_resolved_changed(em).await?;
             }
-            if old.rssi != device.rssi { d.r_s_s_i_changed(em).await?; }
+            if old.rssi != device.rssi && device.rssi.is_some() { d.r_s_s_i_changed(em).await?; }
             if old.uuids != device.uuids { d.u_u_i_ds_changed(em).await?; }
             if old.address_type != device.address_type { d.address_type_changed(em).await?; }
         }
