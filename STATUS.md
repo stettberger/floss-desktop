@@ -7,32 +7,54 @@ Branch `wip/nix-build`. Nichts ist gepusht, nichts ist systemweit installiert, B
 | Baustein | Stand | Geprüft durch |
 |---|---|---|
 | Quellen | Floss gepinnt auf `android-17.0.0_r2`, Hilfs-Repos auf die Revisionen aus `build.py` und den dpkg-Skripten, Hashes in [nix/sources.nix](nix/sources.nix) | `nix build` |
-| pdlc, grpc_rust_plugin, aconfig, sysprop_cpp, modp_b64 | bauen in Nix | `nix build` |
-| libchrome | siehe unten | |
-| Floss (btmanagerd, btadapterd, btclient) | Derivation geschrieben ([nix/pkgs/floss.nix](nix/pkgs/floss.nix)) | siehe unten |
-| NixOS-Modul | `services.floss` mit Units, D-Bus-Policy, Sysprops, einmaliger Pairing-Migration und Shim-Dienst ([nix/module.nix](nix/module.nix)) | lässt sich auswerten; der VM-Test ([nix/tests/module.nix](nix/tests/module.nix)) braucht das Floss-Paket |
-| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 10 Tests gegen ein Mock-Backend auf privatem dbus-daemon, auch im Nix-Build. **Gegen echtes Floss ungetestet.** |
-| A2DP-Probe | [tools/a2dp-probe](tools/a2dp-probe): spielt einen Testton über Floss' PCM-Socket, ohne PipeWire | kompiliert; ungetestet |
+| pdlc, grpc_rust_plugin, aconfig, sysprop_cpp, modp_b64, libchrome | bauen in Nix | `nix build` |
+| **Floss** (btmanagerd, btadapterd, btclient, Units, D-Bus-Policy) | **baut in Nix**: `nix build .#floss` (etwa 20 Minuten, abseil/protobuf eine Stunde beim ersten Mal) | `nix build`, VM-Test |
+| NixOS-Modul | `services.floss` mit Units, D-Bus-Policy, Sysprops, einmaliger Pairing-Migration und Shim-Dienst ([nix/module.nix](nix/module.nix)) | VM-Test |
+| Shim `org.bluez` | Rust/zbus: ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 ([shim/](shim/)) | 12 Unit-Tests gegen ein Mock-Backend; **VM-Test gegen echtes Floss** |
+| VM-Test | [nix/tests/module.nix](nix/tests/module.nix): emulierter Controller (Bumble an `/dev/vhci`) und ein werbendes Bumble-Gerät als Gegenstelle. Prüft mit unverändertem `bluetoothctl`/`busctl`: Objektbaum, Power on/off, Adresse, Alias, LE-Discovery, Adapter bleibt nach Power off | `scripts/vm-test.sh`, dreimal hintereinander grün |
+| A2DP-Probe | [tools/a2dp-probe](tools/a2dp-probe): spielt einen Testton über Floss' PCM-Socket, ohne PipeWire | kompiliert; ungetestet (Bumble kann kein A2DP-Sink spielen, braucht echte Kopfhörer) |
 | Doku | [docs/floss-dbus-api.md](docs/floss-dbus-api.md), [docs/floss-audio.md](docs/floss-audio.md) | aus dem Quelltext gelesen, mit Zeilenangaben |
+
+**VM-Test laufen lassen:** `scripts/vm-test.sh` (Log in `vm-test.log`). `nix build .#checks.x86_64-linux.module` geht hier nicht, weil `nixos-test` nicht in den `system-features` deiner nix.conf steht; das Skript baut nur den Testtreiber und startet die VM als dein Benutzer über `/dev/kvm`. Die nix.conf habe ich nicht angefasst.
+
+**Inkrementell an Floss bauen:** `scripts/dev-build-floss.sh` baut in `./build-floss` außerhalb der Sandbox (`STAGE=rust` nur den Cargo-Teil, `reconfigure` von vorn).
 
 ## Entscheidungen, die du kennen solltest
 
-- **Kein `Cargo.lock` von upstream.** ChromeOS baut Floss gegen ein eigenes Crate-Repo (`rust_crates`). Ich habe stattdessen mit `cargo generate-lockfile` ein Lockfile gegen crates.io erzeugt ([nix/pkgs/floss-Cargo.lock](nix/pkgs/floss-Cargo.lock)). Wenn der Rust-Teil an Crate-Versionen scheitert, ist der Rückweg ein gepinntes `rust_crates`.
-- **abseil als C++17.** libchrome und Floss kompilieren mit `-std=gnu++17`. abseil schreibt den Standard, mit dem es gebaut wurde, fest in seine Header. Deshalb kommen abseil 2025-08 (C++17), protobuf 32 und re2 aus eigenem Build. Das kostet beim ersten Bau etwa eine Stunde.
-- **sysprop ohne Patches.** Die Debian-Patches aus `floss/build/dpkg/sysprop` sind im gepinnten Tag schon upstream.
+- **Kein `Cargo.lock` von upstream.** ChromeOS baut Floss gegen ein eigenes Crate-Repo (`rust_crates`). Ich habe ein Lockfile gegen crates.io erzeugt ([nix/pkgs/floss-Cargo.lock](nix/pkgs/floss-Cargo.lock)), `grpcio` (unbenutzt, würde gRPC mit cmake bauen) entfernt und `cxx` auf die Version von nixpkgs' `cxxbridge` gepinnt, sonst passen die Symbolnamen der C++-Bridges nicht.
+- **Kleine Quelltext-Anpassungen an Floss** stehen gesammelt in [nix/pkgs/floss-fixups.sh](nix/pkgs/floss-fixups.sh) (fehlende Includes, C++23 für mmc, libstdc++ statt libc++, bindgen-Features). Ein echter Patch: [nix/patches/floss-virtual-hci-devpath.patch](nix/patches/floss-virtual-hci-devpath.patch) lässt btmanagerd virtuelle Controller ohne Elterngerät benutzen. Ohne ihn ignoriert Floss `hci_vhci` und es gibt keinen VM-Test. Auf echter Hardware ändert er nichts.
+- **abseil als C++17.** libchrome und Floss kompilieren mit `-std=gnu++17`, abseil schreibt den Standard in seine Header. Deshalb abseil 2025-08, protobuf 32 und re2 aus eigenem Build.
+- **sysprop ohne Patches.** Die Debian-Patches sind im gepinnten Tag schon upstream.
 - **Shim und Floss laufen parallel.** Der Shim besitzt `org.bluez`, Floss `org.chromium.bluetooth*`. Trusted, Blocked und Pairable gibt es in Floss nicht; der Shim speichert Trusted und Blocked unter seinem `StateDirectory` (`/var/lib/floss-bluez-shim/devices`), Pairable nur im Speicher.
+- **Bumble statt btvirt.** nixpkgs' bluez enthält kein `btvirt`. Bumble emuliert den Controller; die nötigen Workarounds (fehlende HCI-Befehle, Dual-Mode-Features, `/dev/vhci` ohne EOF-Problem) stehen begründet in [nix/tests/bumble-vhci.py](nix/tests/bumble-vhci.py).
+
+## Was der VM-Test gefunden hat (behoben)
+
+- **Ordnungszyklus im Modul:** Der Shim hing an `bluetooth.target`, btmanagerd startet *nach* `bluetooth.target`, der Shim nach btmanagerd. systemd hat den Shim-Job verworfen. Jetzt `multi-user.target`.
+- **Geräte fehlten in bluetoothctl:** zbus liefert `GetManagedObjects` als HashMap in beliebiger Reihenfolge, bluetoothctl verwirft ein Device1, dessen Adapter es noch nicht kennt (`client/main.c: device_added`). Der Shim hat jetzt einen eigenen ObjectManager, der Eltern vor Kindern liefert. Das hätte auch auf echter Hardware zufällig Geräte verschluckt.
+- **Startreihenfolge in Floss:** Floss meldet einen Adapter manchmal als „enabled“, bevor es ihn als „present“ meldet. Der Shim hat dabei den Zustand verloren; jetzt egal, in welcher Reihenfolge.
+- **Stille Fehler:** Scheiterte die Verbindung zu Floss, lief der Shim weiter und zeigte einen eingefrorenen Baum. Jetzt beendet er sich und systemd startet ihn neu.
 
 ## Befunde aus dem Floss-Quelltext
 
-- `SetFlossEnabled` startet und stoppt bluetoothd per `initctl` (Upstart). Unter systemd läuft das ins Leere. Das Modul regelt den Wechsel deshalb selbst und löst die Migration der Pairings einmalig über `SetFlossEnabled(true)` aus.
+- **Nur ein Adapter gleichzeitig.** Jeder btadapterd will den Busnamen `org.chromium.bluetooth`; ein zweiter Controller startet nie. Für Desktops mit einem Adapter egal, für Rechner mit USB-Dongle plus internem Chip nicht.
+- `SetFlossEnabled` startet und stoppt bluetoothd per `initctl` (Upstart). Unter systemd läuft das ins Leere. Das Modul regelt den Wechsel selbst und löst die Migration der Pairings einmalig über `SetFlossEnabled(true)` aus.
 - Der Pfad heißt `/var/lib/bluetooth/bluetooth-daemon.current`, nicht `/var/lib/misc/...`. PLAN.md ist korrigiert.
 - btmanagerd hängt für Suspend an ChromeOS-powerd. Auf dem Desktop braucht es logind.
+- btmanagerd startet btadapterd nicht als `btadapterd@N.service`, sondern als `btadapterd@N_M`; der Shim und der Test hängen deshalb nicht am Unit-Namen.
 - Pairing hat in Floss keinen Agenten: Anfragen kommen als Callbacks an alle Clients. Der Shim leitet sie an den BlueZ-Agenten weiter.
 - `SetPasskey` braucht genau 4 Bytes, sonst stürzt btadapterd ab. Der Shim sendet immer 4 Bytes.
 - **Audio:** Im Standard-Build gibt es für A2DP nur SBC, als Quelle nur 44,1 kHz. AAC braucht `bt_nonstandard_codecs`, den MMC-Daemon und FFmpeg. LDAC und aptX gibt es nicht. Den Takt gibt der Stack vor; PCM läuft roh über `/var/run/bluetooth/audio/.a2dp_data`. HFP-Audio kommt über `.sco_data`, mSBC und LC3 werden im Host codiert.
+
+## Noch offen
+
+- **Pairing und Verbindungen im VM-Test.** Der Bumble-Peer kann als Gegenstelle für LE-Pairing dienen; das ist der nächste Testschritt. Classic (Inquiry, A2DP) kann Bumbles Controller nicht emulieren.
+- **PipeWire-Backend** (spa-floss) ist noch nicht angefangen.
+- **GATT, Advertising, Profile** im Shim fehlen noch.
 
 ## Was du entscheiden oder tun musst
 
 1. **Gate 1 auf echter Hardware.** Dafür muss bluetoothd gestoppt werden, und die Bluetooth-Geräte fallen solange aus. Das habe ich nicht gemacht.
 2. **Codecs:** Reicht SBC fürs Erste, oder soll AAC (MMC, FFmpeg) früh mit rein?
 3. **Branch:** Alles liegt auf `wip/nix-build`; `master` hat nur den Plan.
+4. **Differentieller Test gegen echtes bluetoothd** (deine Frage nach einer Testsuite): Mit dem Bumble-Aufbau aus dem VM-Test geht das jetzt einfach. Dasselbe Szenario einmal mit bluetoothd, einmal mit Floss und Shim, dann `GetManagedObjects` und Signale vergleichen. Noch nicht gebaut, weil du darauf nicht geantwortet hast.
