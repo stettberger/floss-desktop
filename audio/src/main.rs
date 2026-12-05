@@ -13,6 +13,10 @@
 //! - `pump`: one thread while a headset plays. Moves the ring buffer into
 //!   Floss' data socket, paced by the socket, and fills underruns with
 //!   silence, because Floss does not.
+//! - `sco`: one thread during a call (HFP). Recording from the headset's
+//!   microphone node starts it: mic samples go to the source node, and what
+//!   plays to the headset's sink goes to the headset, downmixed and
+//!   resampled to the voice codec, since Floss cannot run A2DP meanwhile.
 //!
 //! The two halves talk through channels: `Cmd` to the PipeWire loop, `Up`
 //! back to the Floss side.
@@ -20,6 +24,8 @@
 mod floss;
 mod pump;
 mod pw;
+mod resample;
+mod sco;
 
 use std::sync::{Arc, Mutex};
 
@@ -31,11 +37,17 @@ pub const BYTES_PER_SEC: usize = RATE as usize * FRAME;
 
 pub type Ring = Arc<Mutex<ringbuf::HeapCons<u8>>>;
 
+/// The microphone node: S16LE mono at 16 kHz (mSBC's rate; CVSD and LC3
+/// are resampled to it).
+pub const MIC_RATE: u32 = 16_000;
+pub type MicRing = Arc<Mutex<ringbuf::HeapProd<u8>>>;
+
 /// Floss side -> PipeWire loop.
 #[derive(Debug)]
 pub enum Cmd {
-    /// A headset is ready for audio: create its sink.
-    Add { addr: String, name: String },
+    /// A headset is ready for audio: create its sink, and with HFP its
+    /// microphone.
+    Add { addr: String, name: String, hfp: bool },
     Remove(String),
     /// btadapterd went away: drop all sinks.
     Clear,
@@ -43,11 +55,18 @@ pub enum Cmd {
 
 /// PipeWire loop -> Floss side.
 pub enum Up {
-    /// Something plays to the sink: start Floss' audio path and pump `ring`.
-    Play { addr: String, ring: Ring },
+    /// The nodes for a headset exist; these are their sample buffers: what
+    /// plays to the sink (S16LE 44.1 kHz stereo) and what the microphone
+    /// node delivers (S16LE 16 kHz mono).
+    Nodes { addr: String, speaker: Ring, mic: Option<MicRing> },
+    /// Something plays to the sink.
+    Play { addr: String },
     /// Playback stopped or the node went idle (WirePlumber suspends idle
     /// nodes after a few seconds): let the headset rest.
     Idle { addr: String },
+    /// Something records from the microphone: start a call (SCO).
+    MicOn { addr: String },
+    MicOff { addr: String },
 }
 
 fn main() {

@@ -57,9 +57,9 @@ Checkliste stehen in [PLAN.md](PLAN.md).
 | NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Übernahme der BlueZ-Pairings |
 | VM-Test gegen emuliertes Bluetooth | grün: Power, Discovery, LE-Pairing, Disconnect, Remove |
 | Vergleich mit echtem bluetoothd | keine Kernunterschiede (GATT als bekannte Lücke) |
-| VM-Test Audio | grün: emulierter A2DP-Kopfhörer, `pw-play` → SBC-Pakete kommen an, Pause, Trennen |
-| Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur gekoppelt und Tippen geht, soundcore P40i spielen Ton über PipeWire |
-| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, SBC über Floss; HFP (Mikrofon) fehlt noch |
+| VM-Test Audio | grün: emulierter Kopfhörer mit A2DP und HFP, `pw-play` → SBC-Pakete kommen an, Pause, Aufnahme vom Mikrofon startet einen Call (CVSD), Ton in beide Richtungen, zurück zu A2DP, Trennen |
+| Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur gekoppelt und Tippen geht, soundcore P40i spielen Musik über PipeWire, ihr Mikrofon geht mit mSBC |
+| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, SBC über Floss; je Kopfhörer mit HFP ein PipeWire-Eingang fürs Mikrofon (Call über SCO, mSBC/CVSD) |
 
 ## Aufbau
 
@@ -71,7 +71,7 @@ Checkliste stehen in [PLAN.md](PLAN.md).
 - [`scripts/`](scripts/): Werkzeuge für VM-Tests, Hardwaretest und
   inkrementelles Bauen
 - [`audio/`](audio/): `floss-pipewire`, Kopfhörer als PipeWire-Ausgänge
-  (Rust, zbus, pipewire-rs)
+  und ihre Mikrofone als Eingänge (Rust, zbus, pipewire-rs)
 - [`tools/a2dp-probe`](tools/a2dp-probe): spielt einen Testton über Floss'
   PCM-Socket, ohne PipeWire
 - [`docs/`](docs/): Floss' D-Bus-API und Audio-Pfad, aus dem Quelltext
@@ -121,11 +121,14 @@ scripts/gate1.sh up
 ```bash
 scripts/gate1.sh down
 ```
+```bash
+scripts/gate1.sh update
+```
 
 `up` sichert `/var/lib/bluetooth` und sperrt bluetoothd bis zum nächsten
 Neustart. Dann startet es Floss und den Shim direkt aus dem Nix-Store; die
 Units liegen unter `/run`. Zum Schluss startet es `floss-pipewire` als
-vorübergehende Unit in deiner Sitzung (`journalctl --user -u floss-pipewire`). `down` stellt alles wieder her. Einzelheiten
+vorübergehende Unit in deiner Sitzung (`journalctl --user -u floss-pipewire`). `down` stellt alles wieder her. `update` spielt nach einem neuen Build Floss, Shim und `floss-pipewire` neu ein, ohne die Pairings anzufassen. Einzelheiten
 stehen im Kopf von [scripts/gate1.sh](scripts/gate1.sh).
 
 ### Tests
@@ -149,6 +152,8 @@ und gegen Floss mit Shim und vergleicht nach jedem Schritt den
 D-Bus-Zustand; der Bericht landet in `differential-report.txt`. `audio`
 koppelt einen emulierten A2DP-Kopfhörer über BR/EDR, spielt mit `pw-play`
 auf seinen PipeWire-Ausgang und zählt, wie viele SBC-Pakete bei ihm
-ankommen. Das Skript
+ankommen. Danach nimmt es von seinem Mikrofon auf: Das startet einen Call,
+der Kopfhörer sendet einen 1-kHz-Ton, und was gleichzeitig auf den Ausgang
+spielt, muss über SCO bei ihm ankommen. Das Skript
 startet nur den Testtreiber, deshalb braucht es kein `nixos-test` in den
 `system-features` der nix.conf.

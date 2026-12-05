@@ -6,7 +6,7 @@ description = "PipeWire sink nodes for Bluetooth headsets connected through Flos
 license = "Apache-2.0"
 
 [dependencies]
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 ringbuf = "0.4"

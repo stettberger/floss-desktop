@@ -1,0 +1,307 @@
+diff --git a/system/gd/hal/hci_hal_impl_host.cc b/system/gd/hal/hci_hal_impl_host.cc
+index ef1833b..98b3dc0 100644
+--- a/system/gd/hal/hci_hal_impl_host.cc
++++ b/system/gd/hal/hci_hal_impl_host.cc
+@@ -26,6 +26,7 @@
+ 
+ #include <chrono>  // NOLINT
+ #include <csignal>
++#include <functional>
+ #include <cstdint>
+ #include <mutex>  // NOLINT
+ #include <queue>
+@@ -48,6 +49,7 @@ constexpr uint8_t kH4Acl = 0x02;
+ constexpr uint8_t kH4Sco = 0x03;
+ constexpr uint8_t kH4Event = 0x04;
+ constexpr uint8_t kH4Iso = 0x05;
++constexpr uint8_t kH4Drv = 0xf1;  // HCI_DRV_PKT, Linux >= 6.16
+ 
+ constexpr uint8_t kH4HeaderSize = 1;
+ constexpr uint8_t kHciAclHeaderSize = 4;
+@@ -232,6 +234,37 @@ int ConnectToSocket() {
+ namespace bluetooth {
+ namespace hal {
+ 
++namespace {
++// The HAL instance HCI Drv commands go through, and who gets the events.
++std::mutex hci_drv_mutex;
++HciHalImpl* hci_drv_hal = nullptr;
++std::function<void(std::vector<uint8_t>)> hci_drv_event_callback;
++}  // namespace
++
++bool SendHciDrvCommand(std::vector<uint8_t> payload) {
++  std::lock_guard<std::mutex> lock(hci_drv_mutex);
++  if (hci_drv_hal == nullptr) {
++    return false;
++  }
++  hci_drv_hal->sendHciDrvCommand(std::move(payload));
++  return true;
++}
++
++void SetHciDrvEventCallback(std::function<void(std::vector<uint8_t>)> callback) {
++  std::lock_guard<std::mutex> lock(hci_drv_mutex);
++  hci_drv_event_callback = std::move(callback);
++}
++
++void HciHalImpl::sendHciDrvCommand(HciPacket command) {
++  std::lock_guard<std::mutex> lock(api_mutex_);
++  if (sock_fd_ == INVALID_FD) {
++    return;
++  }
++  std::vector<uint8_t> packet = std::move(command);
++  packet.insert(packet.cbegin(), kH4Drv);
++  write_to_fd(std::move(packet));
++}
++
+ void HciHalImpl::registerIncomingPacketCallback(HciHalCallbacks* callback) {
+   std::lock_guard<std::mutex> lock(api_mutex_);
+   log::info("before");
+@@ -317,10 +350,20 @@ HciHalImpl::HciHalImpl(os::Handler*, LinkClocker& link_clocker, SnoopLogger* sno
+           common::Bind(&HciHalImpl::send_packet_ready, common::Unretained(this)));
+   hci_incoming_thread_.GetReactor()->ModifyRegistration(reactable_,
+                                                         os::Reactor::REACT_ON_READ_ONLY);
++  {
++    std::lock_guard<std::mutex> drv_lock(hci_drv_mutex);
++    hci_drv_hal = this;
++  }
+   log::info("HAL opened successfully");
+ }
+ 
+ HciHalImpl::~HciHalImpl() {
++  {
++    std::lock_guard<std::mutex> drv_lock(hci_drv_mutex);
++    if (hci_drv_hal == this) {
++      hci_drv_hal = nullptr;
++    }
++  }
+   std::lock_guard<std::mutex> lock(api_mutex_);
+   log::info("HAL is closing");
+   if (reactable_ != nullptr) {
+@@ -406,6 +449,18 @@ void HciHalImpl::incoming_packet_received() {
+     return;
+   }
+ 
++  if (buf[0] == kH4Drv) {
++    std::function<void(std::vector<uint8_t>)> callback;
++    {
++      std::lock_guard<std::mutex> drv_lock(hci_drv_mutex);
++      callback = hci_drv_event_callback;
++    }
++    if (callback) {
++      callback(std::vector<uint8_t>(buf + kH4HeaderSize, buf + received_size));
++    }
++    return;
++  }
++
+   if (buf[0] == kH4Event) {
+     log::assert_that(received_size >= kH4HeaderSize + kHciEvtHeaderSize,
+                      "Received bad HCI_EVT packet size: {}", received_size);
+diff --git a/system/gd/hal/hci_hal_impl_host.h b/system/gd/hal/hci_hal_impl_host.h
+index 375237e..de816ea 100644
+--- a/system/gd/hal/hci_hal_impl_host.h
++++ b/system/gd/hal/hci_hal_impl_host.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <mutex>
+ #include <queue>
+ 
+@@ -43,6 +44,11 @@ public:
+   void sendIsoData(HciPacket data) override;
+   uint16_t getMsftOpcode() override;
+ 
++  // Linux HCI Drv command (packet type 0xf1, include/net/bluetooth/hci_drv.h):
++  // talks to the kernel driver behind the user channel, e.g. to switch the
++  // btusb isochronous alt setting for SCO. Payload starts at the opcode.
++  void sendHciDrvCommand(HciPacket command);
++
+ private:
+   // Held when APIs are called, NOT to be held during callbacks
+   std::mutex api_mutex_;
+@@ -62,5 +68,11 @@ private:
+   void incoming_packet_received();
+ };
+ 
++// For the SCO HAL (stack/btm/btm_sco_hfp_hal_linux.cc): send an HCI Drv
++// command through the open HAL (false if there is none), and receive HCI Drv
++// events (without the packet type byte) on the HAL's reader thread.
++bool SendHciDrvCommand(std::vector<uint8_t> payload);
++void SetHciDrvEventCallback(std::function<void(std::vector<uint8_t>)> callback);
++
+ }  // namespace hal
+ }  // namespace bluetooth
+diff --git a/system/stack/btm/btm_sco_hfp_hal_linux.cc b/system/stack/btm/btm_sco_hfp_hal_linux.cc
+index cfca0c2..f22b1fb 100644
+--- a/system/stack/btm/btm_sco_hfp_hal_linux.cc
++++ b/system/stack/btm/btm_sco_hfp_hal_linux.cc
+@@ -19,6 +19,12 @@
+ #include <sys/socket.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <functional>
++#include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ #include "hci/controller.h"
+@@ -28,6 +34,12 @@
+ 
+ extern int GetAdapterIndex();
+ 
++// gd/hal/hci_hal_impl_host.cc
++namespace bluetooth::hal {
++bool SendHciDrvCommand(std::vector<uint8_t> payload);
++void SetHciDrvEventCallback(std::function<void(std::vector<uint8_t>)> callback);
++}  // namespace bluetooth::hal
++
+ using bluetooth::legacy::hci::GetInterface;
+ 
+ namespace hfp_hal_interface {
+@@ -269,6 +281,110 @@ int mgmt_notify_sco_connection_change(int fd, int hci, RawAddress device, bool i
+ 
+   return 0;
+ }
++
++/* Mainline Linux has no MGMT_OP_GET_SCO_CODEC_CAPABILITIES or
++ * MGMT_OP_NOTIFY_SCO_CONNECTION_CHANGE (those are ChromeOS kernel patches).
++ * Since 6.16 it has HCI Drv commands on the user channel instead
++ * (include/net/bluetooth/hci_drv.h, drivers/bluetooth/btusb.c): btusb lists
++ * its isochronous alt settings and switches between them on request. Without
++ * the switch the USB isochronous endpoints carry nothing and SCO stays silent.
++ */
++constexpr uint16_t kHciDrvEvCmdStatus = 0x0000;
++constexpr uint16_t kHciDrvEvCmdComplete = 0x0001;
++constexpr uint16_t kHciDrvOgfDriverSpecific = 0x01;
++constexpr uint16_t kBtusbOpSupportedAltsettings = (kHciDrvOgfDriverSpecific << 10) | 0x0000;
++constexpr uint16_t kBtusbOpSwitchAltsetting = (kHciDrvOgfDriverSpecific << 10) | 0x0001;
++constexpr int kHciDrvTimeoutMs = 1000;
++constexpr size_t kWbsPacketSize = 60;  // BTM_MSBC_PKT_LEN in btm_sco_hci.cc
++
++bool hci_drv_altsettings = false;  // btusb answered: switch alt settings over HCI Drv
++uint8_t hci_drv_wbs_alt = 0;       // alt setting for transparent (mSBC, LC3) SCO; 0 = none
++
++/* Sends one HCI Drv command and waits for its Command Status/Complete event.
++ * Returns the status (0 = success) or -1, and the reply parameters in *rp.
++ * Must not run on the HAL's reader thread, which delivers the event. */
++int hci_drv_command(uint16_t opcode, const std::vector<uint8_t>& params, std::vector<uint8_t>* rp) {
++  struct Waiter {
++    std::mutex m;
++    std::condition_variable cv;
++    bool done = false;
++    int status = -1;
++    std::vector<uint8_t> data;
++  };
++  auto w = std::make_shared<Waiter>();
++  bluetooth::hal::SetHciDrvEventCallback([w, opcode](std::vector<uint8_t> ev) {
++    // le16 event, le16 length, le16 command opcode, u8 status, reply
++    if (ev.size() < 7) {
++      return;
++    }
++    uint16_t event = ev[0] | (ev[1] << 8);
++    uint16_t op = ev[4] | (ev[5] << 8);
++    if (op != opcode || (event != kHciDrvEvCmdStatus && event != kHciDrvEvCmdComplete)) {
++      return;
++    }
++    std::lock_guard<std::mutex> lock(w->m);
++    w->status = ev[6];
++    w->data.assign(ev.begin() + 7, ev.end());
++    w->done = true;
++    w->cv.notify_all();
++  });
++
++  std::vector<uint8_t> cmd = {static_cast<uint8_t>(opcode & 0xff), static_cast<uint8_t>(opcode >> 8),
++                              static_cast<uint8_t>(params.size() & 0xff),
++                              static_cast<uint8_t>(params.size() >> 8)};
++  cmd.insert(cmd.end(), params.begin(), params.end());
++
++  int status = -1;
++  if (bluetooth::hal::SendHciDrvCommand(std::move(cmd))) {
++    std::unique_lock<std::mutex> lock(w->m);
++    if (w->cv.wait_for(lock, std::chrono::milliseconds(kHciDrvTimeoutMs), [&] { return w->done; })) {
++      status = w->status;
++      if (rp) {
++        *rp = w->data;
++      }
++    }
++  }
++  bluetooth::hal::SetHciDrvEventCallback(nullptr);
++  return status;
++}
++
++/* Asks btusb for its alt settings; on success fills cached_codecs. */
++bool hci_drv_init() {
++  std::vector<uint8_t> rp;
++  int status = hci_drv_command(kBtusbOpSupportedAltsettings, {}, &rp);
++  if (status != 0 || rp.empty()) {
++    bluetooth::log::info("No HCI Drv alt settings (status {}); SCO over USB may stay silent", status);
++    return false;
++  }
++  size_t n = std::min<size_t>(rp[0], rp.size() - 1);
++  auto has = [&](uint8_t alt) { return std::find(rp.begin() + 1, rp.begin() + 1 + n, alt) != rp.begin() + 1 + n; };
++  if (!has(2)) {
++    bluetooth::log::warn("btusb has no alt setting 2 for CVSD; not using HCI Drv");
++    return false;
++  }
++  hci_drv_altsettings = true;
++  cached_codecs.push_back({.inner = {.codec = codec::CVSD}});
++  // Transparent SCO (mSBC, LC3-SWB) wants 60-byte packets: alt 6 (63 bytes
++  // per isochronous frame), what btusb_work picks too. Alt 1 would need
++  // 24-byte packets, which LC3-SWB does not do; leave wideband off there.
++  if (has(6)) {
++    hci_drv_wbs_alt = 6;
++    cached_codecs.push_back({.inner = {.codec = codec::MSBC_TRANSPARENT}, .pkt_size = kWbsPacketSize});
++  }
++  for (const auto& c : cached_codecs) {
++    bluetooth::log::info("Caching HFP codec {} (HCI Drv), pkt_size {}", (uint64_t)c.inner.codec, c.pkt_size);
++  }
++  return true;
++}
++
++void hci_drv_switch_altsetting(uint8_t alt) {
++  int status = hci_drv_command(kBtusbOpSwitchAltsetting, {alt}, nullptr);
++  if (status == 0) {
++    bluetooth::log::info("Switched USB alt setting to {} (HCI Drv)", alt);
++  } else {
++    bluetooth::log::error("Failed to switch USB alt setting to {} (HCI Drv status {})", alt, status);
++  }
++}
+ }  // namespace
+ 
+ void init() {
+@@ -281,7 +397,8 @@ void init() {
+ 
+   int ret = mgmt_get_codec_capabilities(fd, hci);
+   if (ret) {
+-    bluetooth::log::error("Failed to get codec capabilities with error = {}.", ret);
++    bluetooth::log::info("No ChromeOS MGMT codec capabilities ({}); trying HCI Drv", ret);
++    hci_drv_init();
+   } else {
+     bluetooth::log::info("Successfully queried SCO codec capabilities.");
+   }
+@@ -420,6 +537,21 @@ size_t get_packet_size(int codec) {
+ }
+ 
+ void notify_sco_connection_change(RawAddress device, bool is_connected, int codec) {
++  if (hci_drv_altsettings) {
++    // Alt settings as btusb_work chooses them for one link: CVSD with 16-bit
++    // input coding takes alt 2, transparent data the WBS alt setting.
++    uint8_t alt = 0;
++    if (is_connected) {
++      alt = (codec == codec::CVSD) ? 2 : hci_drv_wbs_alt;
++    }
++    if (is_connected && alt == 0) {
++      bluetooth::log::error("No USB alt setting for codec {}", codec);
++      return;
++    }
++    hci_drv_switch_altsetting(alt);
++    return;
++  }
++
+   int hci = GetAdapterIndex();
+   int fd = btsocket_open_mgmt(hci);
+   if (fd < 0) {

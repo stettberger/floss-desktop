@@ -1,12 +1,15 @@
 # End-to-end audio: PipeWire -> floss-pipewire -> Floss (SBC, A2DP) -> an
-# emulated headset. The headset is a Bumble A2DP sink on the same virtual
-# link as Floss' controller (bumble-vhci.py a2dp) and counts the media
-# packets it receives.
+# emulated headset, and calls: the headset's microphone (HFP, SCO) ->
+# Floss -> floss-pipewire -> PipeWire and back. The headset is a Bumble A2DP
+# sink and HFP hands-free unit on the same virtual link as Floss' controller
+# (bumble-vhci.py a2dp hfp); it counts the media packets it receives and
+# sends a 1 kHz tone as its microphone during calls.
 { pkgs, module }:
 
 let
   headset = "F0:F0:F0:F0:F0:02";
   node = "floss_output.F0_F0_F0_F0_F0_02.a2dp-sink";
+  mic = "floss_input.F0_F0_F0_F0_F0_02.hfp-mic";
 in
 pkgs.testers.runNixOSTest {
   name = "floss-audio";
@@ -17,7 +20,7 @@ pkgs.testers.runNixOSTest {
     boot.kernelModules = [ "hci_vhci" ];
 
     systemd.services.bumble-vhci.serviceConfig.ExecStart =
-      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} a2dp";
+      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} a2dp hfp";
 
     # A desktop user with PipeWire, logged in through lingering.
     services.pipewire = {
@@ -47,7 +50,7 @@ pkgs.testers.runNixOSTest {
     def logs():
         print(machine.execute(
             "journalctl -u btmanagerd -u 'btadapterd@*' --no-pager | grep -v -i -e 'sysprop' | tail -120;"
-            " journalctl -u bumble-vhci --no-pager | grep -e a2dp -e headset -e Error -e error | tail -40;"
+            " journalctl -u bumble-vhci --no-pager | grep -e a2dp -e hfp -e headset -e Error -e error | tail -40;"
             " journalctl _UID=1000 --no-pager | grep -e floss -e wireplumber | tail -60;"
             " ls -l /run/bluetooth/audio"
         )[1])
@@ -129,6 +132,48 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=60)
             user("systemctl --user stop play2.service || true")
 
+        with subtest("the headset has a microphone"):
+            machine.wait_until_succeeds(
+                "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${mic}",
+                timeout=30,
+            )
+
+        with subtest("recording from it starts a call and hears the headset"):
+            user("systemd-run --user --unit=rec pw-record --target ${mic} /tmp/mic.wav")
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q '${headset}: call audio up (CVSD)'", timeout=60
+            )
+            machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'hfp: SCO up'", timeout=30)
+
+        with subtest("what plays to the sink during a call reaches the headset over SCO"):
+            loud = lambda: int(machine.succeed("cut -d' ' -f2 /run/bumble-sco-rx"))
+            before = loud()
+            user("systemd-run --user --unit=play3 pw-play --target ${node} /tmp/tone.wav")
+            # 2 s of tone at 8 kHz, 16 bit.
+            machine.wait_until_succeeds(f"test $(cut -d' ' -f2 /run/bumble-sco-rx) -ge {before + 32000}", timeout=60)
+            print(machine.succeed("cat /run/bumble-sco-rx"))
+
+        with subtest("the recording has the headset's 1 kHz tone"):
+            machine.sleep(2)
+            user("systemctl --user stop rec.service || true")
+            # One channel: on stereo, stat's rough frequency comes out 1/√2 too low.
+            stat = machine.succeed("sox /tmp/mic.wav -n remix 1 stat 2>&1")
+            print(stat)
+            values = {
+                k.strip(): v.strip()
+                for k, v in (line.split(":", 1) for line in stat.splitlines() if ":" in line)
+            }
+            rms = float(values["RMS     amplitude"])
+            freq = float(values["Rough   frequency"])
+            assert rms > 0.05, f"recording is (nearly) silent: RMS {rms}"
+            assert 900 < freq < 1100, f"recording is not the 1 kHz tone: {freq} Hz"
+
+        with subtest("after the call, music goes back to A2DP"):
+            machine.wait_until_succeeds("journalctl _UID=1000 | grep -q '${headset}: call ended'", timeout=60)
+            before = int(machine.succeed("cat /run/bumble-a2dp-packets"))
+            machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=60)
+            user("systemctl --user stop play3.service || true")
+
         with subtest("disconnecting removes the sink"):
             machine.succeed(
                 "busctl --system call org.bluez /org/bluez/hci0/dev_F0_F0_F0_F0_F0_02 org.bluez.Device1 Disconnect"
@@ -137,6 +182,7 @@ pkgs.testers.runNixOSTest {
                 "! runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${node}",
                 timeout=60,
             )
+            machine.fail("runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${mic}")
     finally:
         logs()
   '';

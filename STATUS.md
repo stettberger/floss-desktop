@@ -63,9 +63,17 @@ Gefunden:
 - **Bumble kann jetzt Classic** für den Test: Host-Features bei der Namensabfrage, BR/EDR-Verschlüsselung, Schlüssellänge. Der emulierte Kopfhörer ist reines BR/EDR ohne Secure Connections, sonst versucht Floss CTKD und verwirft das Pairing.
 - **Grenzen jetzt:** Nur SBC und nur Wiedergabe. Lautstärke in Software. Laufen der Takt von PipeWire und der des Kopfhörers auseinander, gleicht das Backend mit kurzer Stille oder verworfenen Samples aus statt mit Ratenanpassung.
 
+### Mikrofon über HFP (5.12.2026)
+
+- **Floss bekommt auf Mainline-Kerneln kein SCO-Audio.** Der Link kommt hoch, über USB fließt aber nichts (0 Byte in 5 s): btusb schaltet die isochrone Alt-Einstellung im User-Channel-Modus nicht selbst um, und Floss fragt dafür zwei MGMT-Opcodes (`0x0100`/`0x0101`), die es nur im ChromeOS-Kernel gibt. Ohne sie kennt Floss auch kein mSBC. **Behoben** mit `nix/patches/floss-sco-hci-drv.patch`: HCI-Drv-Pakete (`0xf1`, Kernel ≥ 6.16) über den User Channel, Alt 2 für CVSD, Alt 6 für mSBC/LC3 (Details in docs/floss-audio.md, 2.2).
+- **floss-pipewire:** je Headset mit HFP eine Quelle `floss_input.<addr>.hfp-mic` (16 kHz mono, Priorität unter eingebauten Mikrofonen). Nimmt etwas davon auf, startet die Brücke den Call (`StartScoCall`); was dann in die Senke des Headsets spielt, geht heruntergemischt und umgetastet mit in den Call, weil Floss währenddessen kein A2DP erlaubt. Danach zurück zu A2DP. Ob jemand aufnimmt, zählt die Brücke an den Links des Mikrofon-Knotens in der Registry: Der Stream-Zustand taugt nicht, weil ein Knoten ohne Links weiterläuft, solange sein Treiber läuft (etwa wenn weiter etwas auf den Kopfhörer spielt). Eigener kleiner Resampler (gefensterter Sinc, Tests).
+- **Hardware (P40i):** mSBC läuft, volle Rate, 0 Underruns; nach 0,4 s Einschwingen ~0,2 % Paketverlust. Die Aufnahme ist bis auf die Latenz (151 ms) identisch mit Floss' Rohdaten. Klang: leise (−32 dBFS) und „metallisch“, mit mSBC kaum anders als mit CVSD; über 5 kHz kommt fast nichts an. Das liegt sehr wahrscheinlich am Headset (Rauschunterdrückung im Freisprechmodus). Gegenprobe mit BlueZ oder einem Telefon steht aus.
+- **Diagnose:** `FLOSS_PIPEWIRE_SCO_DUMP=<datei>` schreibt die Rohdaten vom SCO-Socket mit, `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS=6` erzwingt CVSD; Floss' Debug-Log: `busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/logging org.chromium.bluetooth.Logging SetDebugLogging b true` (zeigt Paketverlust und PLC-Statistik).
+- **`scripts/gate1.sh update`:** neue Builds einspielen, ohne `/var/lib/bluetooth` anzufassen (Pairings bleiben).
+
 ### Fahrplan Audio „in alle Richtungen“
 
-1. **Mikrofon (HFP):** Quelle und Senke über `.sco_data` (mSBC 16 kHz, LC3-SWB 32 kHz, beides codiert Floss), Umschalten A2DP ↔ HFP, wenn eine Anwendung das Mikrofon öffnet.
+1. **Mikrofon (HFP):** erledigt (s. o.). Offen: Mikrofonpegel/Gain, LC3-SWB testen (braucht ein Headset damit).
 2. **AVRCP-Lautstärke:** Hardware-Lautstärke statt Software-Gain, synchron in beide Richtungen (`SetVolume`/`OnAbsoluteVolumeChanged`), Tasten am Kopfhörer.
 3. **Taktanpassung:** Den Füllstand regeln, indem `floss-pipewire` PipeWire die Rate leicht anpassen lässt (adaptive resampling), statt aufzufüllen oder zu verwerfen.
 4. **AAC:** Floss mit `bt_nonstandard_codecs`, MMC-Daemon und FFmpeg bauen.

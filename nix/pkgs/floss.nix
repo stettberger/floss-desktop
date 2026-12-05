@@ -39,7 +39,12 @@ clangStdenv.mkDerivation {
   '';
 
   # Lets btmanagerd use virtual controllers (hci_vhci), for the VM tests.
-  patches = [ ../patches/floss-virtual-hci-devpath.patch ];
+  patches = [
+    ../patches/floss-virtual-hci-devpath.patch
+    # SCO over USB on mainline kernels: switch the btusb alt setting with HCI
+    # Drv commands instead of ChromeOS-only MGMT opcodes.
+    ../patches/floss-sco-hci-drv.patch
+  ];
 
   postPatch = ''
     cxxVersion=${cxx-rs.version}

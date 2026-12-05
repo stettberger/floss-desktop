@@ -205,6 +205,24 @@ controller.Controller.on_hci_command_packet = on_hci_command_packet
 # Bumble's default controller is LE-only; Floss requires a dual-mode
 # controller with Secure Simple Pairing (btm_sec_dev_reset asserts it).
 F = hci.LmpFeatureMask
+# (e)SCO with CVSD, for HFP: without the eSCO bits Floss falls back to the
+# legacy HCI_Setup_Synchronous_Connection, which Bumble does not implement.
+SCO_FEATURES = (
+    F.SCO_LINK
+    | F.CVSD_SYNCHRONOUS_DATA
+    | F.TRANSPARENT_SYNCHRONOUS_DATA
+    | F.EXTENDED_SCO_LINK_EV3_PACKETS
+    | F.EV4_PACKETS
+    | F.EV5_PACKETS
+    | F.ENHANCED_DATA_RATE_ESCO_2_MBPS_MODE
+    | F.ENHANCED_DATA_RATE_ESCO_3_MBPS_MODE
+)
+# Floss sets up eSCO with the enhanced commands only when the controller
+# lists them; Bumble implements them but leaves them out of the list.
+controller.Controller.supported_commands = controller.Controller.supported_commands | {
+    hci.HCI_ENHANCED_SETUP_SYNCHRONOUS_CONNECTION_COMMAND,
+    hci.HCI_ENHANCED_ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST_COMMAND,
+}
 controller.Controller.lmp_features = (
     F.LE_SUPPORTED_CONTROLLER
     | F.EXTENDED_FEATURES
@@ -215,6 +233,7 @@ controller.Controller.lmp_features = (
     | F.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT
     | F.SECURE_SIMPLE_PAIRING_HOST_SUPPORT
     | F.LE_SUPPORTED_HOST
+    | SCO_FEATURES
 )
 
 
@@ -291,6 +310,31 @@ class VhciSink:
         os.write(self.fd, packet)
 
 
+# Bumble's controller sets up (e)SCO links but drops SCO data from its host.
+# Pass it to the peer controller's host, as a radio would.
+_orig_on_hci_packet = controller.Controller.on_hci_packet
+
+
+def on_hci_packet(self, packet):
+    if not isinstance(packet, hci.HCI_SynchronousDataPacket):
+        return _orig_on_hci_packet(self, packet)
+    mine = self.find_classic_sco_link_by_handle(packet.connection_handle)
+    peer = mine and self.link and self.link.find_classic_controller(mine.peer_address)
+    theirs = peer and peer.sco_links.get(self.public_address)
+    if theirs:
+        peer.send_hci_packet(
+            hci.HCI_SynchronousDataPacket(
+                connection_handle=theirs.handle,
+                packet_status=hci.HCI_SynchronousDataPacket.Status.CORRECTLY_RECEIVED_DATA,
+                data_total_length=len(packet.data),
+                data=packet.data,
+            )
+        )
+
+
+controller.Controller.on_hci_packet = on_hci_packet
+
+
 def open_vhci():
     """/dev/vhci as a Bumble (source, sink).
 
@@ -325,11 +369,13 @@ PEER_NAME = "bumble-peer"
 HEADSET_ADDRESS = "F0:F0:F0:F0:F0:02"
 HEADSET_NAME = "bumble-headset"
 PACKETS = "/run/bumble-a2dp-packets"
+SCO_RX = "/run/bumble-sco-rx"
 
 
-async def a2dp_headset(shared):
+async def a2dp_headset(shared, with_hfp=False):
     """A BR/EDR headset: A2DP sink with SBC. Counts the media packets it
-    receives in PACKETS and logs stream start and suspend."""
+    receives in PACKETS and logs stream start and suspend. With HFP also a
+    hands-free unit (see hands_free)."""
     from bumble import a2dp, avdtp
     from bumble.device import DeviceConfiguration
 
@@ -342,6 +388,7 @@ async def a2dp_headset(shared):
         | F.EXTENDED_INQUIRY_RESPONSE
         | F.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT
         | F.SECURE_SIMPLE_PAIRING_HOST_SUPPORT
+        | SCO_FEATURES
     )
     config = DeviceConfiguration(
         name=HEADSET_NAME,
@@ -356,6 +403,8 @@ async def a2dp_headset(shared):
     )
     dev = Device.from_config_with_hci(config, ctrl, ctrl)
     dev.sdp_service_records = {0x00010001: a2dp.make_audio_sink_service_sdp_records(0x00010001)}
+    if with_hfp:
+        hands_free(dev)
     await dev.power_on()
     # No SMP over BR/EDR: Floss would try to derive LE keys through it
     # (CTKD), which Bumble refuses without Secure Connections, and Floss
@@ -407,6 +456,84 @@ async def a2dp_headset(shared):
     return dev
 
 
+def hands_free(dev):
+    """HFP hands-free unit with CVSD. During a call (SCO) it sends a 1 kHz
+    tone as its microphone, 8 kHz S16LE (Floss passes CVSD data through as
+    PCM; the emulated link has no codec), and counts what it receives in
+    SCO_RX: bytes, and bytes of samples that are not silence."""
+    import math
+    import struct
+    from bumble import hfp, rfcomm
+
+    config = hfp.HfConfiguration(
+        supported_hf_features=[],
+        supported_hf_indicators=[],
+        supported_audio_codecs=[hfp.AudioCodec.CVSD],
+    )
+    server = rfcomm.Server(dev)
+
+    def on_dlc(dlc):
+        logger.info("hfp: RFCOMM from the audio gateway")
+        protocol = hfp.HfProtocol(dlc, config)
+
+        async def slc():
+            await protocol.initiate_slc()
+            logger.info("hfp: service level connection up")
+            await protocol.run()
+
+        asyncio.create_task(slc())
+
+    channel = server.listen(on_dlc)
+    dev.sdp_service_records[0x00010002] = hfp.make_hf_sdp_records(0x00010002, channel, config)
+
+    def on_sco_request(connection, link_type):
+        logger.info("hfp: SCO request (link type %s)", link_type)
+        params = hfp.ESCO_PARAMETERS[hfp.DefaultCodecParameters.ESCO_CVSD_S3].asdict()
+        cls = hci.HCI_Enhanced_Accept_Synchronous_Connection_Request_Command
+        names = {f.name for f in dataclasses.fields(cls)}
+        asyncio.create_task(
+            dev.send_command(cls(bd_addr=connection.peer_address, **{k: v for k, v in params.items() if k in names}))
+        )
+
+    rx = {"bytes": 0, "loud": 0}
+    with open(SCO_RX, "w") as f:
+        f.write("0 0\n")
+
+    def on_sco_connection(link):
+        logger.info("hfp: SCO up (handle 0x%04x)", link.handle)
+
+        def on_packet(packet):
+            data = packet.data
+            rx["bytes"] += len(data)
+            samples = struct.unpack(f"<{len(data) // 2}h", data[: len(data) // 2 * 2])
+            rx["loud"] += 2 * sum(1 for x in samples if abs(x) > 300)
+            if rx["bytes"] % 8000 < len(data):
+                with open(SCO_RX, "w") as f:
+                    f.write(f"{rx['bytes']} {rx['loud']}\n")
+
+        link.sink = on_packet
+
+        async def microphone():
+            # 7.5 ms per packet: 60 samples at 8 kHz, on the loop's clock.
+            loop = asyncio.get_running_loop()
+            start, n, phase = loop.time(), 0, 0
+            while link.handle in dev.sco_links:
+                pcm = b""
+                for _ in range(60):
+                    pcm += struct.pack("<h", int(8000 * math.sin(phase)))
+                    phase += 2 * math.pi * 1000 / 8000
+                dev.host.send_sco_sdu(link.handle, pcm)
+                n += 1
+                await asyncio.sleep(max(0, start + n * 0.0075 - loop.time()))
+            logger.info("hfp: SCO gone after %d packets", n)
+
+        asyncio.create_task(microphone())
+
+    dev.on("sco_request", on_sco_request)
+    dev.on("sco_connection", on_sco_connection)
+    logger.info("headset: HFP hands-free on RFCOMM channel %d", channel)
+
+
 async def main():
     """One emulated controller attached to the kernel through /dev/vhci
     (hci0, public address F0:F0:F0:F0:F0:00) for Floss, and on the same
@@ -437,7 +564,7 @@ async def main():
     logger.info("peer %s advertising as %s", PEER_ADDRESS, PEER_NAME)
 
     if "a2dp" in sys.argv[1:]:
-        headset = await a2dp_headset(shared)  # noqa: F841 (keeps it alive)
+        headset = await a2dp_headset(shared, with_hfp="hfp" in sys.argv[1:])  # noqa: F841 (keeps it alive)
 
     await asyncio.get_running_loop().create_future()
 

@@ -9,6 +9,9 @@
 #                            sinks) as a transient user unit
 #   scripts/gate1.sh down    via sudo: stop them, restore /var/lib/bluetooth,
 #                            remove everything "up" added
+#   scripts/gate1.sh update  while up: build again and restart everything
+#                            on the new builds; keeps /var/lib/bluetooth,
+#                            so pairings made under Floss stay
 #   scripts/gate1.sh status  (as you) what runs, what org.bluez shows
 #
 # What "up" touches:
@@ -44,9 +47,9 @@ as_root() {
     floss=$(nix build --no-link --print-out-paths "$here#floss")
     shim=$(nix build --no-link --print-out-paths "$here#floss-bluez-shim")
     audio=$(nix build --no-link --print-out-paths "$here#floss-pipewire")
-    [ "$cmd" = down ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
+    [ "$cmd" != up ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
     sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)"
-    if [ "$cmd" = up ]; then
+    if [ "$cmd" != down ]; then
         say "starting floss-pipewire in your session"
         systemctl --user reset-failed floss-pipewire.service 2>/dev/null || true
         systemd-run --user --quiet --unit=floss-pipewire -p Restart=on-failure \
@@ -60,45 +63,9 @@ stop_floss() {
     systemctl stop 'btadapterd@*.service' 2>/dev/null || true
 }
 
-do_up() {
+# D-Bus policies, units and the audio directory for these store paths.
+install_floss() {
     local floss=$1 shim=$2 group=$3
-    [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
-    [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
-    [ -e "$BACKUP" ] && die "$BACKUP exists: already up? Run 'down' first."
-    compgen -G '/sys/class/bluetooth/hci*' >/dev/null || die "no Bluetooth controller"
-
-    say "blocking bluetoothd (runtime mask, until down or reboot)"
-    systemctl mask --runtime bluetooth.service
-    systemctl stop bluetooth.service 2>/dev/null || true
-
-    say "backing up /var/lib/bluetooth to $BACKUP"
-    install -d -m 0700 "$STATE"
-    tar -C /var/lib -cpf "$BACKUP" bluetooth
-
-    # Floss' migration (mgmt/src/migrate.rs) handles every adapter directory
-    # under /var/lib/bluetooth, each one overwriting bt_config.conf, in
-    # HashMap order: with directories of old adapters, which pairings survive
-    # is random. Leave only the present controller's directory for it; down
-    # restores the others with the backup.
-    local addr
-    addr=$(btmgmt --index 0 info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
-    if [ -n "$addr" ] && [ -d "/var/lib/bluetooth/$addr" ]; then
-        install -d -m 0700 "$STATE/other-adapters"
-        for d in /var/lib/bluetooth/*:*; do
-            [ "$(basename "$d")" = "$addr" ] && continue
-            say "setting aside pairings of adapter $(basename "$d") (not present)"
-            mv "$d" "$STATE/other-adapters/"
-        done
-    else
-        say "warning: controller address unknown, migrating all adapter directories"
-    fi
-
-    # btadapterd takes the controller through HCI_CHANNEL_USER, which the
-    # kernel refuses while the device is up.
-    for h in /sys/class/bluetooth/hci*; do
-        btmgmt --index "${h##*hci}" power off >/dev/null 2>&1 || true
-    done
-
     say "D-Bus policies"
     install -m 0644 "$floss/share/dbus-1/system.d/org.chromium.bluetooth.conf" \
         "$POLICY/floss-gate1-org.chromium.bluetooth.conf"
@@ -157,6 +124,48 @@ EOF
     getent group bluetooth-audio >/dev/null && group=bluetooth-audio
     install -d -m 2770 -o root -g "$group" /run/bluetooth/audio
     systemctl daemon-reload
+}
+
+do_up() {
+    local floss=$1 shim=$2 group=$3
+    [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
+    [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
+    [ -e "$BACKUP" ] && die "$BACKUP exists: already up? Run 'down' first."
+    compgen -G '/sys/class/bluetooth/hci*' >/dev/null || die "no Bluetooth controller"
+
+    say "blocking bluetoothd (runtime mask, until down or reboot)"
+    systemctl mask --runtime bluetooth.service
+    systemctl stop bluetooth.service 2>/dev/null || true
+
+    say "backing up /var/lib/bluetooth to $BACKUP"
+    install -d -m 0700 "$STATE"
+    tar -C /var/lib -cpf "$BACKUP" bluetooth
+
+    # Floss' migration (mgmt/src/migrate.rs) handles every adapter directory
+    # under /var/lib/bluetooth, each one overwriting bt_config.conf, in
+    # HashMap order: with directories of old adapters, which pairings survive
+    # is random. Leave only the present controller's directory for it; down
+    # restores the others with the backup.
+    local addr
+    addr=$(btmgmt --index 0 info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
+    if [ -n "$addr" ] && [ -d "/var/lib/bluetooth/$addr" ]; then
+        install -d -m 0700 "$STATE/other-adapters"
+        for d in /var/lib/bluetooth/*:*; do
+            [ "$(basename "$d")" = "$addr" ] && continue
+            say "setting aside pairings of adapter $(basename "$d") (not present)"
+            mv "$d" "$STATE/other-adapters/"
+        done
+    else
+        say "warning: controller address unknown, migrating all adapter directories"
+    fi
+
+    # btadapterd takes the controller through HCI_CHANNEL_USER, which the
+    # kernel refuses while the device is up.
+    for h in /sys/class/bluetooth/hci*; do
+        btmgmt --index "${h##*hci}" power off >/dev/null 2>&1 || true
+    done
+
+    install_floss "$floss" "$shim" "$group"
 
     # Pairings stored by BlueZ: Floss imports them only when it is switched
     # from BlueZ to Floss (see nix/module.nix).
@@ -209,6 +218,22 @@ do_down() {
     say "down. bluetoothd is not started; 'sudo systemctl start bluetooth' if you want it."
 }
 
+# New builds while up: swap the units over to them and restart, keeping
+# /var/lib/bluetooth and with it the pairings made under Floss.
+do_update() {
+    local floss=$1 shim=$2 group=$3
+    [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
+    [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
+    [ -e "$BACKUP" ] || die "not up; use 'up'"
+    say "stopping Floss and the shim"
+    stop_floss
+    install_floss "$floss" "$shim" "$group"
+    say "starting btmanagerd and the shim"
+    systemctl start btmanagerd.service
+    systemctl start floss-bluez-shim.service
+    say "updated to $floss"
+}
+
 do_status() {
     systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-bluez-shim bluetooth 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true
@@ -222,8 +247,10 @@ do_status() {
 case "${1:-}" in
     up) as_root up ;;
     down) as_root down ;;
+    update) as_root update ;;
     status) do_status ;;
     _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" "$4" ;;
     _down) [ "$(id -u)" -eq 0 ] || die "internal"; do_down ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    _update) [ "$(id -u)" -eq 0 ] || die "internal"; do_update "$2" "$3" "$4" ;;
+    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

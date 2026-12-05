@@ -11,13 +11,18 @@
 //!   status byte on the listener (1 = started).
 //! - Floss forgets our callback when btadapterd restarts; we follow its bus
 //!   name and register again.
+//! - StartScoCall(addr, offload=false, disabled codecs, listener fd) opens
+//!   the call audio; the listener gets one byte with the codec (1 CVSD,
+//!   2 mSBC, 4 LC3) or 0, and the stack creates .sco_data once the SCO link
+//!   is up. While a call runs, Floss refuses StartAudioRequest.
 
 use crate::pump::Pump;
-use crate::{Cmd, Ring, Up};
+use crate::sco::Sco;
+use crate::{Cmd, MicRing, Ring, Up};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_stream::StreamExt;
@@ -29,6 +34,10 @@ use zbus::{interface, proxy, Connection};
 const FLOSS: &str = "org.chromium.bluetooth";
 const CB_PATH: &str = "/org/floss_pipewire/media";
 const DATA_SOCKET: &str = "/var/run/bluetooth/audio/.a2dp_data";
+const SCO_SOCKET: &str = "/var/run/bluetooth/audio/.sco_data";
+/// After a call ended on the headset's side (or failed to start), wait this
+/// long before starting another for the same recording.
+const SCO_RETRY: Duration = Duration::from_secs(10);
 
 type Res<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Dict = HashMap<String, OwnedValue>;
@@ -59,10 +68,13 @@ trait Media {
     fn set_active_device(&self, address: &str) -> zbus::Result<()>;
     fn start_audio_request(&self, listener: Fd<'_>) -> zbus::Result<bool>;
     fn stop_audio_request(&self, listener: Fd<'_>) -> zbus::Result<()>;
+    fn set_hfp_active_device(&self, address: &str) -> zbus::Result<()>;
+    fn start_sco_call(&self, address: &str, sco_offload: bool, disabled_codecs: i32, listener: Fd<'_>) -> zbus::Result<bool>;
+    fn stop_sco_call(&self, address: &str, listener: Fd<'_>) -> zbus::Result<()>;
 }
 
 enum Note {
-    Added { addr: String, name: String },
+    Added { addr: String, name: String, hfp: bool },
     Removed(String),
 }
 
@@ -79,8 +91,10 @@ impl Callback {
     fn on_bluetooth_audio_device_added(&self, device: Dict) {
         let Some(addr) = dict_str(&device, "address") else { return };
         let name = dict_str(&device, "name").unwrap_or_default();
-        log::info!("headset ready: {addr} ({name})");
-        let _ = self.tx.send(Note::Added { addr: addr.to_uppercase(), name });
+        // HfpCodecFormat bits; 0 when the headset has no HFP.
+        let hfp = device.get("hfp_cap").and_then(|v| i32::try_from(v).ok()).unwrap_or(0) != 0;
+        log::info!("headset ready: {addr} ({name}){}", if hfp { ", with microphone" } else { "" });
+        let _ = self.tx.send(Note::Added { addr: addr.to_uppercase(), name, hfp });
     }
     fn on_bluetooth_audio_device_removed(&self, addr: String) {
         log::info!("headset gone: {addr}");
@@ -96,22 +110,53 @@ impl Callback {
         log::debug!("HFP volume {addr}: {volume}");
     }
     fn on_hfp_audio_disconnected(&self, addr: String) {
-        log::debug!("HFP audio disconnected: {addr}");
+        // The SCO thread notices on its own when the socket closes.
+        log::info!("{addr}: call audio disconnected by Floss or the headset");
     }
 }
 
-/// 0000110b-0000-1000-8000-00805f9b34fb, A2DP Audio Sink.
-fn is_audio_sink(uuid: &[u8]) -> bool {
+/// A 16-bit Bluetooth UUID on the base UUID.
+fn is_uuid16(uuid: &[u8], short: u16) -> bool {
     const BASE: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb];
-    uuid.len() == 16 && uuid[..4] == [0, 0, 0x11, 0x0b] && uuid[4..] == BASE
+    let [hi, lo] = short.to_be_bytes();
+    uuid.len() == 16 && uuid[..4] == [0, 0, hi, lo] && uuid[4..] == BASE
+}
+const AUDIO_SINK: u16 = 0x110b;
+const HANDSFREE: u16 = 0x111e;
+
+/// The sample buffers of a headset's nodes.
+struct Rings {
+    speaker: Ring,
+    mic: Option<MicRing>,
 }
 
-/// A headset playing right now.
-struct Active {
-    addr: String,
-    ring: Ring,
-    pump: Pump,
-    _status: tokio::net::UnixStream,
+/// What a headset's audio path is doing right now.
+enum Active {
+    /// Music: A2DP, the pump feeds Floss from the sink.
+    A2dp { addr: String, pump: Pump, _status: tokio::net::UnixStream },
+    /// A call: SCO, both directions.
+    Sco { addr: String, sco: Sco, _status: tokio::net::UnixStream },
+}
+
+impl Active {
+    fn addr(&self) -> &str {
+        match self {
+            Active::A2dp { addr, .. } | Active::Sco { addr, .. } => addr,
+        }
+    }
+    fn alive(&self) -> bool {
+        match self {
+            Active::A2dp { pump, .. } => pump.alive(),
+            Active::Sco { sco, .. } => sco.alive(),
+        }
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Want {
+    Idle,
+    A2dp(String),
+    Sco(String),
 }
 
 struct Bridge {
@@ -119,6 +164,12 @@ struct Bridge {
     cmd: pipewire::channel::Sender<Cmd>,
     media: Option<MediaProxy<'static>>,
     sinks: HashSet<String>,
+    rings: HashMap<String, Rings>,
+    /// The headset whose sink plays, and the one whose mic records.
+    playing: Option<String>,
+    recording: Option<String>,
+    /// No new call before this (the last one ended or failed).
+    sco_retry_at: Option<Instant>,
     active: Option<Active>,
 }
 
@@ -129,7 +180,17 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
 
     let dbus = DBusProxy::new(&conn).await?;
     let mut owners = dbus.receive_name_owner_changed_with_args(&[(0, FLOSS)]).await?;
-    let mut b = Bridge { conn, cmd, media: None, sinks: HashSet::new(), active: None };
+    let mut b = Bridge {
+        conn,
+        cmd,
+        media: None,
+        sinks: HashSet::new(),
+        rings: HashMap::new(),
+        playing: None,
+        recording: None,
+        sco_retry_at: None,
+        active: None,
+    };
 
     if dbus.name_has_owner(BusName::try_from(FLOSS)?).await? {
         b.attach().await;
@@ -140,7 +201,10 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
     let mut watchdog = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = watchdog.tick() => b.check_pump().await,
+            _ = watchdog.tick() => {
+                b.check_active().await;
+                b.reconcile().await;
+            }
             Some(sig) = owners.next() => {
                 let args = sig.args()?;
                 // The name we found at startup, announced once more.
@@ -155,17 +219,32 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
                 }
             }
             Some(n) = notes.recv() => match n {
-                Note::Added { addr, name } => b.add(addr, name),
+                Note::Added { addr, name, hfp } => b.add(addr, name, hfp),
                 Note::Removed(addr) => b.remove(&addr).await,
             },
-            Some(u) = up.recv() => match u {
-                Up::Play { addr, ring } => b.play(addr, ring).await,
-                Up::Idle { addr } => {
-                    if b.active.as_ref().is_some_and(|a| a.addr == addr) {
-                        b.stop().await;
+            Some(u) = up.recv() => {
+                match u {
+                    Up::Nodes { addr, speaker, mic } => {
+                        b.rings.insert(addr, Rings { speaker, mic });
+                    }
+                    Up::Play { addr } => b.playing = Some(addr),
+                    Up::Idle { addr } => {
+                        if b.playing.as_deref() == Some(&addr) {
+                            b.playing = None;
+                        }
+                    }
+                    Up::MicOn { addr } => {
+                        b.recording = Some(addr);
+                        b.sco_retry_at = None;
+                    }
+                    Up::MicOff { addr } => {
+                        if b.recording.as_deref() == Some(&addr) {
+                            b.recording = None;
+                        }
                     }
                 }
-            },
+                b.reconcile().await;
+            }
             else => return Ok(()),
         }
     }
@@ -219,12 +298,9 @@ impl Bridge {
         for dev in adapter.get_bonded_devices().await.unwrap_or_default() {
             let Some(addr) = dict_str(&dev, "address") else { continue };
             let connected = adapter.get_remote_connected(clone(&dev)).await.unwrap_or(false);
-            let sink = adapter
-                .get_remote_uuids(clone(&dev))
-                .await
-                .unwrap_or_default()
-                .iter()
-                .any(|u| is_audio_sink(u));
+            let uuids = adapter.get_remote_uuids(clone(&dev)).await.unwrap_or_default();
+            let sink = uuids.iter().any(|u| is_uuid16(u, AUDIO_SINK));
+            let hfp = uuids.iter().any(|u| is_uuid16(u, HANDSFREE));
             if connected && sink {
                 // Floss' alias is empty unless one was set; then the name.
                 let mut name = adapter.get_remote_alias(clone(&dev)).await.unwrap_or_default();
@@ -235,7 +311,7 @@ impl Bridge {
                     name = dict_str(&dev, "name").unwrap_or_default();
                 }
                 log::info!("headset already connected: {addr} ({name})");
-                self.add(addr.to_uppercase(), name);
+                self.add(addr.to_uppercase(), name, hfp);
             }
         }
         Ok(())
@@ -246,49 +322,94 @@ impl Bridge {
             return;
         }
         if let Some(a) = self.active.take() {
-            tokio::task::spawn_blocking(move || a.pump.stop()).await.ok();
+            join(a).await;
         }
         self.media = None;
         self.sinks.clear();
+        self.rings.clear();
+        self.playing = None;
+        self.recording = None;
         let _ = self.cmd.send(Cmd::Clear);
     }
 
-    fn add(&mut self, addr: String, name: String) {
+    fn add(&mut self, addr: String, name: String, hfp: bool) {
         if self.sinks.insert(addr.clone()) {
-            let _ = self.cmd.send(Cmd::Add { addr, name });
+            let _ = self.cmd.send(Cmd::Add { addr, name, hfp });
         }
     }
 
     async fn remove(&mut self, addr: &str) {
-        if self.active.as_ref().is_some_and(|a| a.addr == addr) {
+        if self.active.as_ref().is_some_and(|a| a.addr() == addr) {
             self.stop().await;
         }
+        if self.playing.as_deref() == Some(addr) {
+            self.playing = None;
+        }
+        if self.recording.as_deref() == Some(addr) {
+            self.recording = None;
+        }
+        self.rings.remove(addr);
         if self.sinks.remove(addr) {
             let _ = self.cmd.send(Cmd::Remove(addr.to_string()));
         }
     }
 
-    async fn play(&mut self, addr: String, ring: Ring) {
-        if self.active.as_ref().is_some_and(|a| a.addr == addr) {
-            return;
+    /// A call wins over music: while something records from a headset's
+    /// microphone, its audio runs over SCO (and what plays to its sink goes
+    /// there too).
+    fn want(&self) -> Want {
+        if let Some(a) = &self.recording {
+            let has_mic = self.rings.get(a).is_some_and(|r| r.mic.is_some());
+            let may = self.sco_retry_at.is_none_or(|t| Instant::now() >= t);
+            if has_mic && may {
+                return Want::Sco(a.clone());
+            }
         }
-        if self.active.is_some() {
-            self.stop().await;
-        }
-        match self.start(&addr, ring).await {
-            Ok(a) => self.active = Some(a),
-            Err(e) => log::error!("{addr}: could not start audio: {e}"),
+        match &self.playing {
+            Some(a) if self.rings.contains_key(a) => Want::A2dp(a.clone()),
+            _ => Want::Idle,
         }
     }
 
-    async fn start(&mut self, addr: &str, ring: Ring) -> Res<Active> {
-        let ring_keep = ring.clone();
+    /// Brings the audio path to what PipeWire asks for.
+    async fn reconcile(&mut self) {
+        let want = self.want();
+        let have = match &self.active {
+            None => Want::Idle,
+            Some(Active::A2dp { addr, .. }) => Want::A2dp(addr.clone()),
+            Some(Active::Sco { addr, .. }) => Want::Sco(addr.clone()),
+        };
+        if want == have {
+            return;
+        }
+        self.stop().await;
+        let r = match &want {
+            Want::Idle => return,
+            Want::A2dp(addr) => self.start_a2dp(addr).await,
+            Want::Sco(addr) => self.start_sco(addr).await,
+        };
+        match r {
+            Ok(a) => self.active = Some(a),
+            Err(e) => {
+                if let Want::Sco(addr) = &want {
+                    log::error!("{addr}: could not start call audio: {e}");
+                    self.sco_retry_at = Some(Instant::now() + SCO_RETRY);
+                } else if let Want::A2dp(addr) = &want {
+                    log::error!("{addr}: could not start audio: {e}");
+                }
+            }
+        }
+    }
+
+    async fn start_a2dp(&mut self, addr: &str) -> Res<Active> {
+        let ring = self.rings.get(addr).ok_or("no sink")?.speaker.clone();
         let media = self.media.as_ref().ok_or("Floss media not available")?;
         media.set_active_device(addr).await?;
 
-        // Right after the headset connected, A2DP may not be ready to start.
+        // Right after the headset connected, or a call ended, A2DP may not be
+        // ready to start.
         let mut status = None;
-        for attempt in 0..6 {
+        for attempt in 0..10 {
             let (mine, theirs) = UnixStream::pair()?;
             let theirs: OwnedFd = theirs.into();
             if media.start_audio_request(Fd::from(&theirs)).await? {
@@ -298,33 +419,68 @@ impl Bridge {
             log::debug!("{addr}: StartAudioRequest refused (attempt {attempt})");
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        let status = status.ok_or("StartAudioRequest refused")?;
-        status.set_nonblocking(true)?;
-        let mut status = tokio::net::UnixStream::from_std(status)?;
+        let mut status = status_stream(status.ok_or("StartAudioRequest refused")?)?;
 
         let sock = connect_retry(DATA_SOCKET).await?;
-        let mut byte = [0u8; 1];
-        match tokio::time::timeout(Duration::from_secs(3), status.read(&mut byte)).await {
-            Ok(Ok(1)) if byte[0] == 1 => log::info!("{addr}: playing"),
-            Ok(Ok(1)) => log::warn!("{addr}: Floss reports stream status {}", byte[0]),
-            Ok(r) => log::warn!("{addr}: status socket: {r:?}"),
-            Err(_) => log::warn!("{addr}: no stream status from Floss within 3 s; playing anyway"),
+        match read_status(&mut status, Duration::from_secs(3)).await {
+            Some(1) => log::info!("{addr}: playing"),
+            Some(b) => log::warn!("{addr}: Floss reports stream status {b}"),
+            None => log::warn!("{addr}: no stream status from Floss within 3 s; playing anyway"),
         }
         let pump = Pump::start(addr.to_string(), sock, ring)?;
-        Ok(Active { addr: addr.to_string(), ring: ring_keep, pump, _status: status })
+        Ok(Active::A2dp { addr: addr.to_string(), pump, _status: status })
     }
 
-    /// Floss ended the stream on its own (e.g. the headset suspended it)
-    /// while PipeWire still plays: start it again, at most every second.
-    async fn check_pump(&mut self) {
+    async fn start_sco(&mut self, addr: &str) -> Res<Active> {
+        let rings = self.rings.get(addr).ok_or("no nodes")?;
+        let (speaker, mic) = (rings.speaker.clone(), rings.mic.clone().ok_or("no microphone")?);
+        let media = self.media.as_ref().ok_or("Floss media not available")?;
+        if let Err(e) = media.set_hfp_active_device(addr).await {
+            log::debug!("{addr}: SetHfpActiveDevice: {e}");
+        }
+        let (mine, theirs) = UnixStream::pair()?;
+        let theirs: OwnedFd = theirs.into();
+        // HfpCodecBitId mask of codecs not to use (2 mSBC, 4 LC3); for
+        // comparing codecs, e.g. FLOSS_PIPEWIRE_SCO_DISABLED_CODECS=6 for CVSD.
+        let disabled = std::env::var("FLOSS_PIPEWIRE_SCO_DISABLED_CODECS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if !media.start_sco_call(addr, false, disabled, Fd::from(&theirs)).await? {
+            return Err("StartScoCall refused".into());
+        }
+        let mut status = status_stream(mine)?;
+        let rate = match read_status(&mut status, Duration::from_secs(5)).await {
+            Some(1) => 8_000,
+            Some(2) => 16_000,
+            Some(4) => 32_000,
+            Some(b) => return Err(format!("SCO did not come up (status {b})").into()),
+            None => return Err("no SCO status from Floss within 5 s".into()),
+        };
+        let codec = match rate {
+            8_000 => "CVSD",
+            16_000 => "mSBC",
+            _ => "LC3-SWB",
+        };
+        log::info!("{addr}: call audio up ({codec})");
+        let sock = connect_retry(SCO_SOCKET).await?;
+        let sco = Sco::start(addr.to_string(), sock, rate, mic, speaker)?;
+        Ok(Active::Sco { addr: addr.to_string(), sco, _status: status })
+    }
+
+    /// Floss ended a stream on its own while PipeWire still wants it. Music
+    /// starts again at once (the headset may have suspended it); a call
+    /// that the headset ended is not forced back up right away.
+    async fn check_active(&mut self) {
         let Some(a) = &self.active else { return };
-        if a.pump.alive() {
+        if a.alive() {
             return;
         }
-        let (addr, ring) = (a.addr.clone(), a.ring.clone());
-        log::info!("{addr}: Floss ended the stream; restarting it");
+        match a {
+            Active::A2dp { addr, .. } => log::info!("{addr}: Floss ended the stream; restarting it"),
+            Active::Sco { addr, .. } => {
+                log::info!("{addr}: the call audio ended; trying again in {} s", SCO_RETRY.as_secs());
+                self.sco_retry_at = Some(Instant::now() + SCO_RETRY);
+            }
+        }
         self.stop().await;
-        self.play(addr, ring).await;
     }
 
     async fn stop(&mut self) {
@@ -332,14 +488,42 @@ impl Bridge {
         if let Some(media) = &self.media {
             if let Ok((_mine, theirs)) = UnixStream::pair() {
                 let theirs: OwnedFd = theirs.into();
-                if let Err(e) = media.stop_audio_request(Fd::from(&theirs)).await {
-                    log::warn!("{}: StopAudioRequest: {e}", a.addr);
+                let r = match &a {
+                    Active::A2dp { .. } => media.stop_audio_request(Fd::from(&theirs)).await,
+                    Active::Sco { addr, .. } => media.stop_sco_call(addr, Fd::from(&theirs)).await,
+                };
+                if let Err(e) = r {
+                    log::warn!("{}: stopping audio: {e}", a.addr());
                 }
             }
         }
-        let addr = a.addr.clone();
-        tokio::task::spawn_blocking(move || a.pump.stop()).await.ok();
-        log::info!("{addr}: idle");
+        let addr = a.addr().to_string();
+        let what = if matches!(a, Active::Sco { .. }) { "call ended" } else { "idle" };
+        join(a).await;
+        log::info!("{addr}: {what}");
+    }
+}
+
+async fn join(a: Active) {
+    tokio::task::spawn_blocking(move || match a {
+        Active::A2dp { pump, .. } => pump.stop(),
+        Active::Sco { sco, .. } => sco.stop(),
+    })
+    .await
+    .ok();
+}
+
+fn status_stream(s: UnixStream) -> Res<tokio::net::UnixStream> {
+    s.set_nonblocking(true)?;
+    Ok(tokio::net::UnixStream::from_std(s)?)
+}
+
+/// The one status byte Floss writes on a listener.
+async fn read_status(s: &mut tokio::net::UnixStream, timeout: Duration) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(timeout, s.read(&mut byte)).await {
+        Ok(Ok(1)) => Some(byte[0]),
+        _ => None,
     }
 }
 
