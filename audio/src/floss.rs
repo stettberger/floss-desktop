@@ -1,0 +1,350 @@
+//! The Floss half: system bus, BluetoothMedia, the audio path.
+//!
+//! Facts used here (docs/floss-audio.md):
+//! - Floss announces a headset with OnBluetoothAudioDeviceAdded once A2DP
+//!   (and HFP/AVRCP, or their timeouts) are up, and does not repeat that for
+//!   a callback registered later. Headsets already connected when we start
+//!   are found through the adapter instead.
+//! - One active media device at a time (SetActiveDevice).
+//! - StartAudioRequest(listener fd) creates the data socket
+//!   /var/run/bluetooth/audio/.a2dp_data (stack = server) and sends one
+//!   status byte on the listener (1 = started).
+//! - Floss forgets our callback when btadapterd restarts; we follow its bus
+//!   name and register again.
+
+use crate::pump::Pump;
+use crate::{Cmd, Ring, Up};
+use std::collections::{HashMap, HashSet};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_stream::StreamExt;
+use zbus::fdo::DBusProxy;
+use zbus::names::BusName;
+use zbus::zvariant::{Fd, ObjectPath, OwnedValue};
+use zbus::{interface, proxy, Connection};
+
+const FLOSS: &str = "org.chromium.bluetooth";
+const CB_PATH: &str = "/org/floss_pipewire/media";
+const DATA_SOCKET: &str = "/var/run/bluetooth/audio/.a2dp_data";
+
+type Res<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Dict = HashMap<String, OwnedValue>;
+
+#[proxy(
+    interface = "org.chromium.bluetooth.Manager",
+    default_service = "org.chromium.bluetooth.Manager",
+    default_path = "/org/chromium/bluetooth/Manager"
+)]
+trait Manager {
+    fn get_available_adapters(&self) -> zbus::Result<Vec<Dict>>;
+}
+
+#[proxy(interface = "org.chromium.bluetooth.Bluetooth", default_service = "org.chromium.bluetooth")]
+trait Adapter {
+    fn get_bonded_devices(&self) -> zbus::Result<Vec<Dict>>;
+    fn get_remote_connected(&self, device: Dict) -> zbus::Result<bool>;
+    fn get_remote_uuids(&self, device: Dict) -> zbus::Result<Vec<Vec<u8>>>;
+    fn get_remote_alias(&self, device: Dict) -> zbus::Result<String>;
+}
+
+#[proxy(interface = "org.chromium.bluetooth.BluetoothMedia", default_service = "org.chromium.bluetooth")]
+trait Media {
+    fn register_callback(&self, cb: &ObjectPath<'_>) -> zbus::Result<bool>;
+    fn initialize(&self) -> zbus::Result<bool>;
+    fn is_initialized(&self) -> zbus::Result<bool>;
+    fn set_active_device(&self, address: &str) -> zbus::Result<()>;
+    fn start_audio_request(&self, listener: Fd<'_>) -> zbus::Result<bool>;
+    fn stop_audio_request(&self, listener: Fd<'_>) -> zbus::Result<()>;
+}
+
+enum Note {
+    Added { addr: String, name: String },
+    Removed(String),
+}
+
+struct Callback {
+    tx: UnboundedSender<Note>,
+}
+
+fn dict_str(d: &Dict, key: &str) -> Option<String> {
+    d.get(key).and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+}
+
+#[interface(name = "org.chromium.bluetooth.BluetoothMediaCallback")]
+impl Callback {
+    fn on_bluetooth_audio_device_added(&self, device: Dict) {
+        let Some(addr) = dict_str(&device, "address") else { return };
+        let name = dict_str(&device, "name").unwrap_or_default();
+        log::info!("headset ready: {addr} ({name})");
+        let _ = self.tx.send(Note::Added { addr: addr.to_uppercase(), name });
+    }
+    fn on_bluetooth_audio_device_removed(&self, addr: String) {
+        log::info!("headset gone: {addr}");
+        let _ = self.tx.send(Note::Removed(addr.to_uppercase()));
+    }
+    fn on_absolute_volume_supported_changed(&self, supported: bool) {
+        log::debug!("absolute volume supported: {supported}");
+    }
+    fn on_absolute_volume_changed(&self, volume: u8) {
+        log::debug!("absolute volume: {volume}");
+    }
+    fn on_hfp_volume_changed(&self, volume: u8, addr: String) {
+        log::debug!("HFP volume {addr}: {volume}");
+    }
+    fn on_hfp_audio_disconnected(&self, addr: String) {
+        log::debug!("HFP audio disconnected: {addr}");
+    }
+}
+
+/// 0000110b-0000-1000-8000-00805f9b34fb, A2DP Audio Sink.
+fn is_audio_sink(uuid: &[u8]) -> bool {
+    const BASE: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb];
+    uuid.len() == 16 && uuid[..4] == [0, 0, 0x11, 0x0b] && uuid[4..] == BASE
+}
+
+/// A headset playing right now.
+struct Active {
+    addr: String,
+    ring: Ring,
+    pump: Pump,
+    _status: tokio::net::UnixStream,
+}
+
+struct Bridge {
+    conn: Connection,
+    cmd: pipewire::channel::Sender<Cmd>,
+    media: Option<MediaProxy<'static>>,
+    sinks: HashSet<String>,
+    active: Option<Active>,
+}
+
+pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<Up>) -> Res {
+    let conn = Connection::system().await?;
+    let (tx, mut notes) = mpsc::unbounded_channel();
+    conn.object_server().at(CB_PATH, Callback { tx }).await?;
+
+    let dbus = DBusProxy::new(&conn).await?;
+    let mut owners = dbus.receive_name_owner_changed_with_args(&[(0, FLOSS)]).await?;
+    let mut b = Bridge { conn, cmd, media: None, sinks: HashSet::new(), active: None };
+
+    if dbus.name_has_owner(BusName::try_from(FLOSS)?).await? {
+        b.attach().await;
+    } else {
+        log::info!("waiting for btadapterd ({FLOSS} on the system bus)");
+    }
+
+    let mut watchdog = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = watchdog.tick() => b.check_pump().await,
+            Some(sig) = owners.next() => {
+                let args = sig.args()?;
+                b.detach().await;
+                if args.new_owner().is_some() {
+                    b.attach().await;
+                } else {
+                    log::info!("btadapterd left the bus");
+                }
+            }
+            Some(n) = notes.recv() => match n {
+                Note::Added { addr, name } => b.add(addr, name),
+                Note::Removed(addr) => b.remove(&addr).await,
+            },
+            Some(u) = up.recv() => match u {
+                Up::Play { addr, ring } => b.play(addr, ring).await,
+                Up::Idle { addr } => {
+                    if b.active.as_ref().is_some_and(|a| a.addr == addr) {
+                        b.stop().await;
+                    }
+                }
+            },
+            else => return Ok(()),
+        }
+    }
+}
+
+impl Bridge {
+    /// btadapterd is (back) on the bus: register, initialize media, pick up
+    /// headsets that are already connected. btadapterd takes the name before
+    /// all its objects exist, hence the retries.
+    async fn attach(&mut self) {
+        for attempt in 0..20 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            match self.try_attach().await {
+                Ok(()) => return,
+                Err(e) => log::debug!("attach attempt {attempt}: {e}"),
+            }
+        }
+        log::warn!("could not register with Floss' media service; waiting for btadapterd to restart");
+    }
+
+    async fn try_attach(&mut self) -> Res {
+        let mgr = ManagerProxy::new(&self.conn).await?;
+        let hci = mgr
+            .get_available_adapters()
+            .await?
+            .iter()
+            .find(|a| a.get("enabled").and_then(|v| bool::try_from(v).ok()).unwrap_or(false))
+            .and_then(|a| a.get("hci_interface").and_then(|v| i32::try_from(v).ok()))
+            .ok_or("no enabled adapter")?;
+
+        let media = MediaProxy::builder(&self.conn)
+            .path(format!("/org/chromium/bluetooth/hci{hci}/media"))?
+            .build()
+            .await?;
+        if !media.register_callback(&ObjectPath::try_from(CB_PATH)?).await? {
+            return Err("RegisterCallback refused".into());
+        }
+        if !media.is_initialized().await? {
+            media.initialize().await?;
+            log::info!("initialized Floss media (A2DP, AVRCP, HFP) on hci{hci}");
+        }
+        log::info!("registered with Floss media on hci{hci}");
+        self.media = Some(media);
+
+        let adapter = AdapterProxy::builder(&self.conn)
+            .path(format!("/org/chromium/bluetooth/hci{hci}/adapter"))?
+            .build()
+            .await?;
+        for dev in adapter.get_bonded_devices().await.unwrap_or_default() {
+            let Some(addr) = dict_str(&dev, "address") else { continue };
+            let connected = adapter.get_remote_connected(clone(&dev)).await.unwrap_or(false);
+            let sink = adapter
+                .get_remote_uuids(clone(&dev))
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|u| is_audio_sink(u));
+            if connected && sink {
+                let name = adapter.get_remote_alias(clone(&dev)).await.unwrap_or_default();
+                log::info!("headset already connected: {addr} ({name})");
+                self.add(addr.to_uppercase(), name);
+            }
+        }
+        Ok(())
+    }
+
+    async fn detach(&mut self) {
+        if self.media.is_none() && self.sinks.is_empty() {
+            return;
+        }
+        if let Some(a) = self.active.take() {
+            tokio::task::spawn_blocking(move || a.pump.stop()).await.ok();
+        }
+        self.media = None;
+        self.sinks.clear();
+        let _ = self.cmd.send(Cmd::Clear);
+    }
+
+    fn add(&mut self, addr: String, name: String) {
+        if self.sinks.insert(addr.clone()) {
+            let _ = self.cmd.send(Cmd::Add { addr, name });
+        }
+    }
+
+    async fn remove(&mut self, addr: &str) {
+        if self.active.as_ref().is_some_and(|a| a.addr == addr) {
+            self.stop().await;
+        }
+        if self.sinks.remove(addr) {
+            let _ = self.cmd.send(Cmd::Remove(addr.to_string()));
+        }
+    }
+
+    async fn play(&mut self, addr: String, ring: Ring) {
+        if self.active.as_ref().is_some_and(|a| a.addr == addr) {
+            return;
+        }
+        if self.active.is_some() {
+            self.stop().await;
+        }
+        match self.start(&addr, ring).await {
+            Ok(a) => self.active = Some(a),
+            Err(e) => log::error!("{addr}: could not start audio: {e}"),
+        }
+    }
+
+    async fn start(&mut self, addr: &str, ring: Ring) -> Res<Active> {
+        let ring_keep = ring.clone();
+        let media = self.media.as_ref().ok_or("Floss media not available")?;
+        media.set_active_device(addr).await?;
+
+        // Right after the headset connected, A2DP may not be ready to start.
+        let mut status = None;
+        for attempt in 0..6 {
+            let (mine, theirs) = UnixStream::pair()?;
+            let theirs: OwnedFd = theirs.into();
+            if media.start_audio_request(Fd::from(&theirs)).await? {
+                status = Some(mine);
+                break;
+            }
+            log::debug!("{addr}: StartAudioRequest refused (attempt {attempt})");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let status = status.ok_or("StartAudioRequest refused")?;
+        status.set_nonblocking(true)?;
+        let mut status = tokio::net::UnixStream::from_std(status)?;
+
+        let sock = connect_retry(DATA_SOCKET).await?;
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(3), status.read(&mut byte)).await {
+            Ok(Ok(1)) if byte[0] == 1 => log::info!("{addr}: playing"),
+            Ok(Ok(1)) => log::warn!("{addr}: Floss reports stream status {}", byte[0]),
+            Ok(r) => log::warn!("{addr}: status socket: {r:?}"),
+            Err(_) => log::warn!("{addr}: no stream status from Floss within 3 s; playing anyway"),
+        }
+        let pump = Pump::start(addr.to_string(), sock, ring)?;
+        Ok(Active { addr: addr.to_string(), ring: ring_keep, pump, _status: status })
+    }
+
+    /// Floss ended the stream on its own (e.g. the headset suspended it)
+    /// while PipeWire still plays: start it again, at most every second.
+    async fn check_pump(&mut self) {
+        let Some(a) = &self.active else { return };
+        if a.pump.alive() {
+            return;
+        }
+        let (addr, ring) = (a.addr.clone(), a.ring.clone());
+        log::info!("{addr}: Floss ended the stream; restarting it");
+        self.stop().await;
+        self.play(addr, ring).await;
+    }
+
+    async fn stop(&mut self) {
+        let Some(a) = self.active.take() else { return };
+        if let Some(media) = &self.media {
+            if let Ok((_mine, theirs)) = UnixStream::pair() {
+                let theirs: OwnedFd = theirs.into();
+                if let Err(e) = media.stop_audio_request(Fd::from(&theirs)).await {
+                    log::warn!("{}: StopAudioRequest: {e}", a.addr);
+                }
+            }
+        }
+        let addr = a.addr.clone();
+        tokio::task::spawn_blocking(move || a.pump.stop()).await.ok();
+        log::info!("{addr}: idle");
+    }
+}
+
+fn clone(d: &Dict) -> Dict {
+    d.iter().filter_map(|(k, v)| Some((k.clone(), v.try_clone().ok()?))).collect()
+}
+
+/// The data socket appears with StartAudioRequest; Floss creates it on its
+/// own thread, so it may take a moment.
+async fn connect_retry(path: &str) -> Res<UnixStream> {
+    let mut last = None;
+    for _ in 0..50 {
+        match UnixStream::connect(path) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("{path}: {}", last.map(|e| e.to_string()).unwrap_or_default()).into())
+}

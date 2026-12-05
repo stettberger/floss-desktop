@@ -41,6 +41,25 @@ in
       };
     };
 
+    audio = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Run floss-pipewire in every user session that runs PipeWire. It
+          offers each headset Floss connects as a PipeWire sink and feeds
+          Floss' A2DP PCM socket. Users who play audio over Bluetooth must
+          be in the group `bluetooth-audio`, which owns the socket.
+        '';
+      };
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = flossPkgs.${pkgs.stdenv.hostPlatform.system}.floss-pipewire;
+        defaultText = lib.literalExpression "floss-pipewire";
+        description = "The floss-pipewire package.";
+      };
+    };
+
     migrateBluezPairings = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -74,11 +93,17 @@ in
     systemd.packages = [ cfg.package ];
 
     users.groups.bluetooth = { };
+    # Floss gives its PCM sockets to this group if it exists
+    # (audio_hal_interface/a2dp_encoding_uipc.cc).
+    users.groups.bluetooth-audio = lib.mkIf cfg.audio.enable { };
 
     systemd.tmpfiles.rules = [
       "d ${stateDir} 0700 root root -"
       "d ${stateDir}/sysprops.conf.d 0755 root root -"
       "d /run/bluetooth 0755 root root -"
+    ] ++ lib.optionals cfg.audio.enable [
+      # Floss creates the sockets but not the directory.
+      "d /run/bluetooth/audio 2770 root bluetooth-audio -"
     ];
 
     # Floss only reads keys under a [Sysprops] section
@@ -162,6 +187,20 @@ in
         StateDirectory = "floss-bluez-shim";
       };
       unitConfig.Conflicts = [ "bluetooth.service" ];
+    };
+
+    systemd.user.services.floss-pipewire = lib.mkIf cfg.audio.enable {
+      description = "PipeWire sinks for Bluetooth headsets on Floss";
+      wantedBy = [ "pipewire.service" ];
+      after = [ "pipewire.service" ];
+      bindsTo = [ "pipewire.service" ];
+      # Not for the display manager's session.
+      unitConfig.ConditionUser = "!@system";
+      serviceConfig = {
+        ExecStart = lib.getExe cfg.audio.package;
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
     };
 
     systemd.services."btadapterd@" = {

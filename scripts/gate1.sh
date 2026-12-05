@@ -4,13 +4,17 @@
 #
 #   scripts/gate1.sh up      build (as you), then via sudo: back up
 #                            /var/lib/bluetooth, block bluetoothd, start
-#                            Floss and the shim from the Nix store
+#                            Floss and the shim from the Nix store; then,
+#                            as you, floss-pipewire (headsets as PipeWire
+#                            sinks) as a transient user unit
 #   scripts/gate1.sh down    via sudo: stop them, restore /var/lib/bluetooth,
 #                            remove everything "up" added
 #   scripts/gate1.sh status  (as you) what runs, what org.bluez shows
 #
 # What "up" touches:
 #   /run/systemd/system/{btmanagerd,btadapterd@,floss-bluez-shim}.service
+#   /run/bluetooth/audio                            (Floss' PCM sockets; group
+#                                                    of the calling user)
 #   systemctl mask --runtime bluetooth.service     (both gone after a reboot)
 #   /etc/dbus-1/system.d/floss-gate1-*.conf         (D-Bus reads no /run)
 #   /var/lib/bluetooth                              (Floss writes its config
@@ -36,10 +40,19 @@ as_root() {
     local cmd=$1
     [ "$(id -u)" -eq 0 ] && die "run as your user; the script calls sudo itself"
     say "building Floss and the shim"
-    local floss shim
+    local floss shim audio
     floss=$(nix build --no-link --print-out-paths "$here#floss")
     shim=$(nix build --no-link --print-out-paths "$here#floss-bluez-shim")
-    exec sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim"
+    audio=$(nix build --no-link --print-out-paths "$here#floss-pipewire")
+    [ "$cmd" = down ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
+    sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)"
+    if [ "$cmd" = up ]; then
+        say "starting floss-pipewire in your session"
+        systemctl --user reset-failed floss-pipewire.service 2>/dev/null || true
+        systemd-run --user --quiet --unit=floss-pipewire -p Restart=on-failure \
+            -p RestartSec=2 "$audio/bin/floss-pipewire"
+        say "its log: journalctl --user -u floss-pipewire -f"
+    fi
 }
 
 stop_floss() {
@@ -48,7 +61,7 @@ stop_floss() {
 }
 
 do_up() {
-    local floss=$1 shim=$2
+    local floss=$1 shim=$2 group=$3
     [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
     [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
     [ -e "$BACKUP" ] && die "$BACKUP exists: already up? Run 'down' first."
@@ -127,6 +140,11 @@ Restart=on-failure
 EOF
     install -d -m 0700 "$STATE/shim"
     install -d -m 0755 /run/bluetooth
+    # Floss creates its PCM sockets here with mode 0770 and gives them to
+    # group bluetooth-audio if that exists; otherwise the setgid directory
+    # passes on its group, the calling user's.
+    getent group bluetooth-audio >/dev/null && group=bluetooth-audio
+    install -d -m 2770 -o root -g "$group" /run/bluetooth/audio
     systemctl daemon-reload
 
     # Pairings stored by BlueZ: Floss imports them only when it is switched
@@ -154,6 +172,7 @@ do_down() {
     say "stopping Floss and the shim"
     stop_floss
     rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-bluez-shim.service"
+    rm -rf /run/bluetooth/audio
     systemctl daemon-reload
     systemctl reset-failed 'btadapterd@*' btmanagerd floss-bluez-shim 2>/dev/null || true
 
@@ -181,6 +200,9 @@ do_down() {
 do_status() {
     systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-bluez-shim bluetooth 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true
+    systemctl --user --no-pager --lines=0 status floss-pipewire 2>/dev/null \
+        | grep -E '^[●○×]|Active:' || true
+    pw-cli ls Node 2>/dev/null | grep -A0 'floss_output' || true
     rfkill list bluetooth || true
     busctl --system tree org.bluez 2>/dev/null || echo "org.bluez: not on the bus"
 }
@@ -189,7 +211,7 @@ case "${1:-}" in
     up) as_root up ;;
     down) as_root down ;;
     status) do_status ;;
-    _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" ;;
+    _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" "$4" ;;
     _down) [ "$(id -u)" -eq 0 ] || die "internal"; do_down ;;
     *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
