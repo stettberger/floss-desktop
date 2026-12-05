@@ -15,7 +15,8 @@
 #   /etc/dbus-1/system.d/floss-gate1-*.conf         (D-Bus reads no /run)
 #   /var/lib/bluetooth                              (Floss writes its config
 #                                                    there; backed up first)
-#   /var/lib/floss-gate1/                           (backup, shim state)
+#   /var/lib/floss-gate1/                           (backup, shim state,
+#                                                    pairings of absent adapters)
 # "down" removes all of it and restores /var/lib/bluetooth from the backup.
 # It does not start bluetoothd; `systemctl start bluetooth` does that.
 set -euo pipefail
@@ -60,6 +61,24 @@ do_up() {
     say "backing up /var/lib/bluetooth to $BACKUP"
     install -d -m 0700 "$STATE"
     tar -C /var/lib -cpf "$BACKUP" bluetooth
+
+    # Floss' migration (mgmt/src/migrate.rs) handles every adapter directory
+    # under /var/lib/bluetooth, each one overwriting bt_config.conf, in
+    # HashMap order: with directories of old adapters, which pairings survive
+    # is random. Leave only the present controller's directory for it; down
+    # restores the others with the backup.
+    local addr
+    addr=$(btmgmt --index 0 info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
+    if [ -n "$addr" ] && [ -d "/var/lib/bluetooth/$addr" ]; then
+        install -d -m 0700 "$STATE/other-adapters"
+        for d in /var/lib/bluetooth/*:*; do
+            [ "$(basename "$d")" = "$addr" ] && continue
+            say "setting aside pairings of adapter $(basename "$d") (not present)"
+            mv "$d" "$STATE/other-adapters/"
+        done
+    else
+        say "warning: controller address unknown, migrating all adapter directories"
+    fi
 
     # btadapterd takes the controller through HCI_CHANNEL_USER, which the
     # kernel refuses while the device is up.
@@ -149,6 +168,7 @@ do_down() {
         rm -rf /var/lib/bluetooth
         tar -C /var/lib -xpf "$BACKUP"
         mv "$BACKUP" "$STATE/var-lib-bluetooth.restored-$(date +%Y%m%d-%H%M%S).tar"
+        rm -rf "$STATE/other-adapters"   # restored with the backup
         say "kept: $keep and the restored backup in $STATE"
     else
         say "no backup at $BACKUP; /var/lib/bluetooth left as it is"
