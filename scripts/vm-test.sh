@@ -5,7 +5,7 @@
 # feature in nix.conf. Without it, build only the test driver and run it here;
 # it needs read/write access to /dev/kvm.
 #
-#   scripts/vm-test.sh [module|differential|audio|phone]  run, log to vm-test-<test>.log
+#   scripts/vm-test.sh [module|differential|audio|phone|gatt]  run, log to vm-test-<test>.log
 #   scripts/vm-test.sh module --interactive    Python shell (start_all())
 # Reports the test writes (*.txt) are copied next to the log.
 set -euo pipefail

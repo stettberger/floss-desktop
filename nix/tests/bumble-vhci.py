@@ -16,7 +16,7 @@ import sys
 
 import bumble.logging
 from bumble import controller, hci, link
-from bumble.core import AdvertisingData, PhysicalTransport
+from bumble.core import UUID, AdvertisingData, PhysicalTransport
 from bumble.device import Device
 from bumble.transport.common import ParserSource
 
@@ -983,6 +983,138 @@ def hands_free(dev):
     logger.info("headset: HFP hands-free on RFCOMM channel %d", channel)
 
 
+GATT_SERVICE = "12345678-1234-5678-1234-56789abcdef0"
+GATT_RW = "12345678-1234-5678-1234-56789abcdef1"
+GATT_NOTIFY = "12345678-1234-5678-1234-56789abcdef2"
+GATT_WRITTEN = "/run/bumble-gatt-written"
+CENTRAL_ADDRESS = "F0:F0:F0:F0:F0:03"
+CENTRAL_GO = "/run/bumble-central-go"
+CENTRAL_LOG = "/run/bumble-central.log"
+ADVERTISEMENTS = "/run/bumble-advertisements"
+APP_SERVICE = "12345678-1234-5678-1234-56789abcfe00"
+APP_CHAR = "12345678-1234-5678-1234-56789abcfe01"
+
+
+def gatt_peripheral(peer):
+    """A GATT service on the LE peer: GATT_RW reads "hello" (then whatever
+    was written last; every write is appended to GATT_WRITTEN as hex),
+    GATT_NOTIFY notifies "tick N" twice a second while subscribed."""
+    from bumble.gatt import Characteristic, CharacteristicValue, Service
+
+    state = {"value": b"hello"}
+    open(GATT_WRITTEN, "w").close()
+
+    def write(connection, value):
+        logger.info("gatt: written %s", value.hex())
+        state["value"] = bytes(value)
+        with open(GATT_WRITTEN, "a") as f:
+            f.write(value.hex() + "\n")
+
+    P = Characteristic.Properties
+    rw = Characteristic(
+        GATT_RW,
+        P.READ | P.WRITE | P.WRITE_WITHOUT_RESPONSE,
+        Characteristic.READABLE | Characteristic.WRITEABLE,
+        CharacteristicValue(read=lambda connection: state["value"], write=write),
+    )
+    ticks = Characteristic(GATT_NOTIFY, P.READ | P.NOTIFY, Characteristic.READABLE, b"tick 0")
+    peer.add_service(Service(GATT_SERVICE, [rw, ticks]))
+
+    async def notify():
+        n = 0
+        while True:
+            await asyncio.sleep(0.5)
+            n += 1
+            await peer.notify_subscribers(ticks, f"tick {n}".encode())
+
+    peer.gatt_server.on(
+        "characteristic_subscription",
+        lambda connection, characteristic, notify_enabled, indicate_enabled: logger.info(
+            "gatt: %s subscription notify=%s", characteristic.uuid, notify_enabled
+        ),
+    )
+    asyncio.get_running_loop().create_task(notify())
+    logger.info("gatt: service %s on the peer", GATT_SERVICE)
+
+
+async def gatt_central(shared):
+    """A second LE device as GATT client of Floss. It logs every
+    advertisement it sees (address and local name) to ADVERTISEMENTS. Once
+    CENTRAL_GO exists, it connects to the device advertising APP_SERVICE,
+    reads APP_CHAR, writes "bumble" to it, subscribes and waits for two
+    notifications; each step goes to CENTRAL_LOG."""
+    from bumble.device import Peer
+
+    ctrl = controller.Controller("central", link=shared, public_address=CENTRAL_ADDRESS)
+    central = Device.with_hci("bumble-central", hci.Address(CENTRAL_ADDRESS), ctrl, ctrl)
+    await central.power_on()
+    open(ADVERTISEMENTS, "w").close()
+    open(CENTRAL_LOG, "w").close()
+    seen = {}
+
+    def log(line):
+        logger.info("central: %s", line)
+        with open(CENTRAL_LOG, "a") as f:
+            f.write(line + "\n")
+
+    def on_advertisement(adv):
+        name = adv.data.get(AdvertisingData.COMPLETE_LOCAL_NAME) or adv.data.get(
+            AdvertisingData.SHORTENED_LOCAL_NAME
+        )
+        name = name.decode(errors="replace") if isinstance(name, bytes) else (name or "")
+        # get_all gives one list of UUIDs per AD structure.
+        flat = []
+        for u in adv.data.get_all(AdvertisingData.COMPLETE_LIST_OF_128_BIT_SERVICE_CLASS_UUIDS) or []:
+            flat.extend(str(x).lower() for x in (u if isinstance(u, list) else [u]))
+        key = (str(adv.address), name, tuple(flat))
+        if key not in seen:
+            seen[key] = adv.address
+            with open(ADVERTISEMENTS, "a") as f:
+                f.write(f"{adv.address} {name} {' '.join(flat)}\n")
+
+    central.on("advertisement", on_advertisement)
+    await central.start_scanning(active=True, filter_duplicates=False)
+
+    while not os.path.exists(CENTRAL_GO):
+        await asyncio.sleep(0.3)
+    target = None
+    for _ in range(100):
+        target = next((a for (_, _, u), a in seen.items() if any(APP_SERVICE in x for x in u)), None)
+        if target:
+            break
+        await asyncio.sleep(0.2)
+    if target is None:
+        log(f"no advertisement with the application service; seen: {list(seen)}")
+        return
+    await central.stop_scanning()
+    log(f"connecting to {target}")
+    try:
+        connection = await central.connect(
+            target, transport=PhysicalTransport.LE, own_address_type=hci.OwnAddressType.PUBLIC
+        )
+        peer = Peer(connection)
+        await peer.discover_services()
+        await peer.discover_characteristics()
+        chars = peer.get_characteristics_by_uuid(UUID(APP_CHAR))
+        if not chars:
+            log("characteristic not found")
+            return
+        char = chars[0]
+        log(f"read {bytes(await char.read_value()).decode()}")
+        await char.write_value(b"bumble", with_response=True)
+        log("wrote bumble")
+        got = asyncio.Queue()
+        await char.subscribe(lambda value: got.put_nowait(bytes(value)))
+        log("subscribed")
+        for _ in range(2):
+            value = await asyncio.wait_for(got.get(), 20)
+            log(f"notified {value.decode()}")
+        await connection.disconnect()
+        log("done")
+    except Exception as e:  # noqa: BLE001 (the test reads the log)
+        log(f"failed: {e!r}")
+
+
 async def main():
     """One emulated controller attached to the kernel through /dev/vhci
     (hci0, public address F0:F0:F0:F0:F0:00) for Floss, and on the same
@@ -1011,6 +1143,11 @@ async def main():
     )
     await peer.start_advertising(own_address_type=hci.OwnAddressType.PUBLIC, auto_restart=True)
     logger.info("peer %s advertising as %s", PEER_ADDRESS, PEER_NAME)
+
+    if "gatt" in sys.argv[1:]:
+        logging.getLogger("bumble.gatt_server").setLevel(logging.DEBUG)
+        gatt_peripheral(peer)
+        asyncio.get_running_loop().create_task(gatt_central(shared))
 
     if "a2dp" in sys.argv[1:]:
         headset = await a2dp_headset(shared, with_hfp="hfp" in sys.argv[1:], with_aac="aac" in sys.argv[1:])  # noqa: F841 (keeps it alive)

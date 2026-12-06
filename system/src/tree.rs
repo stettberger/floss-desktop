@@ -48,6 +48,12 @@ pub struct State {
     /// Overrides for tests; None means the defaults below.
     pub pair_timeout: Option<Duration>,
     pub connect_timeout: Option<Duration>,
+    /// GATT client objects of remote devices.
+    pub gatt: crate::gatt::ClientState,
+    /// Applications registered through GattManager1.
+    pub gatt_server: crate::gatt_server::ServerState,
+    /// Advertisements registered through LEAdvertisingManager1.
+    pub adv: crate::advertising::AdvState,
 }
 
 /// Floss does not always report the end of a failed pairing (seen: timeout
@@ -154,11 +160,11 @@ pub struct Shared {
 
 pub type Ctx = Arc<Shared>;
 
-fn unknown(prop: &str) -> zbus::fdo::Error {
+pub(crate) fn unknown(prop: &str) -> zbus::fdo::Error {
     zbus::fdo::Error::InvalidArgs(format!("No such property '{prop}'"))
 }
 
-fn fdo(e: BluezError) -> zbus::fdo::Error {
+pub(crate) fn fdo(e: BluezError) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(format!("{e:?}"))
 }
 
@@ -222,7 +228,7 @@ impl AgentManager {
     }
 }
 
-fn sender(hdr: &Header<'_>) -> Result<OwnedUniqueName> {
+pub(crate) fn sender(hdr: &Header<'_>) -> Result<OwnedUniqueName> {
     hdr.sender()
         .map(|s| OwnedUniqueName::from(s.to_owned()))
         .ok_or_else(|| BluezError::Failed("message without sender".into()))
@@ -482,6 +488,10 @@ impl Device {
     /// remote asks for authentication while profiles connect, but Floss'
     /// ConnectAllEnabledProfiles does nothing for a device without a bond.
     async fn connect(&self) -> Result<()> {
+        // LE: bluetoothd connects GATT (and nothing else).
+        if crate::gatt::wants_gatt_connect(&self.ctx, self.hci, self.addr).await {
+            return crate::gatt::connect(&self.ctx, self.hci, self.addr).await;
+        }
         if self.needs_pairing().await {
             self.pair_and_wait().await?;
         }
@@ -489,7 +499,12 @@ impl Device {
     }
 
     async fn disconnect(&self) -> Result<()> {
-        self.ctx.backend.disconnect(self.hci, self.addr).await
+        // Our GATT client may be what keeps an LE link up.
+        let gatt = crate::gatt::disconnect(&self.ctx, self.hci, self.addr).await;
+        match self.ctx.backend.disconnect(self.hci, self.addr).await {
+            Err(e) if !gatt => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Floss can only connect all enabled profiles at once.
@@ -611,10 +626,13 @@ impl Device {
         self.info().await.connected
     }
 
-    /// Floss resolves services itself before reporting a connection.
+    /// LE: our GATT discovery is done. BR/EDR: Floss resolves services
+    /// itself before reporting a connection.
     #[zbus(property)]
     async fn services_resolved(&self) -> bool {
-        self.info().await.connected
+        let info = self.info().await;
+        let le = crate::gatt::is_le(info.device_type, info.class);
+        crate::gatt::services_resolved(&self.ctx, self.hci, self.addr, info.connected, le).await
     }
 
     /// Absent unless the device was seen recently, as in bluetoothd.
@@ -689,7 +707,7 @@ impl serde::Serialize for SortedPath {
     }
 }
 
-async fn props_of<I: Interface>(os: &ObjectServer, conn: &Connection, path: &str) -> Option<(String, Props)> {
+pub(crate) async fn props_of<I: Interface>(os: &ObjectServer, conn: &Connection, path: &str) -> Option<(String, Props)> {
     let iface = os.interface::<_, I>(path).await.ok()?;
     let props = iface.get().await.get_all(os, conn, None, iface.signal_emitter()).await.ok()?;
     Some((I::name().to_string(), props))
@@ -701,7 +719,9 @@ impl OrderedObjectManager {
         &self,
         #[zbus(object_server)] os: &ObjectServer,
         #[zbus(connection)] conn: &Connection,
-    ) -> BTreeMap<SortedPath, HashMap<String, Props>> {
+    ) -> BTreeMap<SortedPath, BTreeMap<String, Props>> {
+        // Interfaces sorted, so Adapter1 comes before LEAdvertisingManager1
+        // as in bluetoothd: bluetoothctl crashes on the other order.
         // Collect keys first: the property getters lock the state themselves.
         let (adapters, devices): (Vec<i32>, Vec<(i32, Address)>) = {
             let st = self.ctx.state.lock().await;
@@ -715,7 +735,14 @@ impl OrderedObjectManager {
         )];
         for hci in adapters {
             let path = adapter_path(hci);
-            objects.push((path.clone(), vec![props_of::<Adapter>(os, conn, &path).await]));
+            objects.push((
+                path.clone(),
+                vec![
+                    props_of::<Adapter>(os, conn, &path).await,
+                    props_of::<crate::advertising::AdvertisingManager>(os, conn, &path).await,
+                    props_of::<crate::gatt_server::GattManager>(os, conn, &path).await,
+                ],
+            ));
         }
         for (hci, addr) in devices {
             let path = device_path(hci, &addr);
@@ -725,10 +752,14 @@ impl OrderedObjectManager {
             ];
             objects.push((path, ifaces));
         }
+        for path in crate::gatt::exported(&self.ctx).await {
+            let ifaces = crate::gatt::props_at(os, conn, &path).await;
+            objects.push((path, ifaces));
+        }
         objects
             .into_iter()
             .filter_map(|(path, ifaces)| {
-                let ifaces: HashMap<_, _> = ifaces.into_iter().flatten().collect();
+                let ifaces: BTreeMap<_, _> = ifaces.into_iter().flatten().collect();
                 (!ifaces.is_empty()).then_some((SortedPath(path), ifaces))
             })
             .collect()
@@ -792,6 +823,9 @@ pub async fn client_gone(ctx: &Ctx, name: &OwnedUniqueName) {
     if agents_gone {
         sync_pairable(ctx).await;
     }
+    crate::gatt::client_gone(ctx, name).await;
+    crate::gatt_server::client_gone(ctx, name).await;
+    crate::advertising::client_gone(ctx, name).await;
 }
 
 /// Tells Floss whether to accept incoming pairing and announces Pairable,
@@ -855,6 +889,7 @@ async fn connect_and_wait(ctx: &Ctx, hci: i32, addr: Address) -> Result<()> {
 async fn remove_device_object(ctx: &Ctx, hci: i32, addr: Address) {
     let path = device_path(hci, &addr);
     let os = ctx.conn.object_server();
+    crate::gatt::drop_device(ctx, hci, addr).await;
     let _ = os.remove::<Battery, _>(path.as_str()).await;
     let _ = os.remove::<Device, _>(path.as_str()).await;
     ctx.state.lock().await.devices.remove(&(hci, addr));
@@ -871,12 +906,12 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
         Event::AdapterAdded(info) => {
             let hci = info.hci;
             ctx.state.lock().await.adapters.entry(hci).or_insert(info);
-            os.at(adapter_path(hci), Adapter { ctx: ctx.clone(), hci }).await?;
+            export_adapter(ctx, hci).await?;
         }
         Event::AdapterChanged(info) if !ctx.state.lock().await.adapters.contains_key(&info.hci) => {
             let hci = info.hci;
             ctx.state.lock().await.adapters.insert(hci, info);
-            os.at(adapter_path(hci), Adapter { ctx: ctx.clone(), hci }).await?;
+            export_adapter(ctx, hci).await?;
         }
         Event::AdapterRemoved { hci } => {
             let devs: Vec<Address> = {
@@ -886,6 +921,8 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             for a in devs {
                 remove_device_object(ctx, hci, a).await;
             }
+            let _ = os.remove::<crate::advertising::AdvertisingManager, _>(adapter_path(hci)).await;
+            let _ = os.remove::<crate::gatt_server::GattManager, _>(adapter_path(hci)).await;
             os.remove::<Adapter, _>(adapter_path(hci)).await?;
             ctx.state.lock().await.adapters.remove(&hci);
         }
@@ -989,7 +1026,24 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
                 }
             });
         }
+        ev @ (Event::GattConnection { .. }
+        | Event::GattServices { .. }
+        | Event::GattNotification { .. }
+        | Event::GattMtu { .. }) => crate::gatt::handle_event(ctx, ev).await?,
+        ev @ (Event::GattServerRequest { .. } | Event::GattServerConnection { .. } | Event::GattServerMtu { .. }) => {
+            crate::gatt_server::handle_event(ctx, ev).await
+        }
+        Event::AdvertisingStopped { hci, id } => crate::advertising::stopped(ctx, hci, id).await,
     }
+    Ok(())
+}
+
+/// Adapter1 plus the managers BlueZ puts on every adapter.
+async fn export_adapter(ctx: &Ctx, hci: i32) -> zbus::Result<()> {
+    let os = ctx.conn.object_server();
+    os.at(adapter_path(hci), Adapter { ctx: ctx.clone(), hci }).await?;
+    os.at(adapter_path(hci), crate::advertising::AdvertisingManager::new(ctx.clone(), hci)).await?;
+    os.at(adapter_path(hci), crate::gatt_server::GattManager::new(ctx.clone(), hci)).await?;
     Ok(())
 }
 
@@ -1006,6 +1060,8 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
         }
         st.devices.insert((hci, addr), device.clone())
     };
+    let link_changed = old.as_ref().map(|o| o.connected) != Some(device.connected)
+        && (device.connected || old.is_some());
     match old {
         None => {
             os.at(path.as_str(), Device { ctx: ctx.clone(), hci, addr }).await?;
@@ -1046,6 +1102,12 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
         None => {
             let _ = os.remove::<Battery, _>(path.as_str()).await;
         }
+    }
+    if link_changed {
+        let le = crate::gatt::is_le(device.device_type, device.class);
+        let ctx = ctx.clone();
+        // Attaching talks to the stack; don't hold up the event loop.
+        tokio::spawn(async move { crate::gatt::link_changed(&ctx, hci, addr, device.connected, le).await });
     }
     Ok(())
 }

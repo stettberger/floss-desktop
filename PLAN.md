@@ -101,8 +101,8 @@ objects. Floss interface names *(verify)*.
 | AgentManager1 / Agent1 | SSP/PIN callbacks, SetPairingConfirmation, SetPin, SetPasskey | medium | Reverse the direction: Floss calls the shim, the shim calls the agent |
 | Battery1 | BatteryManager | low | Read by UPower |
 | AdminPolicy1 | BluetoothAdmin | low | Allowed UUIDs |
-| GattManager1, GattService1, GattCharacteristic1, GattDescriptor1 | BluetoothGatt (client/server) | high | Object tree from handles; AcquireWrite/AcquireNotify need fd passing |
-| LEAdvertisingManager1 | Advertising sets in BluetoothGatt | medium | |
+| GattManager1, GattService1, GattCharacteristic1, GattDescriptor1 | BluetoothGatt (client/server) | high | done (Dec 6): client objects from Floss' handles, server apps; AcquireWrite/AcquireNotify (fd passing) still open |
+| LEAdvertisingManager1 | Advertising sets in BluetoothGatt | medium | done (Dec 6): one advertising set per advertisement, raw AD built by the shim |
 | ProfileManager1 / Profile1 | SocketManager (RFCOMM/L2CAP, returns fd) | medium–high | obexd, serial, PipeWire HFP backend |
 | MediaControl1, MediaPlayer1 | BluetoothMedia | medium | Bridge to MPRIS |
 | Input1 | in the stack over uhid | not needed | |
@@ -175,6 +175,8 @@ a PipeWire client in Rust ([user/](user/)).
       shim; pairing requests then go to another agent or nowhere (Dec 6).
 - [ ] blueman: `org.bluez.Network1` is missing, the device menu throws an
       exception for phones with NAP.
+- [x] GATT client and server, LE advertising in the shim (Dec 6; VM test `gatt`).
+- [ ] AcquireWrite/AcquireNotify (fd passing).
 - [ ] fwupd / DFU over GATT.
 - [ ] CLI: bluetoothctl over the shim; btclient directly; btmon.
 - [ ] Deliberately leave out Mesh (bluetooth-meshd).

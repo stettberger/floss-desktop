@@ -171,3 +171,38 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 - `services.floss.echoCancel` (default: with `phoneAudio` and PipeWire) adds `libpipewire-module-echo-cancel` with WebRTC AEC as `floss_echo_cancel_sink`/`floss_echo_cancel_source`. Noise suppression and gain control are off, so steady tones (and the VM test) pass unchanged. Both nodes have priority 1, so neither becomes a default device. The capture side is passive, so the microphone opens only during a call.
 - The call streams in `pw.rs` set `target.object` to that pair. Without the pair (try-floss.sh, other distributions), WirePlumber falls back to the default devices. Headset calls are untouched: the headset's own microphone has no echo path through the laptop.
 - VM test `phone` checks the links (call → echo-cancel sink, echo-cancel source → call microphone); the 600 Hz and 1 kHz tone checks still pass through it. How well it cancels on real speakers is untested.
+
+## GATT and advertising in the shim (2026-12-06)
+
+- **Client:** Floss' GATT API is client-id based. The shim registers one
+  client per adapter and keeps BlueZ' path layout (`serviceXXXX/charYYYY/
+  descZZZZ`, characteristic named by its declaration handle = value handle
+  − 1); the differential test shows the same paths as bluetoothd.
+- **Service handles are 0.** BTA fills `attribute_handle` only for
+  characteristics, descriptors and include declarations, and Floss' `from_db`
+  passes that on for services. The shim derives the service handle from the
+  first declaration inside it (no Floss patch needed).
+- **Connect race:** Floss reports the GATT connection before the ACL
+  (`DeviceChanged`). bleak checks `Connected` right after `Device1.Connect`
+  returns and gave up; Connect now waits up to 5 s for the ACL, as
+  bluetoothd only answers once `Connected` is true.
+- Floss once closed our client right after opening it while the link stayed
+  up (`OnClientConnectionState(false)`, status 0, no stack log). The shim
+  attaches again opportunistically if the LE link is still there.
+- **bluetoothctl 5.87 crashes** (NULL `strcasecmp` in `find_ctrl`) when
+  `LEAdvertisingManager1` comes before `Adapter1` in `GetManagedObjects`.
+  The shim now sorts interfaces per object.
+- `RegisterForNotification` in Floss only registers locally; the shim writes
+  the CCCD itself. bleak 3 uses StartNotify, so AcquireNotify/AcquireWrite
+  are left out for now.
+- **Server and advertising:** `GattManager1.RegisterApplication` reads the
+  app's objects, adds one Floss service per GattService1 (a CCCD is added
+  for notify/indicate characteristics) and forwards reads, writes and CCCD
+  changes to the app; `Value` changes become notifications.
+  `LEAdvertisingManager1` builds the raw AD itself and starts one Floss
+  advertising set per advertisement (legacy when it fits 31 bytes).
+- VM test `gatt`: bleak and bluetoothctl against a Bumble peripheral; a
+  dbus-fast server app with advertisement against a Bumble central.
+- The `differential` test sometimes fails on `Adapter1.Alias` right after
+  power-on (Floss' "Floss" before the shim's alias); it does so on
+  `35557f0` too.

@@ -73,9 +73,9 @@ but have not been tried yet.
 
 - One adapter at a time (every `btadapterd` wants the same bus name).
 - A2DP codecs are SBC and AAC; LDAC and aptX are only stubs in Floss.
-- The shim covers adapters, devices, pairing, discovery and battery levels,
-  not yet GATT, advertising or BlueZ' profile API. Programs that talk GATT to
-  BLE devices themselves do not work yet.
+- The shim covers adapters, devices, pairing, discovery, battery levels,
+  GATT (client and server) and LE advertising, not yet BlueZ' profile API
+  or AcquireWrite/AcquireNotify.
 - No tethering, no phonebook or messages.
 
 Known problems are listed in [STATUS.md](STATUS.md).
@@ -164,6 +164,9 @@ scripts/vm-test.sh audio
 ```bash
 scripts/vm-test.sh phone
 ```
+```bash
+scripts/vm-test.sh gatt
+```
 
 The VM tests emulate the controller and the remote devices with
 [Bumble](https://github.com/google/bumble) on `/dev/vhci`:
@@ -182,6 +185,10 @@ The VM tests emulate the controller and the remote devices with
   appear as `Battery1`), and gets a call that is answered over
   `org.floss_desktop_user.Phone1`; the caller's voice has to reach the
   speakers and a test microphone the phone, then the desktop hangs up.
+- `gatt`: an emulated LE peripheral is read, written and notified through
+  `org.bluez` with bleak and `bluetoothctl`; a GATT server application and
+  an advertisement registered over `org.bluez` are found and used by a
+  second emulated device.
 
 The script builds only the test driver and runs the VM as your user through
 `/dev/kvm`, so `nixos-test` is not needed in nix.conf's `system-features`.
@@ -208,7 +215,6 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
   `floss-desktop-user` become one `floss-desktop`, with a system role
   (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
-- GATT and advertising in the shim, for BLE apps.
 - Tethering (PAN), if Floss' Linux build allows.
 - Try phone audio and calls with the Pixel 9a.
 

@@ -37,6 +37,12 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        # GATT client/server and LE advertising: bleak, bluetoothctl and a
+        # BlueZ GATT application against emulated LE devices.
+        gatt = import ./nix/tests/gatt.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
       };
     };
 }
