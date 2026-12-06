@@ -28,7 +28,9 @@ blueman "Send/receive files"  ──► org.bluez.obex   ──► floss-pipewir
 - ⌨️ **Keyboards, mice, phones:** discovery, pairing with your desktop's
   agent (passkey, confirmation), connecting, trusting, removing.
 - 📁 **File transfer with phones**, both ways, from blueman: it talks to us as
-  if we were obexd.
+  if we were obexd. OBEX runs over L2CAP with Single Response Mode, as
+  between Android phones (about 100 KB/s with a Pixel 9a), with RFCOMM as
+  the fallback.
 - 🔋 **Battery levels** of headsets in your panel (UPower).
 - 🔁 **Your pairings come along.** The first start imports BlueZ' pairings,
   so devices do not need to be paired again.
@@ -66,7 +68,6 @@ but have not been tried yet.
   BLE devices themselves do not work yet.
 - No tethering, no phone audio on the laptop (A2DP sink, hands-free), no
   phonebook or messages.
-- File transfer is slow so far (about 66 KB/s, over RFCOMM).
 
 Known problems are listed in [STATUS.md](STATUS.md).
 
@@ -187,7 +188,7 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
 - **One daemon for the desktop:** the shim and the session daemon become
   `floss-desktop`, with a system role (`org.bluez`) and a session role
   (audio, files).
-- **Faster file transfer** over L2CAP, as Android and obexd do.
+- A VM test for file transfer, with an emulated phone.
 - GATT and advertising in the shim, for BLE apps.
 - Phone audio on the laptop and tethering, if Floss' Linux build allows.
 
