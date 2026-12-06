@@ -81,9 +81,8 @@ directions).
 
 ## Open
 
-- **PAN (tethering):** `nix/patches/floss-pan.patch` is not yet in
-  `nix/pkgs/floss.nix`' patch list (only the VM test applies it), so normal
-  builds and `try-floss.sh` have no PAN yet. Not tried with a real phone.
+- **PAN (tethering):** in the normal build since the merge (VM test
+  `pan`); not tried with a real phone.
   The interface is `bt-pan` (Floss' fixed name), not `bnep0`; one PAN
   connection at a time. DUN and NetworkServer1 (NAP role) are not done.
 

@@ -167,8 +167,7 @@ a PipeWire client in Rust ([user/](user/)).
 - [x] NetworkManager: PAN (internet over the phone) through Network1 and
       `floss-pan.patch` (Dec 6, VM test `pan`; see journal). DUN (dial-up
       over RFCOMM) not done.
-- [ ] PAN with a real phone (Pixel 9a): `floss-pan.patch` into
-      `nix/pkgs/floss.nix`, `try-floss.sh update`, tethering on the phone,
+- [ ] PAN with a real phone (Pixel 9a): `try-floss.sh update`, tethering on the phone,
       `nmcli` / GNOME Settings.
 - [x] OBEX file transfer (OPP) with the phone, in both directions, from
       blueman (Dec 6, in `floss-desktop-user`; see journal).
