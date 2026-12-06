@@ -181,7 +181,12 @@ PipeWire-Client in Rust ([audio/](audio/)).
       `Network1` im Shim, NetworkManager)
 - [ ] Telefon-Audio auf dem Laptop: A2DP-Sink und HFP als Freisprecheinrichtung
       (PC als Lautsprecher/Headset fürs Telefon); A2DP-Sink fehlt im
-      Standard-Build.
+      Standard-Build. HFP-HF brächte auch den Akkustand des Telefons
+      (unter BlueZ meldet ihn PipeWire über `BatteryProvider1`).
+- [ ] Akkustand der Keychron K5 Pro: Ihr HID-Deskriptor hat keine
+      Battery-Strength-Usage und sie bietet nur den HID-Dienst (0x1124), also
+      weder Kernel-`power_supply` noch Floss' BAS. Klären, ob BlueZ ihn je
+      zeigte (6.12.).
 - [ ] Telefonbuch/Nachrichten (PBAP/MAP) – nur bei Bedarf.
 - [x] Welche Codecs liefert der Linux-Build tatsächlich?
       → SBC, mit Flag AAC.
