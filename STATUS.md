@@ -108,7 +108,13 @@ directions).
   - Headphones as a PipeWire device with profiles (A2DP/AAC, A2DP/SBC, HFP),
     so that pavucontrol shows them under "Configuration".
   - LE Audio (LC3) over Floss' `.lea_data`.
-  - Phone audio: not yet tried with a real phone (Pixel 9a). Echo
+  - Phone audio with the Pixel 9a: music (44.1 kHz) with track info over
+    MPRIS, and a 41 s call in mSBC (16 kHz) with the microphone fully
+    delivered. **Crash:** btadapterd segfaulted
+    (`BtifAvStateMachine::StateIdle::ProcessEvent`) when the soundcore
+    P40i connected right after the call, with the phone still using the
+    A2DP sink. That is likely sink/source coexistence from
+    `floss-a2dp-sink.patch`; not yet investigated. Echo
     cancellation (WebRTC) is only checked for routing in the VM, not for
     how well it cancels on real speakers. Only one SCO
     link at a time: a phone call and a headset call (`.sco_data`) at once

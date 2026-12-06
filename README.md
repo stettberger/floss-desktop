@@ -57,8 +57,9 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
 
 Tested with blueman and `bluetoothctl` on a MediaTek controller (0e8d:e616):
 Keychron K5 Pro (typing), soundcore P40i (music in AAC, calls with mSBC), and
-a Pixel 9a (pairing, files both ways, tethering at about 150 KB/s). Phone
-audio and GATT are so far only tested in the VM tests. GNOME and KDE use the
+a Pixel 9a (pairing, files both ways, tethering at about 150 KB/s, music
+with track info, a call in mSBC). GATT is so far only tested in the VM
+tests. GNOME and KDE use the
 same D-Bus API but have not been tried yet.
 
 ## Why Floss?
@@ -237,8 +238,7 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
   `floss-desktop-user` become one `floss-desktop`, with a system role
   (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
-- Try phone audio and calls with the Pixel 9a, and GATT with real BLE
-  devices.
+- Try GATT with real BLE devices.
 
 ## License
 

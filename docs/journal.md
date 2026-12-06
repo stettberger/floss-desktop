@@ -233,3 +233,8 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 ## GATT server apps as an ordinary user (2026-12-06)
 
 - The `gatt` test now runs its application as a user under dbus-daemon. Root's callbacks into the app (ReadValue, GetManagedObjects, Release) pass without extra policy lines under both dbus-daemon and dbus-broker. bluetoothd's `bluetooth.conf` allows them explicitly, but here that is not needed.
+
+## Phone audio with the Pixel 9a (2026-12-06)
+
+- Music from the Pixel played as `floss_phone.<addr>`, and MPRIS showed title and artist. A call ran 41 s in mSBC (16 kHz): 40.8 s of voice in, no silence filled in, no microphone data dropped.
+- **Crash right after:** the soundcore P40i connected (A2DP service search for it), and btadapterd took SIGSEGV on `bt_main_thread` in `BtifAvStateMachine::StateIdle::ProcessEvent` ← `btif_av_handle_event` (null pointer). The phone's A2DP sink link was up at the time. That points to source/sink coexistence (the headset's events in the sink's peer list, or the reverse), which `floss-a2dp-sink.patch` turns on. Core dump on the laptop: `coredumpctl info 2332361`.
