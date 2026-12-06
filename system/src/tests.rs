@@ -15,6 +15,10 @@ use zbus::{interface, Connection};
 #[derive(Default)]
 struct Mock {
     calls: StdMutex<Vec<String>>,
+    /// What gatt_read returns, by handle.
+    values: StdMutex<HashMap<u16, Vec<u8>>>,
+    /// Next handle server_add_service hands out.
+    next_handle: StdMutex<u16>,
 }
 
 impl Mock {
@@ -83,6 +87,70 @@ impl Backend for Mock {
             PairingReply::Reject => "reject".into(),
         };
         self.log(format!("reply {hci} {a} {req:?} {r}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn gatt_connect(&self, hci: i32, a: Address, direct: bool) -> BoxFut<'_, ()> {
+        self.log(format!("gatt_connect {hci} {a} {direct}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn gatt_disconnect(&self, hci: i32, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("gatt_disconnect {hci} {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn gatt_read(&self, hci: i32, a: Address, handle: u16, desc: bool) -> BoxFut<'_, Vec<u8>> {
+        self.log(format!("gatt_read {hci} {a} {handle:#x} {desc}"));
+        let v = self.values.lock().unwrap().get(&handle).cloned();
+        Box::pin(async move { v.ok_or_else(|| crate::error::BluezError::NotPermitted("ATT error 0x02".into())) })
+    }
+    fn gatt_write(&self, hci: i32, a: Address, handle: u16, value: Vec<u8>, kind: WriteKind) -> BoxFut<'_, ()> {
+        self.log(format!("gatt_write {hci} {a} {handle:#x} {value:?} {kind:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn gatt_write_descriptor(&self, hci: i32, a: Address, handle: u16, value: Vec<u8>) -> BoxFut<'_, ()> {
+        self.log(format!("gatt_write_descriptor {hci} {a} {handle:#x} {value:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn gatt_register_notify(&self, hci: i32, a: Address, handle: u16, enable: bool) -> BoxFut<'_, ()> {
+        self.log(format!("gatt_register_notify {hci} {a} {handle:#x} {enable}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn server_add_service(&self, hci: i32, mut service: GattService) -> BoxFut<'_, GattService> {
+        self.log(format!("server_add_service {hci} {}", service.uuid));
+        let mut n = self.next_handle.lock().unwrap();
+        if *n == 0 {
+            *n = 0x28;
+        }
+        service.handle = *n;
+        *n += 1;
+        for c in &mut service.characteristics {
+            c.handle = *n + 1; // after the declaration
+            *n += 2;
+            for d in &mut c.descriptors {
+                d.handle = *n;
+                *n += 1;
+            }
+        }
+        Box::pin(async move { Ok(service) })
+    }
+    fn server_remove_service(&self, hci: i32, handle: u16) -> BoxFut<'_, ()> {
+        self.log(format!("server_remove_service {hci} {handle:#x}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn server_respond(&self, hci: i32, a: Address, id: i32, status: AttStatus, offset: u16, value: Vec<u8>)
+        -> BoxFut<'_, ()> {
+        self.log(format!("server_respond {hci} {a} {id} {status:#x} {offset} {value:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn server_notify(&self, hci: i32, a: Address, handle: u16, confirm: bool, value: Vec<u8>) -> BoxFut<'_, ()> {
+        self.log(format!("server_notify {hci} {a} {handle:#x} {confirm} {value:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn start_advertising(&self, hci: i32, adv: Advertisement) -> BoxFut<'_, i32> {
+        self.log(format!("start_advertising {hci} {} {:02x?}", adv.connectable, adv.data));
+        Box::pin(async { Ok(7) })
+    }
+    fn stop_advertising(&self, hci: i32, id: i32) -> BoxFut<'_, ()> {
+        self.log(format!("stop_advertising {hci} {id}"));
         Box::pin(async { Ok(()) })
     }
 }
@@ -630,4 +698,395 @@ async fn connect_pairs_an_unpaired_device_first() {
     d.connected = true;
     tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// GATT client, advertising, GATT server
+
+fn le_addr() -> Address {
+    "C0:11:22:33:44:55".parse().unwrap()
+}
+
+const LE_DEV: &str = "/org/bluez/hci0/dev_C0_11_22_33_44_55";
+
+async fn add_le_device(ctx: &Arc<Shared>) {
+    add_adapter_and_device(ctx).await;
+    let mut d = DeviceInfo::new(le_addr());
+    d.name = Some("sensor".into());
+    d.device_type = DeviceType::Le;
+    d.address_type = AddressType::Random;
+    tree::handle_event(ctx, Event::DeviceFound { hci: 0, device: d }).await.unwrap();
+}
+
+/// Heart rate service at 0x10: measurement (value 0x12, notify, CCCD 0x13),
+/// control point (value 0x15, write and write without response).
+fn heart_rate() -> Vec<GattService> {
+    let u = |s: &str| format!("0000{s}-0000-1000-8000-00805f9b34fb");
+    vec![GattService {
+        uuid: u("180d"),
+        handle: 0x10,
+        primary: true,
+        characteristics: vec![
+            GattCharacteristic {
+                uuid: u("2a37"),
+                handle: 0x12,
+                properties: 0x12, // read, notify
+                permissions: 0,
+                descriptors: vec![GattDescriptor { uuid: crate::gatt::CCCD_UUID.into(), handle: 0x13, permissions: 0 }],
+            },
+            GattCharacteristic { uuid: u("2a39"), handle: 0x15, properties: 0x0c, permissions: 0, descriptors: vec![] },
+        ],
+        includes: vec![],
+    }]
+}
+
+async fn get_prop(client: &Connection, path: &str, iface: &str, name: &str) -> zbus::Result<OwnedValue> {
+    let props = zbus::fdo::PropertiesProxy::builder(client)
+        .destination("org.bluez").unwrap().path(path.to_string()).unwrap().build().await.unwrap();
+    Ok(props.get(iface.try_into().unwrap(), name).await?)
+}
+
+async fn managed_paths(client: &Connection) -> Vec<String> {
+    let om = zbus::fdo::ObjectManagerProxy::builder(client)
+        .destination("org.bluez").unwrap().path("/").unwrap().build().await.unwrap();
+    let mut v: Vec<String> = om.get_managed_objects().await.unwrap().keys().map(|k| k.to_string()).collect();
+    v.sort();
+    v
+}
+
+/// Device1.Connect on an LE device opens our GATT link; the services show
+/// up in BlueZ' layout, then read, write and notifications work.
+#[tokio::test]
+async fn gatt_client_read_write_notify() {
+    use futures_util::StreamExt;
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_le_device(&ctx).await;
+
+    let c2 = client.clone();
+    let connect = tokio::spawn(async move {
+        c2.call_method(Some("org.bluez"), LE_DEV, Some("org.bluez.Device1"), "Connect", &()).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().contains(&format!("gatt_connect 0 {} true", le_addr())), "{:?}", mock.calls());
+    assert!(!connect.is_finished());
+    tree::handle_event(&ctx, Event::GattConnection { hci: 0, address: le_addr(), connected: true, status: 0 })
+        .await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), connect).await.unwrap().unwrap().unwrap();
+    let resolved = get_prop(&client, LE_DEV, "org.bluez.Device1", "ServicesResolved").await.unwrap();
+    assert!(!bool::try_from(&*resolved).unwrap());
+
+    tree::handle_event(&ctx, Event::GattServices { hci: 0, address: le_addr(), services: heart_rate() })
+        .await.unwrap();
+    let resolved = get_prop(&client, LE_DEV, "org.bluez.Device1", "ServicesResolved").await.unwrap();
+    assert!(bool::try_from(&*resolved).unwrap());
+    let svc = format!("{LE_DEV}/service0010");
+    let chr = format!("{svc}/char0011");
+    let ctl = format!("{svc}/char0014");
+    let desc = format!("{chr}/desc0013");
+    let paths = managed_paths(&client).await;
+    for p in [&svc, &chr, &ctl, &desc] {
+        assert!(paths.contains(p), "{p} missing: {paths:?}");
+    }
+    let uuid = get_prop(&client, &chr, "org.bluez.GattCharacteristic1", "UUID").await.unwrap();
+    assert_eq!(String::try_from(uuid).unwrap(), "00002a37-0000-1000-8000-00805f9b34fb");
+    let flags = get_prop(&client, &chr, "org.bluez.GattCharacteristic1", "Flags").await.unwrap();
+    assert_eq!(Vec::<String>::try_from(flags).unwrap(), ["read", "notify"]);
+    let service = get_prop(&client, &desc, "org.bluez.GattDescriptor1", "Characteristic").await.unwrap();
+    assert_eq!(OwnedObjectPath::try_from(service).unwrap().as_str(), chr);
+
+    // Read
+    mock.values.lock().unwrap().insert(0x12, vec![0x06, 72]);
+    let opts: HashMap<&str, Value> = HashMap::new();
+    let reply = client.call_method(Some("org.bluez"), chr.as_str(), Some("org.bluez.GattCharacteristic1"),
+        "ReadValue", &(opts.clone(),)).await.unwrap();
+    assert_eq!(reply.body().deserialize::<Vec<u8>>().unwrap(), [0x06, 72]);
+    let value = get_prop(&client, &chr, "org.bluez.GattCharacteristic1", "Value").await.unwrap();
+    assert_eq!(Vec::<u8>::try_from(value).unwrap(), [0x06, 72]);
+    // A failed read is a BlueZ error.
+    let err = client.call_method(Some("org.bluez"), ctl.as_str(), Some("org.bluez.GattCharacteristic1"),
+        "ReadValue", &(opts.clone(),)).await.unwrap_err();
+    assert!(format!("{err:?}").contains("NotPermitted"), "{err:?}");
+
+    // Write: request by default, command on request.
+    client.call_method(Some("org.bluez"), ctl.as_str(), Some("org.bluez.GattCharacteristic1"), "WriteValue",
+        &(vec![1u8], opts.clone())).await.unwrap();
+    let mut cmd: HashMap<&str, Value> = HashMap::new();
+    cmd.insert("type", Value::from("command"));
+    client.call_method(Some("org.bluez"), ctl.as_str(), Some("org.bluez.GattCharacteristic1"), "WriteValue",
+        &(vec![2u8], cmd)).await.unwrap();
+    let calls = mock.calls();
+    assert!(calls.iter().any(|c| c.ends_with("0x15 [1] Request")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.ends_with("0x15 [2] Command")), "{calls:?}");
+    let err = client.call_method(Some("org.bluez"), chr.as_str(), Some("org.bluez.GattCharacteristic1"),
+        "WriteValue", &(vec![3u8], opts.clone())).await.unwrap_err();
+    assert!(format!("{err:?}").contains("NotPermitted"), "{err:?}");
+
+    // Notifications: CCCD written, values arrive as PropertiesChanged.
+    let props = zbus::fdo::PropertiesProxy::builder(&client)
+        .destination("org.bluez").unwrap().path(chr.clone()).unwrap().build().await.unwrap();
+    let mut changes = props.receive_properties_changed().await.unwrap();
+    client.call_method(Some("org.bluez"), chr.as_str(), Some("org.bluez.GattCharacteristic1"), "StartNotify", &())
+        .await.unwrap();
+    let calls = mock.calls();
+    assert!(calls.iter().any(|c| c.ends_with("0x12 true") && c.starts_with("gatt_register_notify")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.ends_with("0x13 [1, 0]")), "{calls:?}");
+    let notifying = get_prop(&client, &chr, "org.bluez.GattCharacteristic1", "Notifying").await.unwrap();
+    assert!(bool::try_from(&*notifying).unwrap());
+    tree::handle_event(&ctx, Event::GattNotification { hci: 0, address: le_addr(), handle: 0x12, value: vec![0x06, 99] })
+        .await.unwrap();
+    let mut got = None;
+    while got.is_none() {
+        let sig = tokio::time::timeout(Duration::from_secs(5), changes.next()).await.unwrap().unwrap();
+        let args = sig.args().unwrap();
+        if let Some(v) = args.changed_properties.get("Value") {
+            got = Some(Vec::<u8>::try_from(v.try_clone().unwrap()).unwrap());
+        }
+    }
+    assert_eq!(got.unwrap(), [0x06, 99]);
+    client.call_method(Some("org.bluez"), chr.as_str(), Some("org.bluez.GattCharacteristic1"), "StopNotify", &())
+        .await.unwrap();
+    assert!(mock.calls().iter().any(|c| c.ends_with("0x13 [0, 0]")), "{:?}", mock.calls());
+
+    // Disconnect closes our link; losing it drops the objects.
+    client.call_method(Some("org.bluez"), LE_DEV, Some("org.bluez.Device1"), "Disconnect", &()).await.unwrap();
+    assert!(mock.calls().contains(&format!("gatt_disconnect 0 {}", le_addr())), "{:?}", mock.calls());
+    tree::handle_event(&ctx, Event::GattConnection { hci: 0, address: le_addr(), connected: false, status: 0 })
+        .await.unwrap();
+    assert!(!managed_paths(&client).await.contains(&svc));
+    let resolved = get_prop(&client, LE_DEV, "org.bluez.Device1", "ServicesResolved").await.unwrap();
+    assert!(!bool::try_from(&*resolved).unwrap());
+}
+
+/// An LE link that comes up some other way (pairing, a HID device) gets our
+/// client attached without holding the link; BR/EDR links do not.
+#[tokio::test]
+async fn gatt_attaches_to_le_links() {
+    let bus = private_bus();
+    let (ctx, mock, _client) = setup(&bus).await;
+    add_le_device(&ctx).await;
+    let mut d = ctx.state.lock().await.devices[&(0, le_addr())].clone();
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    let mut d = ctx.state.lock().await.devices[&(0, addr())].clone();
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = mock.calls();
+    assert!(calls.contains(&format!("gatt_connect 0 {} false", le_addr())), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with(&format!("gatt_connect 0 {}", addr()))), "{calls:?}");
+}
+
+struct TestAdvertisement {
+    released: Arc<StdMutex<u32>>,
+}
+
+#[interface(name = "org.bluez.LEAdvertisement1")]
+impl TestAdvertisement {
+    fn release(&self) {
+        *self.released.lock().unwrap() += 1;
+    }
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> String {
+        "peripheral".into()
+    }
+    #[zbus(property, name = "ServiceUUIDs")]
+    fn service_uuids(&self) -> Vec<String> {
+        vec!["180d".into()]
+    }
+    #[zbus(property)]
+    fn local_name(&self) -> String {
+        "shim".into()
+    }
+    #[zbus(property)]
+    fn timeout(&self) -> u16 {
+        1
+    }
+}
+
+#[tokio::test]
+async fn advertisement_register_and_timeout() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let released = Arc::new(StdMutex::new(0));
+    client.object_server().at("/test/adv", TestAdvertisement { released: released.clone() }).await.unwrap();
+    let opts: HashMap<&str, Value> = HashMap::new();
+    let body = (ObjectPath::try_from("/test/adv").unwrap(), opts.clone());
+    let register = || client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.LEAdvertisingManager1"),
+        "RegisterAdvertisement", &body);
+    register().await.unwrap();
+    let calls = mock.calls();
+    assert!(calls.iter().any(|c| c == "start_advertising 0 true [03, 03, 0d, 18, 05, 09, 73, 68, 69, 6d]"), "{calls:?}");
+    let active = get_prop(&client, "/org/bluez/hci0", "org.bluez.LEAdvertisingManager1", "ActiveInstances").await.unwrap();
+    assert_eq!(u8::try_from(&*active).unwrap(), 1);
+    let err = register().await.unwrap_err();
+    assert!(format!("{err:?}").contains("AlreadyExists"), "{err:?}");
+
+    // Timeout: stopped and released.
+    let mut done = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if *released.lock().unwrap() == 1 {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "not released: {:?}", mock.calls());
+    assert!(mock.calls().contains(&"stop_advertising 0 7".to_string()));
+    let active = get_prop(&client, "/org/bluez/hci0", "org.bluez.LEAdvertisingManager1", "ActiveInstances").await.unwrap();
+    assert_eq!(u8::try_from(&*active).unwrap(), 0);
+
+    // Unregister: stopped, no Release.
+    register().await.unwrap();
+    client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.LEAdvertisingManager1"),
+        "UnregisterAdvertisement", &(ObjectPath::try_from("/test/adv").unwrap(),)).await.unwrap();
+    assert_eq!(mock.calls().iter().filter(|c| *c == "stop_advertising 0 7").count(), 2);
+    assert_eq!(*released.lock().unwrap(), 1);
+}
+
+#[derive(Clone, Default)]
+struct AppLog(Arc<StdMutex<Vec<String>>>);
+
+impl AppLog {
+    fn push(&self, s: String) {
+        self.0.lock().unwrap().push(s);
+    }
+    fn get(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct AppService;
+
+#[interface(name = "org.bluez.GattService1")]
+impl AppService {
+    #[zbus(property, name = "UUID")]
+    fn uuid(&self) -> String {
+        "12345678-1234-5678-1234-56789abcdef0".into()
+    }
+    #[zbus(property)]
+    fn primary(&self) -> bool {
+        true
+    }
+}
+
+struct AppChar {
+    log: AppLog,
+    value: Vec<u8>,
+}
+
+#[interface(name = "org.bluez.GattCharacteristic1")]
+impl AppChar {
+    fn read_value(&self, options: HashMap<String, OwnedValue>) -> Vec<u8> {
+        let offset = options.get("offset").and_then(|v| u16::try_from(v).ok()).unwrap_or(0);
+        let device = options.get("device").map(|v| format!("{v:?}")).unwrap_or_default();
+        self.log.push(format!("read {offset} {}", device.contains("dev_C0_11")));
+        self.value.clone()
+    }
+    fn write_value(&mut self, value: Vec<u8>, options: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+        let kind = options.get("type").and_then(|v| String::try_from(v.try_clone().ok()?).ok()).unwrap_or_default();
+        self.log.push(format!("write {value:?} {kind}"));
+        if value.is_empty() {
+            return Err(zbus::fdo::Error::Failed("empty".into()));
+        }
+        self.value = value;
+        Ok(())
+    }
+    fn start_notify(&self) {
+        self.log.push("start_notify".into());
+    }
+    fn stop_notify(&self) {
+        self.log.push("stop_notify".into());
+    }
+    #[zbus(property, name = "UUID")]
+    fn uuid(&self) -> String {
+        "12345678-1234-5678-1234-56789abcdef1".into()
+    }
+    #[zbus(property)]
+    fn service(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from("/app/service0").unwrap()
+    }
+    #[zbus(property)]
+    fn flags(&self) -> Vec<String> {
+        vec!["read".into(), "write".into(), "notify".into()]
+    }
+    #[zbus(property)]
+    fn value(&self) -> Vec<u8> {
+        self.value.clone()
+    }
+}
+
+/// A BlueZ GATT application served through the backend: remote reads and
+/// writes reach the application, CCCD writes start its notifications, and
+/// its Value changes go out to the subscriber.
+#[tokio::test]
+async fn gatt_server_application() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_le_device(&ctx).await;
+    let log = AppLog::default();
+    let os = client.object_server();
+    os.at("/app", zbus::fdo::ObjectManager).await.unwrap();
+    os.at("/app/service0", AppService).await.unwrap();
+    os.at("/app/service0/char0", AppChar { log: log.clone(), value: vec![5, 6] }).await.unwrap();
+    let opts: HashMap<&str, Value> = HashMap::new();
+    client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.GattManager1"), "RegisterApplication",
+        &(ObjectPath::try_from("/app").unwrap(), opts)).await.unwrap();
+    // Mock handles: service 0x28, declaration 0x29, value 0x2a, CCCD 0x2b.
+    assert!(mock.calls().iter().any(|c| c == "server_add_service 0 12345678-1234-5678-1234-56789abcdef0"),
+        "{:?}", mock.calls());
+
+    let req = |id: i32, request: ServerRequest| Event::GattServerRequest { hci: 0, address: le_addr(), request_id: id, request };
+    let wait_for = |what: String| {
+        let mock = mock.clone();
+        async move {
+            for _ in 0..50 {
+                if mock.calls().iter().any(|c| c.starts_with(&what)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{what} not seen: {:?}", mock.calls());
+        }
+    };
+    tree::handle_event(&ctx, req(1, ServerRequest::Read { handle: 0x2a, offset: 0 })).await.unwrap();
+    wait_for(format!("server_respond 0 {} 1 0x0 0 [5, 6]", le_addr())).await;
+    assert!(log.get().contains(&"read 0 true".to_string()), "{:?}", log.get());
+
+    tree::handle_event(&ctx, req(2, ServerRequest::Write {
+        handle: 0x2a, offset: 0, value: vec![7, 8], need_response: true, prepare: false })).await.unwrap();
+    wait_for(format!("server_respond 0 {} 2 0x0 0 []", le_addr())).await;
+    assert!(log.get().contains(&"write [7, 8] request".to_string()), "{:?}", log.get());
+    // An application error becomes an ATT error.
+    tree::handle_event(&ctx, req(3, ServerRequest::Write {
+        handle: 0x2a, offset: 0, value: vec![], need_response: true, prepare: false })).await.unwrap();
+    wait_for(format!("server_respond 0 {} 3 0xe", le_addr())).await;
+
+    // Subscribing starts the application's notifications.
+    tree::handle_event(&ctx, req(4, ServerRequest::Write {
+        handle: 0x2b, offset: 0, value: vec![1, 0], need_response: true, prepare: false })).await.unwrap();
+    wait_for(format!("server_respond 0 {} 4 0x0", le_addr())).await;
+    assert!(log.get().contains(&"start_notify".to_string()), "{:?}", log.get());
+    tree::handle_event(&ctx, req(5, ServerRequest::Read { handle: 0x2b, offset: 0 })).await.unwrap();
+    wait_for(format!("server_respond 0 {} 5 0x0 0 [1, 0]", le_addr())).await;
+
+    // A Value change goes out as notification.
+    let iface = os.interface::<_, AppChar>("/app/service0/char0").await.unwrap();
+    iface.get_mut().await.value = vec![9];
+    iface.get().await.value_changed(iface.signal_emitter()).await.unwrap();
+    wait_for(format!("server_notify 0 {} 0x2a false [9]", le_addr())).await;
+
+    // The subscriber leaves: notifications stop.
+    tree::handle_event(&ctx, Event::GattServerConnection { hci: 0, address: le_addr(), connected: false })
+        .await.unwrap();
+    for _ in 0..50 {
+        if log.get().contains(&"stop_notify".to_string()) { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(log.get().contains(&"stop_notify".to_string()), "{:?}", log.get());
+
+    client.call_method(Some("org.bluez"), "/org/bluez/hci0", Some("org.bluez.GattManager1"), "UnregisterApplication",
+        &(ObjectPath::try_from("/app").unwrap(),)).await.unwrap();
+    assert!(mock.calls().contains(&"server_remove_service 0 0x28".to_string()), "{:?}", mock.calls());
 }

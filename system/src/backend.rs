@@ -52,6 +52,7 @@ pub struct DeviceInfo {
     pub tx_power: Option<i16>,
     pub uuids: Vec<String>,
     pub battery_percentage: Option<u8>,
+    pub device_type: DeviceType,
 }
 
 impl DeviceInfo {
@@ -76,6 +77,93 @@ pub enum PairingRequest {
     DisplayPin { pin: String },
 }
 
+/// What kind of device Floss thinks it is (`BtDeviceType`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceType {
+    #[default]
+    Unknown,
+    Bredr,
+    Le,
+    Dual,
+}
+
+// ---------------------------------------------------------------------------
+// GATT
+
+/// A remote (client side) or local (server side) GATT database entry.
+/// Handles are attribute handles: a service's start handle, a
+/// characteristic's *value* handle (as in Floss/Android), a descriptor's
+/// handle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GattDescriptor {
+    pub uuid: String,
+    pub handle: u16,
+    pub permissions: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GattCharacteristic {
+    pub uuid: String,
+    pub handle: u16,
+    /// GATT characteristic properties (Core Vol 3 Part G 3.3.1.1).
+    pub properties: u8,
+    pub permissions: u32,
+    pub descriptors: Vec<GattDescriptor>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GattService {
+    pub uuid: String,
+    pub handle: u16,
+    pub primary: bool,
+    pub characteristics: Vec<GattCharacteristic>,
+    /// Start handles of included services.
+    pub includes: Vec<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteKind {
+    /// Write Request (with response).
+    Request,
+    /// Write Command (without response).
+    Command,
+    /// Prepare + execute (BlueZ' "reliable").
+    Reliable,
+}
+
+/// Answer of the local GATT server to a remote request (ATT error codes).
+pub type AttStatus = u8;
+
+/// A read or write from a remote GATT client to our GATT server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerRequest {
+    Read { handle: u16, offset: u16 },
+    Write { handle: u16, offset: u16, value: Vec<u8>, need_response: bool, prepare: bool },
+    /// Execute (true) or cancel (false) the prepared writes.
+    Execute { execute: bool },
+}
+
+// ---------------------------------------------------------------------------
+// LE advertising
+
+/// One BlueZ LEAdvertisement1, in the terms Floss' advertising sets need.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Advertisement {
+    pub connectable: bool,
+    /// LE General Discoverable flag; the stack adds the Flags field.
+    pub discoverable: bool,
+    /// Raw advertising data (AD structures without Flags), built by the shim.
+    pub data: Vec<u8>,
+    /// Legacy advertising PDUs (data fits into 31 bytes).
+    pub legacy: bool,
+    /// Advertising interval in 0.625 ms units.
+    pub interval: u32,
+    /// dBm, 127 = no preference.
+    pub tx_power: i8,
+    /// Secondary PHY for extended advertising: 1 = 1M, 2 = 2M, 3 = Coded.
+    pub secondary_phy: u8,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     AdapterAdded(AdapterInfo),
@@ -89,6 +177,26 @@ pub enum Event {
     BondFinished { hci: i32, address: Address, status: u32 },
     /// An outgoing connection failed; `status` is a Floss BtStatus.
     ConnectionFailed { hci: i32, address: Address, status: u32 },
+
+    /// Our GATT client's link to a device came up or went down; `status` is
+    /// a GattStatus (0 = success).
+    GattConnection { hci: i32, address: Address, connected: bool, status: u32 },
+    /// Service discovery finished (also after a Service Changed).
+    GattServices { hci: i32, address: Address, services: Vec<GattService> },
+    /// A notification or indication from a remote characteristic.
+    GattNotification { hci: i32, address: Address, handle: u16, value: Vec<u8> },
+    /// The ATT MTU of the link to a device.
+    GattMtu { hci: i32, address: Address, mtu: u16 },
+
+    /// A remote GATT client talks to our GATT server. Answer with
+    /// [`Backend::server_respond`] using `request_id`.
+    GattServerRequest { hci: i32, address: Address, request_id: i32, request: ServerRequest },
+    /// A remote GATT client connected to or left our server.
+    GattServerConnection { hci: i32, address: Address, connected: bool },
+    GattServerMtu { hci: i32, address: Address, mtu: u16 },
+
+    /// An advertising set ended by itself (timeout) or failed later.
+    AdvertisingStopped { hci: i32, id: i32 },
 }
 
 pub enum PairingReply {
@@ -125,4 +233,36 @@ pub trait Backend: Send + Sync + 'static {
 
     fn reply_pairing(&self, hci: i32, addr: Address, request: &PairingRequest, reply: PairingReply)
         -> BoxFut<'_, ()>;
+
+    // GATT client. Every operation waits for its result from the stack.
+    // The backend serializes operations per device.
+
+    /// Opens our GATT client's LE link to the device (`direct`), or attaches
+    /// to an existing link without keeping it up (`!direct`). The result
+    /// comes as [`Event::GattConnection`], then [`Event::GattServices`].
+    fn gatt_connect(&self, hci: i32, addr: Address, direct: bool) -> BoxFut<'_, ()>;
+    fn gatt_disconnect(&self, hci: i32, addr: Address) -> BoxFut<'_, ()>;
+    fn gatt_read(&self, hci: i32, addr: Address, handle: u16, descriptor: bool) -> BoxFut<'_, Vec<u8>>;
+    fn gatt_write(&self, hci: i32, addr: Address, handle: u16, value: Vec<u8>, kind: WriteKind)
+        -> BoxFut<'_, ()>;
+    fn gatt_write_descriptor(&self, hci: i32, addr: Address, handle: u16, value: Vec<u8>) -> BoxFut<'_, ()>;
+    /// Registers (or drops) notifications for a characteristic value
+    /// handle in the stack; the CCCD write is the caller's.
+    fn gatt_register_notify(&self, hci: i32, addr: Address, handle: u16, enable: bool) -> BoxFut<'_, ()>;
+
+    // GATT server: one per adapter, shared by all BlueZ applications.
+
+    /// Adds a service; returns it with the handles the stack assigned.
+    fn server_add_service(&self, hci: i32, service: GattService) -> BoxFut<'_, GattService>;
+    fn server_remove_service(&self, hci: i32, handle: u16) -> BoxFut<'_, ()>;
+    fn server_respond(&self, hci: i32, addr: Address, request_id: i32, status: AttStatus, offset: u16,
+        value: Vec<u8>) -> BoxFut<'_, ()>;
+    fn server_notify(&self, hci: i32, addr: Address, handle: u16, confirm: bool, value: Vec<u8>)
+        -> BoxFut<'_, ()>;
+
+    // LE advertising
+
+    /// Starts an advertising set; returns its id.
+    fn start_advertising(&self, hci: i32, adv: Advertisement) -> BoxFut<'_, i32>;
+    fn stop_advertising(&self, hci: i32, id: i32) -> BoxFut<'_, ()>;
 }

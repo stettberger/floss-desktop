@@ -1,14 +1,19 @@
 //! floss-desktop-system: owns `org.bluez` on the system bus and serves the BlueZ
-//! API (Adapter1, Device1, AgentManager1, Battery1, ObjectManager) on top
+//! API (Adapter1, Device1, AgentManager1, Battery1, ObjectManager, GATT client
+//! and server, LE advertising) on top
 //! of Floss.
 //!
 //! Environment: `FLOSS_SHIM_BUS=session` uses the session bus (for tests),
 //! `RUST_LOG` controls logging.
 
 mod address;
+mod advertising;
 mod backend;
 mod error;
 mod floss;
+mod floss_gatt;
+mod gatt;
+mod gatt_server;
 mod icon;
 mod tree;
 

@@ -14,6 +14,7 @@ pub enum BluezError {
     NotReady(String),
     NotSupported(String),
     NotAuthorized(String),
+    NotPermitted(String),
     NotAvailable(String),
     NotConnected(String),
     AlreadyConnected(String),

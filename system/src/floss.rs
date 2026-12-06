@@ -8,8 +8,10 @@
 
 use crate::address::Address;
 use crate::backend::{
-    AdapterInfo, AddressType, Backend, BoxFut, DeviceInfo, Event, PairingReply, PairingRequest,
+    AdapterInfo, AddressType, Advertisement, AttStatus, Backend, BoxFut, DeviceInfo, DeviceType, Event,
+    GattService, PairingReply, PairingRequest, WriteKind,
 };
+use crate::floss_gatt::HciGatt;
 use crate::error::{from_bt_status, BluezError, Result};
 use log::{debug, info, warn};
 use std::collections::HashMap;
@@ -105,6 +107,7 @@ pub trait FlossAdapter {
     fn get_remote_appearance(&self, device: DevDict) -> zbus::Result<u16>;
     fn get_remote_connected(&self, device: DevDict) -> zbus::Result<bool>;
     fn get_remote_address_type(&self, device: DevDict) -> zbus::Result<u32>;
+    fn get_remote_type(&self, device: DevDict) -> zbus::Result<u32>;
     #[zbus(name = "GetRemoteRSSI")]
     fn get_remote_rssi(&self, device: DevDict) -> zbus::Result<i16>;
     fn get_remote_uuids(&self, device: DevDict) -> zbus::Result<Vec<Vec<u8>>>;
@@ -270,6 +273,8 @@ pub struct Floss {
     manager: ManagerProxy<'static>,
     adapters: Mutex<HashMap<i32, FlossAdapterProxy<'static>>>,
     batteries: Mutex<HashMap<i32, BatteryManagerProxy<'static>>>,
+    /// GATT client/server and advertising, per adapter (floss_gatt.rs).
+    gatt: Mutex<HashMap<i32, Arc<HciGatt>>>,
 }
 
 const CB_ROOT: &str = "/org/bluez/floss_shim";
@@ -282,11 +287,21 @@ impl Floss {
             manager,
             adapters: Mutex::new(HashMap::new()),
             batteries: Mutex::new(HashMap::new()),
+            gatt: Mutex::new(HashMap::new()),
         }))
     }
 
     async fn adapter(&self, hci: i32) -> Result<FlossAdapterProxy<'static>> {
         self.adapters
+            .lock()
+            .await
+            .get(&hci)
+            .cloned()
+            .ok_or_else(|| BluezError::NotReady(format!("hci{hci} is not powered")))
+    }
+
+    async fn gatt(&self, hci: i32) -> Result<Arc<HciGatt>> {
+        self.gatt
             .lock()
             .await
             .get(&hci)
@@ -364,6 +379,12 @@ impl Floss {
             warn!("battery manager: {e}");
         }
 
+        match HciGatt::new(&self.conn, hci, events.clone()).await {
+            Ok(g) => {
+                self.gatt.lock().await.insert(hci, g);
+            }
+            Err(e) => warn!("hci{hci}: GATT: {e}"),
+        }
         self.adapters.lock().await.insert(hci, adapter.clone());
         self.batteries.lock().await.insert(hci, battery);
         info!("attached to Floss adapter hci{hci}");
@@ -406,6 +427,13 @@ impl Floss {
         d.class = a.get_remote_class(dev()).await.ok().filter(|c| *c != 0 && *c != 0x1F00);
         d.appearance = a.get_remote_appearance(dev()).await.ok().filter(|c| *c != 0);
         d.connected = a.get_remote_connected(dev()).await.unwrap_or(false);
+        // BtDeviceType: Unknown 0, Bredr 1, Ble 2, Dual 3
+        d.device_type = match a.get_remote_type(dev()).await.unwrap_or(0) {
+            1 => DeviceType::Bredr,
+            2 => DeviceType::Le,
+            3 => DeviceType::Dual,
+            _ => DeviceType::Unknown,
+        };
         d.address_type = match a.get_remote_address_type(dev()).await.unwrap_or(0) {
             1 | 3 => AddressType::Random,
             _ => AddressType::Public,
@@ -441,6 +469,9 @@ impl Floss {
             Note::HciEnabled(hci, false) => {
                 let a = self.adapters.lock().await.remove(&hci);
                 self.batteries.lock().await.remove(&hci);
+                if let Some(g) = self.gatt.lock().await.remove(&hci) {
+                    g.detach().await;
+                }
                 let os = self.conn.object_server();
                 for (p, _) in [("adapter", 0), ("connection", 1), ("battery", 2)] {
                     let path = format!("{CB_ROOT}/hci{hci}/{p}");
@@ -663,6 +694,55 @@ impl Backend for Floss {
             };
             check(r.map_err(|e| floss_err(e, "pairing reply"))?, "pairing reply")
         })
+    }
+
+    fn gatt_connect(&self, hci: i32, addr: Address, direct: bool) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.connect(addr, direct).await })
+    }
+
+    fn gatt_disconnect(&self, hci: i32, addr: Address) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.disconnect(addr).await })
+    }
+
+    fn gatt_read(&self, hci: i32, addr: Address, handle: u16, descriptor: bool) -> BoxFut<'_, Vec<u8>> {
+        Box::pin(async move { self.gatt(hci).await?.read(addr, handle, descriptor).await })
+    }
+
+    fn gatt_write(&self, hci: i32, addr: Address, handle: u16, value: Vec<u8>, kind: WriteKind) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.write(addr, handle, value, kind).await })
+    }
+
+    fn gatt_write_descriptor(&self, hci: i32, addr: Address, handle: u16, value: Vec<u8>) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.write_descriptor(addr, handle, value).await })
+    }
+
+    fn gatt_register_notify(&self, hci: i32, addr: Address, handle: u16, enable: bool) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.register_notify(addr, handle, enable).await })
+    }
+
+    fn server_add_service(&self, hci: i32, service: GattService) -> BoxFut<'_, GattService> {
+        Box::pin(async move { self.gatt(hci).await?.add_service(service).await })
+    }
+
+    fn server_remove_service(&self, hci: i32, handle: u16) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.remove_service(handle).await })
+    }
+
+    fn server_respond(&self, hci: i32, addr: Address, request_id: i32, status: AttStatus, offset: u16, value: Vec<u8>)
+        -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.respond(addr, request_id, status, offset, value).await })
+    }
+
+    fn server_notify(&self, hci: i32, addr: Address, handle: u16, confirm: bool, value: Vec<u8>) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.notify(addr, handle, confirm, value).await })
+    }
+
+    fn start_advertising(&self, hci: i32, adv: Advertisement) -> BoxFut<'_, i32> {
+        Box::pin(async move { self.gatt(hci).await?.start_advertising(adv).await })
+    }
+
+    fn stop_advertising(&self, hci: i32, id: i32) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.gatt(hci).await?.stop_advertising(id).await })
     }
 }
 
