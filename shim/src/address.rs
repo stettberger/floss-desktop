@@ -20,7 +20,7 @@ impl FromStr for Address {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let err = || InvalidAddress(s.to_string());
         let mut out = [0u8; 6];
-        let mut parts = s.split(|c| c == ':' || c == '_');
+        let mut parts = s.split([':', '_']);
         for byte in out.iter_mut() {
             let p = parts.next().ok_or_else(err)?;
             if p.len() != 2 {

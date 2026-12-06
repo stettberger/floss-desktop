@@ -687,7 +687,9 @@ impl OrderedObjectManager {
             let st = self.ctx.state.lock().await;
             (st.adapters.keys().copied().collect(), st.devices.keys().copied().collect())
         };
-        let mut objects: Vec<(String, Vec<Option<(String, Props)>>)> = vec![(
+        // Per path its interfaces, None where one is missing.
+        type Interfaces = Vec<Option<(String, Props)>>;
+        let mut objects: Vec<(String, Interfaces)> = vec![(
             "/org/bluez".into(),
             vec![props_of::<AgentManager>(os, conn, "/org/bluez").await],
         )];

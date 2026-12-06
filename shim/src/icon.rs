@@ -14,7 +14,7 @@ pub fn from_class(class: u32) -> &'static str {
         0x04 => match minor {
             0x01 | 0x02 => "audio-headset",
             0x06 => "audio-headphones",
-            0x0b | 0x0c | 0x0d => "camera-video",
+            0x0b..=0x0d => "camera-video",
             _ => "audio-card",
         },
         0x05 => match (minor & 0x30) >> 4 {

@@ -5,8 +5,9 @@ Android und ChromeOS. Gebaut wird alles mit Nix. Ein Shim in Rust stellt die
 BlueZ-D-Bus-API (`org.bluez`) bereit, sodass GNOME, KDE, blueman,
 `bluetoothctl` und UPower unverändert weiterlaufen.
 
-Den genauen Stand mit Befunden enthält [STATUS.md](STATUS.md), Plan und
-Checkliste stehen in [PLAN.md](PLAN.md).
+Den genauen Stand enthält [STATUS.md](STATUS.md), alle Befunde der Reihe
+nach [docs/journal.md](docs/journal.md), Plan und Checkliste
+[PLAN.md](PLAN.md).
 
 ## Warum Floss?
 
@@ -46,7 +47,7 @@ Checkliste stehen in [PLAN.md](PLAN.md).
   sprechen, laufen deshalb noch nicht.
 - **Für ChromeOS gebaut.** Upstart, powerd und Feature-Flags von ChromeOS
   muss man auf dem Desktop umgehen oder ersetzen. Wo, steht in
-  [STATUS.md](STATUS.md).
+  [docs/journal.md](docs/journal.md).
 
 ## Stand
 
@@ -72,10 +73,8 @@ Checkliste stehen in [PLAN.md](PLAN.md).
   inkrementelles Bauen
 - [`audio/`](audio/): `floss-pipewire`, Kopfhörer als PipeWire-Ausgänge
   und ihre Mikrofone als Eingänge (Rust, zbus, pipewire-rs)
-- [`tools/a2dp-probe`](tools/a2dp-probe): spielt einen Testton über Floss'
-  PCM-Socket, ohne PipeWire
 - [`docs/`](docs/): Floss' D-Bus-API und Audio-Pfad, aus dem Quelltext
-  gelesen
+  gelesen; das Protokoll aller Befunde
 - `upstream/`: Floss-Quellen zum Nachlesen (nicht eingecheckt)
 
 ## Benutzen
@@ -135,6 +134,9 @@ stehen im Kopf von [scripts/gate1.sh](scripts/gate1.sh).
 
 ```bash
 cd shim && cargo test
+```
+```bash
+cd audio && cargo test
 ```
 ```bash
 scripts/vm-test.sh module

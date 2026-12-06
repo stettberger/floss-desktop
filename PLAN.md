@@ -41,15 +41,17 @@ Plan: **Shim für die Steuerebene + PipeWire-Plugin für Audio + Paketierung.**
 ## 1. Basis: Stack zum Laufen bringen
 
 ### Kernel und Controller
-- [ ] HCI User Channel: Floss öffnet den Controller exklusiv über
+- [x] HCI User Channel: Floss öffnet den Controller exklusiv über
       `HCI_CHANNEL_USER`. `bluetoothd` muss gestoppt sein, der Adapter darf
       nicht vom Kernel hochgefahren sein.
 - [ ] Kernel-Mgmt-Tools (`btmgmt`, `hciconfig`) greifen dann nicht mehr;
       `btmon` sollte über den Monitor-Channel weiter mitlesen *(prüfen)*.
-- [ ] SCO/Wideband Speech über den User Channel testen. ChromeOS hat dafür
+- [x] SCO/Wideband Speech über den User Channel testen. ChromeOS hat dafür
       btusb-Anpassungen *(prüfen, ob Mainline)*.
-- [ ] Firmware-Laden bleibt im Kernel (btintel, btrtl, btmtk): Controller muss
+      → Mainline-btusb schaltet die Alt-Einstellung nicht; Patch mit HCI-Drv-Paketen (Kernel ≥ 6.16), mSBC geht.
+- [x] Firmware-Laden bleibt im Kernel (btintel, btrtl, btmtk): Controller muss
       vor Floss-Start initialisiert sein.
+      → geht mit btmtk.
 - [ ] Controller-Quirks: Sysprops-Overrides aus
       `/var/lib/bluetooth/sysprops.conf.d/`; Override-Liste von ChromeOS Flex
       übernehmen.
@@ -59,25 +61,28 @@ Plan: **Shim für die Steuerebene + PipeWire-Plugin für Audio + Paketierung.**
 ### Build und Paketierung
 - [x] Auf Release-Stand pinnen: Einen Branch `android-latest-release` gibt es
       upstream nicht; gepinnt ist das Tag `android-17.0.0_r2`.
-- [ ] Fehlende Abhängigkeiten: libchrome, modp_b64, platform2/common-mk,
+- [x] Fehlende Abhängigkeiten: libchrome, modp_b64, platform2/common-mk,
       proto_logging, vendored Rust-Crates.
-- [ ] Googles `build/dpkg/floss` als Vorlage für Units und Dateilayout.
-- [ ] Nix: Derivation für GN/Ninja/Cargo-Build plus NixOS-Modul, das
+      → alle in Nix gebaut, eigenes Cargo.lock.
+- [x] Googles `build/dpkg/floss` als Vorlage für Units und Dateilayout.
+- [x] Nix: Derivation für GN/Ninja/Cargo-Build plus NixOS-Modul, das
       `hardware.bluetooth` ausschließt.
 
 ### Systemintegration
-- [ ] systemd: `btmanagerd.service` (Type=dbus), `btadapterd@.service` pro HCI;
+- [x] systemd: `btmanagerd.service` (Type=dbus), `btadapterd@.service` pro HCI;
       `Conflicts=bluetooth.service`.
-- [ ] D-Bus-Policy für `org.chromium.bluetooth.*`: welche Nutzer/Gruppen
+- [x] D-Bus-Policy für `org.chromium.bluetooth.*`: welche Nutzer/Gruppen
       Adapter und Pairing steuern dürfen.
-- [ ] Umschalter: btmanagerd liest `/var/lib/bluetooth/bluetooth-daemon.current`
+- [x] Umschalter: btmanagerd liest `/var/lib/bluetooth/bluetooth-daemon.current`
+      → im Modul und in gate1.sh.
       (`floss` oder `bluez`, fehlt die Datei: floss). `SetFlossEnabled` startet
       und stoppt bluetoothd per `initctl` (Upstart) – unter systemd wirkungslos,
       der Wechsel muss über systemd/NixOS laufen.
 - [ ] Suspend: btmanagerd koppelt sich an ChromeOS-powerd
       (`powerd_suspend_manager.rs`). Auf dem Desktop braucht es stattdessen
       logind-Inhibitor-Locks.
-- [ ] Pairings migrieren: BlueZ `/var/lib/bluetooth/<Adapter>/<Gerät>/info` ↔
+- [x] Pairings migrieren: BlueZ `/var/lib/bluetooth/<Adapter>/<Gerät>/info` ↔
+      → BlueZ → Floss über btmanagerd (mit Fix für mehrere Adapter-Verzeichnisse); zurück nicht.
       Floss `bt_config.conf`. Migrationscode in btmanagerd *(prüfen: beide
       Richtungen? auf Linux gebaut?)*.
 
@@ -103,18 +108,20 @@ Floss-Interface-Namen *(prüfen)*.
 | Media1, MediaEndpoint1, MediaTransport1 | BluetoothMedia | nicht shimbar | siehe Audio |
 
 ### Querschnitt
-- [ ] Rust + zbus; D-Bus-Proxies aus `btclient` wiederverwenden.
-- [ ] Pfade: `/org/bluez/hciN` ↔ Floss-HCI-Index, Geräte als
+- [x] Rust + zbus; D-Bus-Proxies aus `btclient` wiederverwenden.
+      → Rust + zbus, Proxies selbst geschrieben.
+- [x] Pfade: `/org/bluez/hciN` ↔ Floss-HCI-Index, Geräte als
       `/org/bluez/hciN/dev_XX_XX_…`.
-- [ ] Fehler: Floss-Statuscodes → `org.bluez.Error.*`.
-- [ ] Zustandsmaschine pro Gerät (Callbacks können vor der Methodenantwort
+- [x] Fehler: Floss-Statuscodes → `org.bluez.Error.*`.
+- [x] Zustandsmaschine pro Gerät (Callbacks können vor der Methodenantwort
       kommen).
 - [ ] Tests gegen echte Clients: BlueZ `test/`-Skripte, bluetoothctl,
       gnome-bluetooth, bluez-qt.
 
 ## 3. Audio: PipeWire-Backend für Floss
 
-SPA-Plugin `floss` neben `bluez5`.
+Ursprünglich als SPA-Plugin `floss` neben `bluez5` gedacht; umgesetzt als
+PipeWire-Client in Rust ([audio/](audio/)).
 
 | Aufgabe | BlueZ + PipeWire | Floss (ChromeOS/CRAS) |
 |---|---|---|
@@ -126,19 +133,24 @@ SPA-Plugin `floss` neben `bluez5`.
 | SCO-Audio | PipeWire liest/schreibt SCO-Socket | PCM-Socket von Floss *(prüfen)* |
 
 ### A2DP und AVRCP
-- [ ] SPA-Plugin: Geräte über BluetoothMedia entdecken, Node pro Gerät, PCM in
+- [x] SPA-Plugin: Geräte über BluetoothMedia entdecken, Node pro Gerät, PCM in
       Floss-Socket.
-- [ ] Codec-Umfang im Linux-Build (AAC/LDAC Lizenzen, aptX vermutlich nicht)
+      → als PipeWire-Client in Rust (`floss-pipewire`), kein SPA-Plugin.
+- [x] Codec-Umfang im Linux-Build (AAC/LDAC Lizenzen, aptX vermutlich nicht)
       *(prüfen)*.
+      → SBC und AAC (MMC + FFmpeg); aptX, LDAC, Opus nur Stubs.
 - [ ] Codec-Wahl in der UI über Floss-API.
 - [ ] A2DP-Sink-Rolle testen *(prüfen)*.
-- [ ] Absolute Lautstärke (AVRCP) ↔ PipeWire-Lautstärke.
-- [ ] Latenz/Delay-Reporting an PipeWire.
+- [x] Absolute Lautstärke (AVRCP) ↔ PipeWire-Lautstärke.
+- [x] Latenz/Delay-Reporting an PipeWire.
+      → ProcessLatency mit geregeltem Puffer; Delay Report, wenn der Kopfhörer einen schickt.
 
 ### HFP und Headset-Mikrofon
-- [ ] PipeWires natives HFP-Backend abschalten.
-- [ ] SCO-PCM-Pfad, mSBC und LC3-SWB testen.
-- [ ] Profilwechsel A2DP ↔ HFP beim Öffnen des Mikrofons.
+- [x] PipeWires natives HFP-Backend abschalten.
+      → entfällt: ohne BlueZ hat bluez5 nichts zu tun.
+- [x] SCO-PCM-Pfad, mSBC und LC3-SWB testen.
+      → CVSD und mSBC gehen; LC3-SWB ungetestet (kein Headset).
+- [x] Profilwechsel A2DP ↔ HFP beim Öffnen des Mikrofons.
 
 ### LE Audio
 - [ ] Stand LC3/Auracast im Linux-Build prüfen.
@@ -156,6 +168,8 @@ SPA-Plugin `floss` neben `bluez5`.
 
 ## 5. Offene Fragen
 - [ ] PAN/Tethering in Floss auf Linux?
-- [ ] Welche Codecs liefert der Linux-Build tatsächlich?
-- [ ] Braucht SCO über den User Channel Nicht-Mainline-Kernel-Patches?
+- [x] Welche Codecs liefert der Linux-Build tatsächlich?
+      → SBC, mit Flag AAC.
+- [x] Braucht SCO über den User Channel Nicht-Mainline-Kernel-Patches?
+      → Nein, ab Kernel 6.16 reichen HCI-Drv-Pakete (Floss-Patch).
 - [ ] Wie stabil ist die Floss-D-Bus-API zwischen Releases (intern für Chrome)?
