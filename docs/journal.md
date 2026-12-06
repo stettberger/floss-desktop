@@ -146,3 +146,38 @@ Found:
 ## Renamed (2026-12-06)
 
 The two parts are now named after what they are: floss-bluez-shim became **floss-desktop-system** (`system/`), floss-pipewire, which by now also does file transfer, became **floss-desktop-user** (`user/`). Module options `services.floss.desktopSystem` and `services.floss.desktopUser`; the old `bluezShim` and `audio` options still work as aliases. scripts/gate1.sh became **scripts/try-floss.sh**; it moves `/var/lib/floss-gate1` to `/var/lib/try-floss` and removes the old unit and policy files on the next `up`/`update`/`down`. The remembered volumes move from `~/.local/state/floss-pipewire` on first start. Entries above keep the old names.
+
+## GATT and advertising in the shim (2026-12-06)
+
+- **Client:** Floss' GATT API is client-id based. The shim registers one
+  client per adapter and keeps BlueZ' path layout (`serviceXXXX/charYYYY/
+  descZZZZ`, characteristic named by its declaration handle = value handle
+  − 1); the differential test shows the same paths as bluetoothd.
+- **Service handles are 0.** BTA fills `attribute_handle` only for
+  characteristics, descriptors and include declarations, and Floss' `from_db`
+  passes that on for services. The shim derives the service handle from the
+  first declaration inside it (no Floss patch needed).
+- **Connect race:** Floss reports the GATT connection before the ACL
+  (`DeviceChanged`). bleak checks `Connected` right after `Device1.Connect`
+  returns and gave up; Connect now waits up to 5 s for the ACL, as
+  bluetoothd only answers once `Connected` is true.
+- Floss once closed our client right after opening it while the link stayed
+  up (`OnClientConnectionState(false)`, status 0, no stack log). The shim
+  attaches again opportunistically if the LE link is still there.
+- **bluetoothctl 5.87 crashes** (NULL `strcasecmp` in `find_ctrl`) when
+  `LEAdvertisingManager1` comes before `Adapter1` in `GetManagedObjects`.
+  The shim now sorts interfaces per object.
+- `RegisterForNotification` in Floss only registers locally; the shim writes
+  the CCCD itself. bleak 3 uses StartNotify, so AcquireNotify/AcquireWrite
+  are left out for now.
+- **Server and advertising:** `GattManager1.RegisterApplication` reads the
+  app's objects, adds one Floss service per GattService1 (a CCCD is added
+  for notify/indicate characteristics) and forwards reads, writes and CCCD
+  changes to the app; `Value` changes become notifications.
+  `LEAdvertisingManager1` builds the raw AD itself and starts one Floss
+  advertising set per advertisement (legacy when it fits 31 bytes).
+- VM test `gatt`: bleak and bluetoothctl against a Bumble peripheral; a
+  dbus-fast server app with advertisement against a Bumble central.
+- The `differential` test sometimes fails on `Adapter1.Alias` right after
+  power-on (Floss' "Floss" before the shim's alias); it does so on
+  `35557f0` too.

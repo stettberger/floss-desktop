@@ -64,9 +64,9 @@ but have not been tried yet.
 
 - One adapter at a time (every `btadapterd` wants the same bus name).
 - A2DP codecs are SBC and AAC; LDAC and aptX are only stubs in Floss.
-- The shim covers adapters, devices, pairing, discovery and battery levels,
-  not yet GATT, advertising or BlueZ' profile API. Programs that talk GATT to
-  BLE devices themselves do not work yet.
+- The shim covers adapters, devices, pairing, discovery, battery levels,
+  GATT (client and server) and LE advertising, not yet BlueZ' profile API
+  or AcquireWrite/AcquireNotify.
 - No tethering, no phone audio on the laptop (A2DP sink, hands-free), no
   phonebook or messages.
 
@@ -153,6 +153,9 @@ scripts/vm-test.sh differential
 ```bash
 scripts/vm-test.sh audio
 ```
+```bash
+scripts/vm-test.sh gatt
+```
 
 The VM tests emulate the controller and the remote devices with
 [Bumble](https://github.com/google/bumble) on `/dev/vhci`:
@@ -165,6 +168,10 @@ The VM tests emulate the controller and the remote devices with
 - `audio`: an emulated headset is paired over BR/EDR. A PipeWire stream has
   to arrive as AAC, volume has to work both ways. Then a recording from its
   microphone starts a call, and sound has to flow both ways over SCO.
+- `gatt`: an emulated LE peripheral is read, written and notified through
+  `org.bluez` with bleak and `bluetoothctl`; a GATT server application and
+  an advertisement registered over `org.bluez` are found and used by a
+  second emulated device.
 
 The script builds only the test driver and runs the VM as your user through
 `/dev/kvm`, so `nixos-test` is not needed in nix.conf's `system-features`.
@@ -191,7 +198,6 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
   `floss-desktop-user` become one `floss-desktop`, with a system role
   (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
-- GATT and advertising in the shim, for BLE apps.
 - Phone audio on the laptop and tethering, if Floss' Linux build allows.
 
 ## License

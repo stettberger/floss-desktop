@@ -129,6 +129,54 @@ pub fn service_from_floss(d: &Dict) -> GattService {
     }
 }
 
+/// A remote database from OnSearchComplete. Floss reports every service
+/// with instance_id 0 (BTA fills attribute_handle only for characteristics,
+/// descriptors and include declarations), so the service handle is derived:
+/// one before its first include or characteristic declaration, else just
+/// after the previous service. Includes are then resolved by UUID.
+pub fn remote_services(list: &[Dict]) -> Vec<GattService> {
+    let mut out: Vec<GattService> = vec![];
+    let mut include_uuids = vec![];
+    let mut last = 0u16;
+    for d in list {
+        let mut s = service_from_floss(d);
+        if s.handle == 0 {
+            let first = s
+                .includes
+                .iter()
+                .copied()
+                .chain(s.characteristics.iter().map(|c| c.handle.saturating_sub(1)))
+                .filter(|h| *h > 0)
+                .min();
+            s.handle = match first {
+                Some(h) => h.saturating_sub(1).max(1),
+                None => last + 1,
+            };
+        }
+        last = s
+            .characteristics
+            .iter()
+            .flat_map(|c| std::iter::once(c.handle).chain(c.descriptors.iter().map(|x| x.handle)))
+            .chain(s.includes.iter().copied())
+            .chain(std::iter::once(s.handle))
+            .max()
+            .unwrap_or(s.handle)
+            .max(last);
+        include_uuids.push(
+            get_dicts(d, "included_services").iter().map(|i| uuid_string(&get_bytes(i, "uuid"))).collect::<Vec<_>>(),
+        );
+        out.push(s);
+    }
+    let by_uuid: Vec<(String, u16)> = out.iter().map(|s| (s.uuid.clone(), s.handle)).collect();
+    for (s, uuids) in out.iter_mut().zip(include_uuids) {
+        s.includes = uuids
+            .iter()
+            .filter_map(|u| by_uuid.iter().find(|(x, h)| x == u && *h != s.handle).map(|(_, h)| *h))
+            .collect();
+    }
+    out
+}
+
 /// Ours into a Floss BluetoothGattService, for AddService.
 pub fn service_to_floss(s: &GattService) -> HashMap<&'static str, Value<'static>> {
     let descs = |c: &GattCharacteristic| -> Vec<HashMap<String, Value<'static>>> {
@@ -283,7 +331,8 @@ impl ClientCallback {
         if status != 0 {
             warn!("{address}: service discovery failed ({status:#x})");
         }
-        let services = services.iter().map(service_from_floss).collect();
+        log::trace!("{address}: search complete: {services:?}");
+        let services = remote_services(&services);
         self.0.event(Event::GattServices { hci: self.0.hci, address, services });
     }
 
@@ -930,5 +979,43 @@ mod tests {
         let v = Value::from(out.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<HashMap<String, Value>>());
         let d: Dict = HashMap::<String, OwnedValue>::try_from(OwnedValue::try_from(v).unwrap()).unwrap();
         assert_eq!(service_from_floss(&d), s);
+    }
+
+    /// Floss leaves service instance_ids at 0; they are derived from the
+    /// contents, also after a trip over the wire.
+    #[test]
+    fn remote_service_handles() {
+        let ch = |h: u16, descs: Vec<u16>| GattCharacteristic {
+            uuid: "00002a05-0000-1000-8000-00805f9b34fb".into(),
+            handle: h,
+            properties: 0x20,
+            permissions: 0,
+            descriptors: descs
+                .into_iter()
+                .map(|d| GattDescriptor { uuid: crate::gatt::CCCD_UUID.into(), handle: d, permissions: 0 })
+                .collect(),
+        };
+        let svc = |uuid: &str, chars| GattService {
+            uuid: uuid.into(),
+            handle: 0,
+            primary: true,
+            characteristics: chars,
+            includes: vec![],
+        };
+        let list = [
+            svc("00001800-0000-1000-8000-00805f9b34fb", vec![ch(3, vec![]), ch(5, vec![])]),
+            svc("00001801-0000-1000-8000-00805f9b34fb", vec![ch(8, vec![9])]),
+            svc("0000180f-0000-1000-8000-00805f9b34fb", vec![]),
+        ];
+        let wire: Vec<HashMap<String, Value>> = list
+            .iter()
+            .map(|s| service_to_floss(s).into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+            .collect();
+        let ctxt = zbus::zvariant::serialized::Context::new_dbus(zbus::zvariant::LE, 0);
+        let bytes = zbus::zvariant::to_bytes(ctxt, &wire).unwrap();
+        let (dicts, _): (Vec<Dict>, _) = bytes.deserialize().unwrap();
+        let out = remote_services(&dicts);
+        assert_eq!(out.iter().map(|s| s.handle).collect::<Vec<_>>(), vec![1, 6, 10]);
+        assert_eq!(out[1].characteristics[0].descriptors[0].handle, 9);
     }
 }

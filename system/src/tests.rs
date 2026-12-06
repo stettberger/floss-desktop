@@ -772,7 +772,15 @@ async fn gatt_client_read_write_notify() {
     assert!(!connect.is_finished());
     tree::handle_event(&ctx, Event::GattConnection { hci: 0, address: le_addr(), connected: true, status: 0 })
         .await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), connect).await.unwrap().unwrap().unwrap();
+    // Connect answers only once Floss reports the ACL too (Connected).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!connect.is_finished());
+    let mut d = ctx.state.lock().await.devices[&(0, le_addr())].clone();
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), connect).await.unwrap().unwrap().unwrap();
+    let connected = get_prop(&client, LE_DEV, "org.bluez.Device1", "Connected").await.unwrap();
+    assert!(bool::try_from(&*connected).unwrap());
     let resolved = get_prop(&client, LE_DEV, "org.bluez.Device1", "ServicesResolved").await.unwrap();
     assert!(!bool::try_from(&*resolved).unwrap());
 

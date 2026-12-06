@@ -31,6 +31,8 @@ use zbus::{interface, Connection};
 
 pub const CCCD_UUID: &str = "00002902-0000-1000-8000-00805f9b34fb";
 const GATT_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long Device1.Connect waits for Floss to report the ACL after GATT.
+const ACL_WAIT: Duration = Duration::from_secs(5);
 
 /// Characteristic properties (Core Vol 3 Part G 3.3.1.1).
 pub mod prop {
@@ -67,6 +69,8 @@ pub struct RemoteDb {
     pub resolved: bool,
     /// Our client's link is up.
     pub connected: bool,
+    /// We asked Floss to close our client (Device1.Disconnect).
+    pub closing: bool,
     /// We opened the link (Device1.Connect), so Disconnect must close it.
     pub direct: bool,
     pub mtu: u16,
@@ -127,13 +131,13 @@ pub fn is_le(device_type: DeviceType, class: Option<u32>) -> bool {
     }
 }
 
-/// ServicesResolved: our GATT discovery is done, or (for devices without
-/// GATT client) the link is up.
-pub async fn services_resolved(ctx: &Ctx, hci: i32, addr: Address, connected: bool) -> bool {
+/// ServicesResolved: our GATT discovery is done, or (BR/EDR, where Floss
+/// resolves services itself) the link is up.
+pub async fn services_resolved(ctx: &Ctx, hci: i32, addr: Address, connected: bool, le: bool) -> bool {
     let st = ctx.state.lock().await;
     match st.gatt.remote.get(&(hci, addr)) {
         Some(db) => db.resolved,
-        None => connected,
+        None => connected && !le,
     }
 }
 
@@ -159,7 +163,19 @@ pub async fn connect(ctx: &Ctx, hci: i32, addr: Address) -> Result<()> {
         return Err(e);
     }
     match tokio::time::timeout(GATT_CONNECT_TIMEOUT, rx).await {
-        Ok(Ok(0)) => Ok(()),
+        Ok(Ok(0)) => {
+            // bluetoothd answers once Connected is true; clients (bleak)
+            // check it right after. Floss reports the ACL a little later
+            // than the GATT connection.
+            let until = tokio::time::Instant::now() + ACL_WAIT;
+            while tokio::time::Instant::now() < until {
+                if ctx.state.lock().await.devices.get(&(hci, addr)).is_some_and(|d| d.connected) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
         Ok(Ok(s)) => Err(BluezError::Failed(format!("le-connection-abort-by-local (GATT status {s:#x})"))),
         Ok(Err(_)) | Err(_) => {
             ctx.state.lock().await.gatt.pending.remove(&(hci, addr));
@@ -173,6 +189,9 @@ pub async fn connect(ctx: &Ctx, hci: i32, addr: Address) -> Result<()> {
 pub async fn disconnect(ctx: &Ctx, hci: i32, addr: Address) -> bool {
     let ours = ctx.state.lock().await.gatt.remote.get(&(hci, addr)).is_some_and(|d| d.connected || d.direct);
     if ours {
+        if let Some(db) = ctx.state.lock().await.gatt.remote.get_mut(&(hci, addr)) {
+            db.closing = true;
+        }
         if let Err(e) = ctx.backend.gatt_disconnect(hci, addr).await {
             debug!("{addr}: GATT disconnect: {e:?}");
         }
@@ -248,7 +267,21 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
                 let _ = tx.send(if connected { status } else { status.max(1) });
             }
             if !connected {
+                let closing = ctx.state.lock().await.gatt.remote.get(&(hci, address)).is_some_and(|d| d.closing);
                 drop_device(ctx, hci, address).await;
+                // Floss sometimes closes our client right after it opened
+                // while the link stays up; attach again then.
+                let le_up = ctx
+                    .state
+                    .lock()
+                    .await
+                    .devices
+                    .get(&(hci, address))
+                    .is_some_and(|d| d.connected && is_le(d.device_type, d.class));
+                if le_up && !closing {
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move { link_changed(&ctx, hci, address, true, true).await });
+                }
             }
         }
         Event::GattServices { hci, address, services } => export_services(ctx, hci, address, services).await?,
@@ -592,14 +625,19 @@ impl CharacteristicObj {
         st.gatt.remote.get(&(self.hci, self.addr)).and_then(|d| d.values.get(&self.handle).cloned()).unwrap_or_default()
     }
 
+    /// Only on characteristics that notify or indicate, as in bluetoothd.
     #[zbus(property)]
-    async fn notifying(&self) -> bool {
+    async fn notifying(&self) -> zbus::fdo::Result<bool> {
+        if self.properties().await & (prop::NOTIFY | prop::INDICATE) == 0 {
+            return Err(crate::tree::unknown("Notifying"));
+        }
         let st = self.ctx.state.lock().await;
-        st.gatt
+        Ok(st
+            .gatt
             .remote
             .get(&(self.hci, self.addr))
             .and_then(|d| d.notify.get(&self.handle))
-            .is_some_and(|c| !c.is_empty())
+            .is_some_and(|c| !c.is_empty()))
     }
 
     #[zbus(property)]
@@ -683,10 +721,7 @@ impl DescriptorObj {
         st.gatt.remote.get(&(self.hci, self.addr)).and_then(|d| d.values.get(&self.handle).cloned()).unwrap_or_default()
     }
 
-    #[zbus(property)]
-    async fn flags(&self) -> Vec<String> {
-        vec!["read".into(), "write".into()]
-    }
+    // No Flags: bluetoothd has none on remote descriptors.
 
     #[zbus(property)]
     async fn handle(&self) -> u16 {

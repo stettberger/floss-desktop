@@ -630,8 +630,9 @@ impl Device {
     /// itself before reporting a connection.
     #[zbus(property)]
     async fn services_resolved(&self) -> bool {
-        let connected = self.info().await.connected;
-        crate::gatt::services_resolved(&self.ctx, self.hci, self.addr, connected).await
+        let info = self.info().await;
+        let le = crate::gatt::is_le(info.device_type, info.class);
+        crate::gatt::services_resolved(&self.ctx, self.hci, self.addr, info.connected, le).await
     }
 
     /// Absent unless the device was seen recently, as in bluetoothd.
@@ -718,7 +719,9 @@ impl OrderedObjectManager {
         &self,
         #[zbus(object_server)] os: &ObjectServer,
         #[zbus(connection)] conn: &Connection,
-    ) -> BTreeMap<SortedPath, HashMap<String, Props>> {
+    ) -> BTreeMap<SortedPath, BTreeMap<String, Props>> {
+        // Interfaces sorted, so Adapter1 comes before LEAdvertisingManager1
+        // as in bluetoothd: bluetoothctl crashes on the other order.
         // Collect keys first: the property getters lock the state themselves.
         let (adapters, devices): (Vec<i32>, Vec<(i32, Address)>) = {
             let st = self.ctx.state.lock().await;
@@ -756,7 +759,7 @@ impl OrderedObjectManager {
         objects
             .into_iter()
             .filter_map(|(path, ifaces)| {
-                let ifaces: HashMap<_, _> = ifaces.into_iter().flatten().collect();
+                let ifaces: BTreeMap<_, _> = ifaces.into_iter().flatten().collect();
                 (!ifaces.is_empty()).then_some((SortedPath(path), ifaces))
             })
             .collect()
