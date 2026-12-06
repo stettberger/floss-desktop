@@ -113,7 +113,6 @@ directions).
     delivered. A headset connecting while the phone holds the A2DP sink
     no longer crashes btadapterd, and both stay connected, one A2DP link
     per side (`floss-a2dp-coexist.patch`). Echo
-    Echo
     cancellation (WebRTC) is only checked for routing in the VM, not for
     how well it cancels on real speakers. Only one SCO
     link at a time: a phone call and a headset call (`.sco_data`) at once
