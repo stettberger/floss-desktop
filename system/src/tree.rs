@@ -59,6 +59,8 @@ pub struct State {
     /// Callers of Network1.Connect/Disconnect waiting for the outcome.
     /// Every state change goes to each until it drops its receiver.
     pending_pan: HashMap<Address, Vec<tokio::sync::mpsc::UnboundedSender<PanState>>>,
+    /// Profiles registered through ProfileManager1.
+    pub profiles: crate::profile::ProfileState,
 }
 
 /// Floss does not always report the end of a failed pairing (seen: timeout
@@ -520,15 +522,22 @@ impl Device {
         }
     }
 
-    /// Floss can only connect all enabled profiles at once.
-    async fn connect_profile(&self, _uuid: String) -> Result<()> {
+    /// A profile registered through ProfileManager1 connects on its own;
+    /// otherwise Floss can only connect all enabled profiles at once.
+    async fn connect_profile(&self, uuid: String) -> Result<()> {
         if self.needs_pairing().await {
             self.pair_and_wait().await?;
+        }
+        if let Some(r) = crate::profile::connect(&self.ctx, self.hci, self.addr, &uuid).await {
+            return r;
         }
         connect_and_wait(&self.ctx, self.hci, self.addr).await
     }
 
-    async fn disconnect_profile(&self, _uuid: String) -> Result<()> {
+    async fn disconnect_profile(&self, uuid: String) -> Result<()> {
+        if let Some(r) = crate::profile::disconnect(&self.ctx, self.hci, self.addr, &uuid).await {
+            return r;
+        }
         Err(BluezError::NotSupported("Floss has no per-profile disconnect".into()))
     }
 
@@ -872,7 +881,10 @@ impl OrderedObjectManager {
         type Interfaces = Vec<Option<(String, Props)>>;
         let mut objects: Vec<(String, Interfaces)> = vec![(
             "/org/bluez".into(),
-            vec![props_of::<AgentManager>(os, conn, "/org/bluez").await],
+            vec![
+                props_of::<AgentManager>(os, conn, "/org/bluez").await,
+                props_of::<crate::profile::ProfileManager>(os, conn, "/org/bluez").await,
+            ],
         )];
         for hci in adapters {
             let path = adapter_path(hci);
@@ -912,6 +924,7 @@ pub async fn export_root(ctx: &Ctx) -> zbus::Result<()> {
     let os = ctx.conn.object_server();
     os.at("/", OrderedObjectManager { ctx: ctx.clone() }).await?;
     os.at("/org/bluez", AgentManager { ctx: ctx.clone() }).await?;
+    os.at("/org/bluez", crate::profile::ProfileManager { ctx: ctx.clone() }).await?;
 
     // Agents and discovery sessions end with their D-Bus client.
     let dbus = zbus::fdo::DBusProxy::new(&ctx.conn).await?;
@@ -968,6 +981,7 @@ pub async fn client_gone(ctx: &Ctx, name: &OwnedUniqueName) {
     crate::gatt::client_gone(ctx, name).await;
     crate::gatt_server::client_gone(ctx, name).await;
     crate::advertising::client_gone(ctx, name).await;
+    crate::profile::client_gone(ctx, name).await;
 }
 
 /// Tells Floss whether to accept incoming pairing and announces Pairable,
@@ -1068,6 +1082,7 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             let _ = os.remove::<crate::gatt_server::GattManager, _>(adapter_path(hci)).await;
             os.remove::<Adapter, _>(adapter_path(hci)).await?;
             ctx.state.lock().await.adapters.remove(&hci);
+            crate::profile::adapter_down(ctx, hci).await;
         }
         Event::AdapterChanged(mut info) => {
             let hci = info.hci;
@@ -1101,7 +1116,11 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
                     Err(e) => warn!("hci{hci}: restoring alias failed: {e:?}"),
                 }
             }
+            if old.powered && !info.powered {
+                crate::profile::adapter_down(ctx, hci).await;
+            }
             if powered_on {
+                crate::profile::adapter_up(ctx, hci).await;
                 let on = ctx.state.lock().await.pairable_of(hci);
                 if let Err(e) = ctx.backend.set_accept_incoming(hci, on).await {
                     debug!("hci{hci}: accept incoming pairing: {e:?}");
@@ -1160,6 +1179,9 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             }
         }
         Event::Pan { address, state } => update_pan(ctx, address, state).await?,
+        Event::SocketIncoming { hci, listener, address, fd } => {
+            crate::profile::incoming(ctx, hci, listener, address, fd).await
+        }
         Event::PairingRequest { hci, address, request } => {
             let ctx = ctx.clone();
             // Agents may take long (user interaction): don't block the loop.
@@ -1306,19 +1328,23 @@ async fn update_pan(ctx: &Ctx, addr: Address, state: PanState) -> zbus::Result<(
 pub async fn release_agents(ctx: &Ctx) {
     let agents = std::mem::take(&mut ctx.state.lock().await.agents);
     for a in agents {
-        let msg = zbus::message::Message::method_call(a.path.as_str(), "Release")
-            .and_then(|b| b.destination(UniqueName::from(&a.owner)))
-            .and_then(|b| b.interface("org.bluez.Agent1"))
-            .map(|b| b.with_flags(zbus::message::Flags::NoReplyExpected))
-            .and_then(|b| b?.build(&()));
-        match msg {
-            Ok(m) => {
-                if let Err(e) = ctx.conn.send(&m).await {
-                    debug!("Release to {}{}: {e}", a.owner, a.path);
-                }
-            }
-            Err(e) => debug!("Release to {}{}: {e}", a.owner, a.path),
-        }
+        send_no_reply(ctx, &a.owner, &a.path, "org.bluez.Agent1", "Release").await;
+    }
+}
+
+/// A method call without arguments whose answer nobody waits for.
+pub async fn send_no_reply(ctx: &Ctx, owner: &OwnedUniqueName, path: &OwnedObjectPath, iface: &str, member: &str) {
+    let msg = zbus::message::Message::method_call(path.as_str(), member)
+        .and_then(|b| b.destination(UniqueName::from(owner)))
+        .and_then(|b| b.interface(iface))
+        .map(|b| b.with_flags(zbus::message::Flags::NoReplyExpected))
+        .and_then(|b| b?.build(&()));
+    let r = match msg {
+        Ok(m) => ctx.conn.send(&m).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = r {
+        debug!("{member} to {owner}{path}: {e}");
     }
 }
 

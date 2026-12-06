@@ -22,7 +22,10 @@ use crate::error::{BluezError, Result};
 use crate::tree::{sender, Ctx, Device};
 use log::{debug, info, warn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
 use zbus::message::Header;
 use zbus::names::OwnedUniqueName;
@@ -78,6 +81,10 @@ pub struct RemoteDb {
     pub values: HashMap<u16, Vec<u8>>,
     /// D-Bus clients that called StartNotify, by value handle.
     pub notify: BTreeMap<u16, BTreeSet<OwnedUniqueName>>,
+    /// Characteristics whose writes go through an AcquireWrite socket.
+    pub write_acquired: BTreeSet<u16>,
+    /// AcquireNotify: its client and our end of the socket, by value handle.
+    pub notify_acquired: HashMap<u16, (OwnedUniqueName, Arc<AsyncFd<OwnedFd>>)>,
     /// Paths exported for this device, parents first.
     pub exported: Vec<String>,
 }
@@ -289,6 +296,12 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             let svc = {
                 let mut st = ctx.state.lock().await;
                 let Some(db) = st.gatt.remote.get_mut(&(hci, address)) else { return Ok(()) };
+                if let Some((_, fd)) = db.notify_acquired.get(&handle) {
+                    // A full socket drops the value, as in bluetoothd.
+                    if let Err(e) = send_packet(fd.get_ref(), &value) {
+                        debug!("{address}: AcquireNotify socket of {handle:#x}: {e}");
+                    }
+                }
                 db.values.insert(handle, value);
                 db.characteristic(handle).map(|(s, _)| s.handle)
             };
@@ -460,6 +473,159 @@ async fn emit_notifying(ctx: &Ctx, hci: i32, addr: Address, svc: u16, handle: u1
     }
 }
 
+// ---------------------------------------------------------------------------
+// AcquireWrite and AcquireNotify: as bluetoothd, a SOCK_SEQPACKET socket per
+// characteristic. Each packet the client writes is one Write Without
+// Response; each notification is one packet. Closing the socket ends it.
+
+fn seqpacket_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: socketpair fills both fds on success; we own them afterwards.
+    let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: plain fcntl on an fd we own.
+    unsafe {
+        let fl = libc::fcntl(ours.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(ours.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+    Ok((ours, theirs))
+}
+
+fn async_fd(fd: OwnedFd) -> Result<AsyncFd<OwnedFd>> {
+    // SAFETY: an OwnedFd stays open and the same fd while the AsyncFd owns it.
+    unsafe { AsyncFd::register(fd) }.map_err(|e| BluezError::Failed(format!("{e}")))
+}
+
+fn send_packet(fd: &OwnedFd, data: &[u8]) -> std::io::Result<()> {
+    // SAFETY: data is a valid buffer of its length.
+    let n = unsafe {
+        libc::send(fd.as_raw_fd(), data.as_ptr().cast(), data.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+    };
+    if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// One packet, or None once the other end closed.
+async fn recv_packet(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> Option<usize> {
+    loop {
+        let mut guard = fd.readable().await.ok()?;
+        // SAFETY: buf is a valid, writable buffer of its length.
+        let r = guard.try_io(|inner| {
+            let n = unsafe { libc::recv(inner.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+        });
+        match r {
+            Ok(Ok(0)) | Ok(Err(_)) => return None,
+            Ok(Ok(n)) => return Some(n),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+/// The ATT MTU of the link, at least the default 23.
+async fn link_mtu(ctx: &Ctx, hci: i32, addr: Address) -> u16 {
+    let st = ctx.state.lock().await;
+    st.gatt.remote.get(&(hci, addr)).map(|d| d.mtu).filter(|m| *m != 0).unwrap_or(23)
+}
+
+async fn emit_acquired(ctx: &Ctx, hci: i32, addr: Address, handle: u16, write: bool) {
+    let svc = {
+        let st = ctx.state.lock().await;
+        st.gatt.remote.get(&(hci, addr)).and_then(|d| d.characteristic(handle).map(|(s, _)| s.handle))
+    };
+    let Some(svc) = svc else { return };
+    let p = char_path(hci, &addr, svc, handle);
+    if let Ok(iface) = ctx.conn.object_server().interface::<_, CharacteristicObj>(p.as_str()).await {
+        let o = iface.get().await;
+        let _ = if write {
+            o.write_acquired_changed(iface.signal_emitter()).await
+        } else {
+            o.notify_acquired_changed(iface.signal_emitter()).await
+        };
+    }
+}
+
+async fn acquire_write(ctx: &Ctx, hci: i32, addr: Address, handle: u16) -> Result<(OwnedFd, u16)> {
+    {
+        let mut st = ctx.state.lock().await;
+        let db = st.gatt.remote.get_mut(&(hci, addr)).ok_or_else(not_connected)?;
+        let (_, c) = db.characteristic(handle).ok_or_else(not_found)?;
+        if c.properties & prop::WRITE_WITHOUT_RESPONSE == 0 {
+            return Err(BluezError::NotSupported("Write without response not supported".into()));
+        }
+        if !db.write_acquired.insert(handle) {
+            return Err(BluezError::NotPermitted("Write acquired".into()));
+        }
+    }
+    let (ours, theirs) = match seqpacket_pair() {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(db) = ctx.state.lock().await.gatt.remote.get_mut(&(hci, addr)) {
+                db.write_acquired.remove(&handle);
+            }
+            return Err(BluezError::Failed(format!("socketpair: {e}")));
+        }
+    };
+    let ours = async_fd(ours)?;
+    let ctx2 = ctx.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 517];
+        while let Some(n) = recv_packet(&ours, &mut buf).await {
+            if let Err(e) = ctx2.backend.gatt_write(hci, addr, handle, buf[..n].to_vec(), WriteKind::Command).await {
+                debug!("{addr}: acquired write to {handle:#x}: {e:?}");
+            }
+        }
+        let had = ctx2.state.lock().await.gatt.remote.get_mut(&(hci, addr)).is_some_and(|d| d.write_acquired.remove(&handle));
+        if had {
+            emit_acquired(&ctx2, hci, addr, handle, true).await;
+        }
+    });
+    emit_acquired(ctx, hci, addr, handle, true).await;
+    Ok((theirs, link_mtu(ctx, hci, addr).await))
+}
+
+async fn acquire_notify(ctx: &Ctx, hci: i32, addr: Address, handle: u16, client: OwnedUniqueName) -> Result<(OwnedFd, u16)> {
+    {
+        let st = ctx.state.lock().await;
+        let db = st.gatt.remote.get(&(hci, addr)).ok_or_else(not_connected)?;
+        if db.notify_acquired.contains_key(&handle) {
+            return Err(BluezError::NotPermitted("Notify acquired".into()));
+        }
+        if db.notify.get(&handle).is_some_and(|c| !c.is_empty()) {
+            return Err(BluezError::NotPermitted("Notify already started".into()));
+        }
+    }
+    let (ours, theirs) = seqpacket_pair().map_err(|e| BluezError::Failed(format!("socketpair: {e}")))?;
+    let ours = Arc::new(async_fd(ours)?);
+    start_notify(ctx, hci, addr, handle, client.clone()).await?;
+    match ctx.state.lock().await.gatt.remote.get_mut(&(hci, addr)) {
+        Some(db) => {
+            db.notify_acquired.insert(handle, (client.clone(), ours.clone()));
+        }
+        None => return Err(not_connected()),
+    }
+    let ctx2 = ctx.clone();
+    tokio::spawn(async move {
+        // The client only closes its end; anything it writes is dropped.
+        let mut buf = [0u8; 64];
+        while recv_packet(&ours, &mut buf).await.is_some() {}
+        let mine = {
+            let mut st = ctx2.state.lock().await;
+            let db = st.gatt.remote.get_mut(&(hci, addr));
+            db.is_some_and(|d| d.notify_acquired.get(&handle).is_some_and(|(_, fd)| Arc::ptr_eq(fd, &ours))
+                && d.notify_acquired.remove(&handle).is_some())
+        };
+        if mine {
+            let _ = stop_notify(&ctx2, hci, addr, handle, &client).await;
+            emit_acquired(&ctx2, hci, addr, handle, false).await;
+        }
+    });
+    emit_acquired(ctx, hci, addr, handle, false).await;
+    Ok((theirs, link_mtu(ctx, hci, addr).await))
+}
+
 fn not_connected() -> BluezError {
     BluezError::NotConnected("Not connected".into())
 }
@@ -606,6 +772,40 @@ impl CharacteristicObj {
 
     /// Indications are confirmed by the stack.
     async fn confirm(&self) {}
+
+    async fn acquire_write(&self, _options: HashMap<String, Value<'_>>) -> Result<(zbus::zvariant::OwnedFd, u16)> {
+        let (fd, mtu) = acquire_write(&self.ctx, self.hci, self.addr, self.handle).await?;
+        Ok((fd.into(), mtu))
+    }
+
+    async fn acquire_notify(
+        &self,
+        _options: HashMap<String, Value<'_>>,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> Result<(zbus::zvariant::OwnedFd, u16)> {
+        let (fd, mtu) = acquire_notify(&self.ctx, self.hci, self.addr, self.handle, sender(&hdr)?).await?;
+        Ok((fd.into(), mtu))
+    }
+
+    /// Only on characteristics that can be written without response.
+    #[zbus(property)]
+    async fn write_acquired(&self) -> zbus::fdo::Result<bool> {
+        if self.properties().await & prop::WRITE_WITHOUT_RESPONSE == 0 {
+            return Err(crate::tree::unknown("WriteAcquired"));
+        }
+        let st = self.ctx.state.lock().await;
+        Ok(st.gatt.remote.get(&(self.hci, self.addr)).is_some_and(|d| d.write_acquired.contains(&self.handle)))
+    }
+
+    /// Only on characteristics that notify or indicate.
+    #[zbus(property)]
+    async fn notify_acquired(&self) -> zbus::fdo::Result<bool> {
+        if self.properties().await & (prop::NOTIFY | prop::INDICATE) == 0 {
+            return Err(crate::tree::unknown("NotifyAcquired"));
+        }
+        let st = self.ctx.state.lock().await;
+        Ok(st.gatt.remote.get(&(self.hci, self.addr)).is_some_and(|d| d.notify_acquired.contains_key(&self.handle)))
+    }
 
     #[zbus(property, name = "UUID")]
     async fn uuid(&self) -> String {

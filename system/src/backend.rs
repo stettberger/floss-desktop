@@ -175,6 +175,38 @@ pub enum PanState {
     Disconnected { status: u32 },
 }
 
+/// An RFCOMM connection the stack handed over, until a profile takes it.
+#[derive(Clone, Debug)]
+pub struct SocketFd(pub std::sync::Arc<std::sync::Mutex<Option<std::os::fd::OwnedFd>>>);
+
+impl SocketFd {
+    pub fn new(fd: std::os::fd::OwnedFd) -> Self {
+        SocketFd(std::sync::Arc::new(std::sync::Mutex::new(Some(fd))))
+    }
+    pub fn take(&self) -> Option<std::os::fd::OwnedFd> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+impl PartialEq for SocketFd {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// A listener for a profile registered through ProfileManager1.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listen {
+    /// Service name in the SDP record.
+    pub name: String,
+    /// Service class UUID, lower case 128-bit.
+    pub uuid: String,
+    /// RFCOMM channel; the stack picks one if None.
+    pub channel: Option<u16>,
+    /// Ask for authentication and encryption.
+    pub secure: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     AdapterAdded(AdapterInfo),
@@ -210,6 +242,9 @@ pub enum Event {
     AdvertisingStopped { hci: i32, id: i32 },
     /// PAN state of a device (Floss runs one adapter, so no hci).
     Pan { address: Address, state: PanState },
+
+    /// A remote device connected to one of our profile listeners.
+    SocketIncoming { hci: i32, listener: u64, address: Address, fd: SocketFd },
 }
 
 pub enum PairingReply {
@@ -282,4 +317,13 @@ pub trait Backend: Send + Sync + 'static {
     /// comes as [`Event::Pan`].
     fn pan_connect(&self, addr: Address) -> BoxFut<'_, ()>;
     fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()>;
+
+    // RFCOMM for ProfileManager1. A listener publishes an SDP record and
+    // accepts until closed; connections arrive as Event::SocketIncoming.
+
+    fn socket_listen(&self, hci: i32, listen: Listen) -> BoxFut<'_, u64>;
+    fn socket_close(&self, hci: i32, listener: u64) -> BoxFut<'_, ()>;
+    /// Connects to the service `uuid` on `addr` (the stack looks up the
+    /// channel through SDP).
+    fn socket_connect(&self, hci: i32, addr: Address, uuid: String) -> BoxFut<'_, std::os::fd::OwnedFd>;
 }

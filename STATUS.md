@@ -96,10 +96,9 @@ directions).
   host waits for the controller to finish packets (likely Wi-Fi
   coexistence on the MediaTek combo chip, the keyboard's 7.5 ms sniff).
   No VM test yet.
-- **Shim:** ProfileManager1; AcquireWrite/AcquireNotify (bleak and
-  bluetoothctl do without them); GATT on BR/EDR; pairing with
-  passkey/confirmation and incoming pairing in the test (LE Just Works
-  works).
+- **Shim:** GATT on BR/EDR; ProfileManager1 serves RFCOMM only (L2CAP-only
+  profiles are refused, ServiceRecord is ignored: Floss builds the SDP
+  record itself).
 - **Audio:**
   - Microphone level in software (Floss offers no VGM); test LC3-SWB.
   - Track and playback status over AVRCP from MPRIS (the other way:

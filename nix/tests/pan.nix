@@ -7,11 +7,16 @@
 # returns Floss' interface (bt-pan), frames flow both ways (ping), and
 # NetworkManager connects a "bluetooth panu" profile the way it does under
 # bluetoothd and gets its address over DHCP.
+#
+# The same phone has a serial port (SPP): a program registers a Profile1
+# through org.bluez.ProfileManager1 (spp-profile.py); the phone connects to
+# it, and Device1.ConnectProfile connects to the phone's.
 { pkgs, module }:
 
 let
   phone = "F0:F0:F0:F0:F0:04";
   dev = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_04";
+  sppPython = pkgs.python3.withPackages (p: [ p.dbus-python p.pygobject3 ]);
 in
 pkgs.testers.runNixOSTest {
   name = "floss-pan";
@@ -39,6 +44,8 @@ pkgs.testers.runNixOSTest {
             " journalctl -u floss-desktop-system --no-pager | tail -40;"
             " journalctl -u bumble-vhci --no-pager | grep -e nap -e Error -e error | tail -40;"
             " journalctl -u NetworkManager --no-pager | grep -i -e blue -e bt-pan -e F0:F0 | tail -40;"
+            " journalctl -u bumble-vhci --no-pager | grep -e spp | tail -20; cat /run/spp-profile.log;"
+            " journalctl -u spp-profile --no-pager | tail -20;"
             " cat /run/bumble-nap-frames; ip -br addr; ip netns exec phone ip -br addr"
         )[1])
 
@@ -141,6 +148,42 @@ pkgs.testers.runNixOSTest {
                 timeout=30,
             )
             machine.wait_until_fails("ip link show bt-pan", timeout=10)
+
+        with subtest("ProfileManager1: a serial port both ways"):
+            machine.succeed("systemd-run --unit spp-profile ${sppPython}/bin/python3 ${./spp-profile.py}")
+            machine.wait_until_succeeds("grep -q registered /run/spp-profile.log", timeout=30)
+            machine.wait_until_succeeds(
+                "journalctl -u floss-desktop-system | grep -q 'listening for Test serial'", timeout=30
+            )
+            # The phone finds our serial port through SDP and connects.
+            machine.succeed("touch /run/bumble-spp-connect")
+            machine.wait_until_succeeds("grep -q 'got: pong from phone' /run/spp-profile.log", timeout=60)
+            machine.wait_until_succeeds(
+                "journalctl -u bumble-vhci | grep -q 'spp: got .*ping from floss.*(outgoing)'", timeout=30
+            )
+            machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'spp: closed'", timeout=30)
+            # Now the other way: we connect to the phone's serial port.
+            machine.succeed(
+                "busctl --system --timeout=60 call org.bluez ${dev} org.bluez.Device1 ConnectProfile s"
+                " 00001101-0000-1000-8000-00805f9b34fb"
+            )
+            machine.wait_until_succeeds(
+                "test $(grep -c 'got: pong from phone' /run/spp-profile.log) -ge 2", timeout=60
+            )
+            machine.wait_until_succeeds(
+                "journalctl -u bumble-vhci | grep -q 'spp: got .*ping from floss.*(incoming)'", timeout=30
+            )
+            machine.succeed(
+                "busctl --system call org.bluez ${dev} org.bluez.Device1 DisconnectProfile s"
+                " 00001101-0000-1000-8000-00805f9b34fb"
+            )
+            machine.wait_until_succeeds("grep -q '^disconnect ' /run/spp-profile.log", timeout=30)
+            # The profile goes away with its program.
+            machine.systemctl("stop spp-profile")
+            machine.wait_until_succeeds(
+                "journalctl -u floss-desktop-system | grep -q 'profile 00001101-0000-1000-8000-00805f9b34fb gone'",
+                timeout=30,
+            )
     finally:
         logs()
   '';

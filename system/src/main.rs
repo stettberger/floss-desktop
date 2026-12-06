@@ -12,10 +12,12 @@ mod backend;
 mod error;
 mod floss;
 mod floss_gatt;
+mod floss_socket;
 mod gatt;
 mod gatt_server;
 mod icon;
 mod pan;
+mod profile;
 mod tree;
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ async fn main() -> anyhow_lite::Result {
     }
     runner.abort();
     tree::release_agents(&ctx).await;
+    profile::release_all(&ctx).await;
     Ok(())
 }
 

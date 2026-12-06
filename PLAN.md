@@ -101,9 +101,9 @@ objects. Floss interface names *(verify)*.
 | AgentManager1 / Agent1 | SSP/PIN callbacks, SetPairingConfirmation, SetPin, SetPasskey | medium | Reverse the direction: Floss calls the shim, the shim calls the agent |
 | Battery1 | BatteryManager | low | Read by UPower |
 | AdminPolicy1 | BluetoothAdmin | low | Allowed UUIDs |
-| GattManager1, GattService1, GattCharacteristic1, GattDescriptor1 | BluetoothGatt (client/server) | high | done (Dec 6): client objects from Floss' handles, server apps; AcquireWrite/AcquireNotify (fd passing) still open |
+| GattManager1, GattService1, GattCharacteristic1, GattDescriptor1 | BluetoothGatt (client/server) | high | done (Dec 6): client objects from Floss' handles, server apps, AcquireWrite/AcquireNotify (SOCK_SEQPACKET fds) |
 | LEAdvertisingManager1 | Advertising sets in BluetoothGatt | medium | done (Dec 6): one advertising set per advertisement, raw AD built by the shim |
-| ProfileManager1 / Profile1 | SocketManager (RFCOMM/L2CAP, returns fd) | medium–high | obexd, serial, PipeWire HFP backend |
+| ProfileManager1 / Profile1 | SocketManager (RFCOMM/L2CAP, returns fd) | medium–high | done (Dec 6) for RFCOMM: listen, connect, NewConnection, RequestDisconnection |
 | MediaControl1, MediaPlayer1 | BluetoothMedia | medium | Bridge to MPRIS |
 | Input1 | in the stack over uhid | not needed | |
 | Network1 | PAN socket from `floss-pan.patch` | done | PANU to a phone's NAP; interface `bt-pan` instead of `bnep0` |
@@ -181,7 +181,9 @@ a PipeWire client in Rust ([user/](user/)).
 - [ ] blueman: `org.bluez.Network1` was missing, the device menu threw an
       exception for phones with NAP. Network1 exists now; check blueman again.
 - [x] GATT client and server, LE advertising in the shim (Dec 6; VM test `gatt`).
-- [ ] AcquireWrite/AcquireNotify (fd passing).
+- [x] AcquireWrite/AcquireNotify (fd passing) (Dec 6; VM test `gatt`).
+- [x] ProfileManager1 with RFCOMM profiles (Dec 6; VM test `pan`, SPP both ways).
+- [x] Pairing with passkey, numeric comparison and incoming pairing in the VM test `module` (Dec 6).
 - [ ] fwupd / DFU over GATT.
 - [ ] CLI: bluetoothctl over the shim; btclient directly; btmon.
 - [ ] Deliberately leave out Mesh (bluetooth-meshd).

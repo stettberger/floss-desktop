@@ -161,6 +161,38 @@ impl Backend for Mock {
         self.log(format!("pan_disconnect {a}"));
         Box::pin(async { Ok(()) })
     }
+    fn socket_listen(&self, hci: i32, l: Listen) -> BoxFut<'_, u64> {
+        self.log(format!("socket_listen {hci} {} {} {:?} {}", l.name, l.uuid, l.channel, l.secure));
+        let id = {
+            let mut h = self.next_handle.lock().unwrap();
+            *h += 1;
+            *h as u64
+        };
+        Box::pin(async move { Ok(id) })
+    }
+    fn socket_close(&self, hci: i32, id: u64) -> BoxFut<'_, ()> {
+        self.log(format!("socket_close {hci} {id}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn socket_connect(&self, hci: i32, a: Address, uuid: String) -> BoxFut<'_, std::os::fd::OwnedFd> {
+        self.log(format!("socket_connect {hci} {a} {uuid}"));
+        Box::pin(async move {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            ours.set_nonblocking(false).unwrap();
+            // The far end: answers "pong" to whatever arrives.
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut ours = ours;
+                let mut b = [0u8; 64];
+                if let Ok(n) = ours.read(&mut b) {
+                    if n > 0 {
+                        let _ = ours.write_all(b"pong");
+                    }
+                }
+            });
+            Ok(theirs.into())
+        })
+    }
 }
 
 struct Bus {
@@ -1208,4 +1240,177 @@ async fn network1_connects_to_the_nap() {
     assert_eq!(bool::try_from(&all["Connected"]).unwrap(), false);
     let err = call("Disconnect", None).await.unwrap().unwrap_err();
     assert!(format!("{err:?}").contains("NotConnected"), "{err:?}");
+}
+
+/// A Profile1 object that keeps what it is given.
+struct TestProfile {
+    conns: tokio::sync::mpsc::UnboundedSender<(String, std::os::fd::OwnedFd)>,
+    disconnects: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[interface(name = "org.bluez.Profile1")]
+impl TestProfile {
+    fn new_connection(&self, device: ObjectPath<'_>, fd: zbus::zvariant::OwnedFd, _props: HashMap<String, OwnedValue>) {
+        let _ = self.conns.send((device.to_string(), fd.into()));
+    }
+    fn request_disconnection(&self, device: ObjectPath<'_>) {
+        let _ = self.disconnects.send(device.to_string());
+    }
+    fn release(&self) {}
+}
+
+/// ProfileManager1: a server profile listens on the powered adapter and
+/// gets incoming connections; ConnectProfile connects as client and hands
+/// the socket over; DisconnectProfile asks the profile; the listener closes
+/// when the client leaves.
+#[tokio::test]
+async fn profiles_listen_connect_and_follow_their_client() {
+    use std::io::{Read, Write};
+    let bus = private_bus();
+    let (ctx, mock, _client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let mut d = ctx.state.lock().await.devices[&(0, addr())].clone();
+    d.paired = true;
+    d.bonded = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+
+    let app = connect(&bus).await;
+    let (ctx_tx, mut conns) = tokio::sync::mpsc::unbounded_channel();
+    let (dtx, mut disconnects) = tokio::sync::mpsc::unbounded_channel();
+    app.object_server().at("/test/spp", TestProfile { conns: ctx_tx, disconnects: dtx }).await.unwrap();
+    let opts: HashMap<&str, Value> = HashMap::from([("Name", Value::from("Test serial")), ("Channel", Value::from(5u16))]);
+    app.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.ProfileManager1"), "RegisterProfile",
+        &(ObjectPath::try_from("/test/spp").unwrap(), "spp", opts)).await.unwrap();
+    let spp = "00001101-0000-1000-8000-00805f9b34fb";
+    let listen = mock.calls().into_iter().find(|c| c.starts_with("socket_listen 0")).expect("no listener");
+    assert_eq!(listen, format!("socket_listen 0 Test serial {spp} Some(5) true"));
+    let listener: u64 = ctx.state.lock().await.profiles.profiles[0].listeners[&0];
+
+    // Incoming: the profile gets the device and the socket.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    tree::handle_event(&ctx, Event::SocketIncoming { hci: 0, listener, address: addr(),
+        fd: SocketFd::new(theirs.into()) }).await.unwrap();
+    let (dev, fd) = tokio::time::timeout(Duration::from_secs(5), conns.recv()).await.unwrap().unwrap();
+    assert_eq!(dev, "/org/bluez/hci0/dev_00_11_22_33_44_55");
+    let mut got = std::os::unix::net::UnixStream::from(fd);
+    (&ours).write_all(b"hi").unwrap();
+    let mut b = [0u8; 2];
+    got.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"hi");
+
+    // Outgoing through Device1.ConnectProfile.
+    app.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+        "ConnectProfile", &(spp,)).await.unwrap();
+    assert!(mock.calls().contains(&format!("socket_connect 0 00:11:22:33:44:55 {spp}")), "{:?}", mock.calls());
+    let (_, fd) = tokio::time::timeout(Duration::from_secs(5), conns.recv()).await.unwrap().unwrap();
+    let mut s = std::os::unix::net::UnixStream::from(fd);
+    s.write_all(b"ping").unwrap();
+    let mut b = [0u8; 4];
+    s.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"pong");
+
+    app.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+        "DisconnectProfile", &(spp,)).await.unwrap();
+    let dev = tokio::time::timeout(Duration::from_secs(5), disconnects.recv()).await.unwrap().unwrap();
+    assert_eq!(dev, "/org/bluez/hci0/dev_00_11_22_33_44_55");
+
+    // A second profile for the same UUID is refused.
+    let opts: HashMap<&str, Value> = HashMap::new();
+    assert!(app.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.ProfileManager1"), "RegisterProfile",
+        &(ObjectPath::try_from("/test/other").unwrap(), spp, opts)).await.is_err());
+
+    drop(app);
+    let mut closed = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if mock.calls().contains(&format!("socket_close 0 {listener}")) {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "listener not closed: {:?}", mock.calls());
+    assert!(ctx.state.lock().await.profiles.profiles.is_empty());
+}
+
+/// AcquireWrite and AcquireNotify hand out SEQPACKET sockets as bluetoothd:
+/// each packet written is a Write Without Response, each notification is a
+/// packet, and closing the socket ends it.
+#[tokio::test]
+async fn gatt_acquire_write_and_notify() {
+    use std::os::fd::AsRawFd;
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_le_device(&ctx).await;
+    tree::handle_event(&ctx, Event::GattConnection { hci: 0, address: le_addr(), connected: true, status: 0 })
+        .await.unwrap();
+    tree::handle_event(&ctx, Event::GattServices { hci: 0, address: le_addr(), services: heart_rate() })
+        .await.unwrap();
+    let chr = format!("{LE_DEV}/service0010/char0011");
+    let ctl = format!("{LE_DEV}/service0010/char0014");
+    let opts: HashMap<&str, Value> = HashMap::new();
+    let iface = Some("org.bluez.GattCharacteristic1");
+    let send = |fd: &std::os::fd::OwnedFd, data: &[u8]| unsafe {
+        libc::send(fd.as_raw_fd(), data.as_ptr().cast(), data.len(), 0)
+    };
+    let recv = |fd: &std::os::fd::OwnedFd| {
+        let mut b = [0u8; 64];
+        let n = unsafe { libc::recv(fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len(), 0) };
+        b[..n.max(0) as usize].to_vec()
+    };
+    let flag = |path: String, name: &'static str| {
+        let client = client.clone();
+        async move { bool::try_from(&*get_prop(&client, &path, "org.bluez.GattCharacteristic1", name).await.unwrap()).unwrap() }
+    };
+
+    // Write
+    let reply = client.call_method(Some("org.bluez"), ctl.as_str(), iface, "AcquireWrite", &(opts.clone(),))
+        .await.unwrap();
+    let (fd, mtu): (zbus::zvariant::OwnedFd, u16) = reply.body().deserialize().unwrap();
+    let fd: std::os::fd::OwnedFd = fd.into();
+    drop(reply); // holds a copy of the fd
+    assert_eq!(mtu, 23);
+    assert!(flag(ctl.clone(), "WriteAcquired").await);
+    assert!(client.call_method(Some("org.bluez"), ctl.as_str(), iface, "AcquireWrite", &(opts.clone(),))
+        .await.is_err());
+    assert_eq!(send(&fd, &[7, 8]), 2);
+    let mut written = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if mock.calls().iter().any(|c| c.ends_with("0x15 [7, 8] Command")) {
+            written = true;
+            break;
+        }
+    }
+    assert!(written, "{:?}", mock.calls());
+    drop(fd);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!flag(ctl.clone(), "WriteAcquired").await);
+    // Not offered on a characteristic without write without response.
+    assert!(client.call_method(Some("org.bluez"), chr.as_str(), iface, "AcquireWrite", &(opts.clone(),))
+        .await.is_err());
+
+    // Notify
+    let reply = client.call_method(Some("org.bluez"), chr.as_str(), iface, "AcquireNotify", &(opts.clone(),))
+        .await.unwrap();
+    let (fd, _mtu): (zbus::zvariant::OwnedFd, u16) = reply.body().deserialize().unwrap();
+    let fd: std::os::fd::OwnedFd = fd.into();
+    drop(reply);
+    assert!(mock.calls().iter().any(|c| c.ends_with("0x13 [1, 0]")), "{:?}", mock.calls());
+    assert!(flag(chr.clone(), "NotifyAcquired").await);
+    // StartNotify is refused meanwhile.
+    assert!(client.call_method(Some("org.bluez"), chr.as_str(), iface, "StartNotify", &()).await.is_err());
+    tree::handle_event(&ctx, Event::GattNotification { hci: 0, address: le_addr(), handle: 0x12, value: vec![0x06, 77] })
+        .await.unwrap();
+    assert_eq!(recv(&fd), [0x06, 77]);
+    drop(fd);
+    let mut stopped = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if mock.calls().iter().any(|c| c.ends_with("0x13 [0, 0]")) {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "{:?}", mock.calls());
+    assert!(!flag(chr.clone(), "NotifyAcquired").await);
 }

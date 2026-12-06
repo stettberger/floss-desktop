@@ -14,10 +14,11 @@ pkgs.testers.runNixOSTest {
     boot.kernelModules = [ "hci_vhci" ];
 
     # Emulated controller for Floss on /dev/vhci (hci0) and an advertising
-    # Bumble peer on the same virtual link, see bumble-vhci.py.
+    # Bumble peer on the same virtual link, plus three BR/EDR devices for the
+    # pairing methods; see bumble-vhci.py.
     systemd.services.bumble-vhci = {
       serviceConfig.ExecStart =
-        "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py}";
+        "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} pairing";
     };
 
     # bluetoothctl as an unchanged BlueZ client; bluetoothd stays off.
@@ -135,6 +136,48 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_fails("busctl --system introspect org.bluez " + peer, timeout=30)
             machine.fail("bluetoothctl devices Paired | grep -q F0:F0:F0:F0:F0:01")
 
+        def bond(addr):
+            # Bumble has no inquiry: bond by address through Floss; the
+            # questions still go from Floss through the shim to the agent.
+            machine.succeed(
+                "busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/adapter"
+                f" org.chromium.bluetooth.Bluetooth CreateBond 'a{{sv}}u' 2 address s {addr} name s x 1"
+            )
+
+        def paired(addr):
+            path = "/org/bluez/hci0/dev_" + addr.replace(":", "_")
+            machine.wait_until_succeeds(
+                f"busctl --system get-property org.bluez {path} org.bluez.Device1 Paired | grep -q true",
+                timeout=60,
+            )
+
+        def agent_value(kind, addr):
+            line = machine.wait_until_succeeds(
+                f"grep '^{kind} .* /org/bluez/hci0/dev_{addr.replace(':', '_')}$' /run/test-agent-values.log",
+                timeout=60,
+            )
+            return line.split()[1]
+
+        with subtest("BR/EDR pairing: numeric comparison through the agent"):
+            bond("F0:F0:F0:F0:F0:05")
+            paired("F0:F0:F0:F0:F0:05")
+            n = agent_value("RequestConfirmation", "F0:F0:F0:F0:F0:05")
+            machine.succeed(f"grep -q 'bumble-confirm compare {n}' /run/bumble-pair.log")
+
+        with subtest("BR/EDR pairing: a keyboard types the passkey the agent shows"):
+            bond("F0:F0:F0:F0:F0:06")
+            n = agent_value("DisplayPasskey", "F0:F0:F0:F0:F0:06")
+            machine.succeed(f"echo {n} > /run/bumble-passkey")
+            paired("F0:F0:F0:F0:F0:06")
+            machine.succeed(f"grep -q 'bumble-keyboard typed {n}' /run/bumble-pair.log")
+
+        with subtest("BR/EDR pairing started by the device (incoming)"):
+            machine.succeed("touch /run/bumble-pair-incoming")
+            paired("F0:F0:F0:F0:F0:07")
+            n = agent_value("RequestConfirmation", "F0:F0:F0:F0:F0:07")
+            machine.succeed(f"grep -q 'bumble-incoming compare {n}' /run/bumble-pair.log")
+            machine.succeed("bluetoothctl devices Paired | grep -q F0:F0:F0:F0:F0:07")
+
         with subtest("alias round trip"):
             machine.succeed("bluetoothctl system-alias floss-test")
             machine.wait_until_succeeds("bluetoothctl show | grep -q 'Alias: floss-test'", timeout=30)
@@ -147,5 +190,6 @@ pkgs.testers.runNixOSTest {
             machine.succeed("bluetoothctl show | grep -q 'Powered: no'")
     finally:
         logs()
+        print(machine.execute("cat /run/test-agent.log /run/test-agent-values.log /run/bumble-pair.log")[1])
   '';
 }

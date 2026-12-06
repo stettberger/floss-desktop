@@ -1,7 +1,8 @@
 """A BlueZ agent for the VM tests: registers as default agent (capability
 from argv[1], default NoInputNoOutput), accepts everything and appends each
 call to /run/test-agent.log, so tests can compare which questions the stack
-asked."""
+asked. Passkeys go to /run/test-agent-values.log ("DisplayPasskey 123456"),
+so a test can hand them to the remote device."""
 
 import sys
 
@@ -11,6 +12,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 LOG = "/run/test-agent.log"
+VALUES = "/run/test-agent-values.log"
 PATH = "/test/agent"
 
 
@@ -18,6 +20,11 @@ def log(line):
     with open(LOG, "a") as f:
         f.write(line + "\n")
     print(line, flush=True)
+
+
+def value(line):
+    with open(VALUES, "a") as f:
+        f.write(line + "\n")
 
 
 class Agent(dbus.service.Object):
@@ -42,6 +49,7 @@ class Agent(dbus.service.Object):
     @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
     def DisplayPasskey(self, device, passkey, entered):
         log("DisplayPasskey")
+        value(f"DisplayPasskey {int(passkey):06d} {device}")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
     def DisplayPinCode(self, device, pincode):
@@ -50,6 +58,7 @@ class Agent(dbus.service.Object):
     @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
     def RequestConfirmation(self, device, passkey):
         log("RequestConfirmation")
+        value(f"RequestConfirmation {int(passkey):06d} {device}")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
     def RequestAuthorization(self, device):

@@ -251,3 +251,9 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 
 - blueman-applet watches the `org.bluez` name. When it vanishes, the applet drops its agent without unregistering its D-Bus object ("At this point bluez already called Release on the agent"); the object goes away only in its `Release` handler. When the name returns, exporting a new agent at the same path fails, so the applet had no agent until it was restarted.
 - bluetoothd calls `Agent1.Release` on every agent when it exits. The shim now does the same on SIGTERM and SIGINT (no reply expected). A crash still skips it; then only restarting blueman-applet helps.
+
+## ProfileManager1, AcquireWrite/AcquireNotify, pairing tests (2026-12-06)
+
+- **ProfileManager1** sits on Floss' SocketManager: `ListenUsingRfcomm` publishes the SDP record (Floss writes it from UUID and name, so `ServiceRecord` is ignored), `OnIncomingSocketReady` → `Accept` → `OnHandleIncomingConnection` hands the fd to `Profile1.NewConnection`; `ConnectProfile` with a registered UUID uses `CreateRfcommSocketToServiceRecord`. Floss' `Option<T>` arguments are dicts with `optional_value`. Profiles leave with their client and with the adapter; the shim calls `Release` on exit. L2CAP-only profiles (PSM, no channel) get NotSupported.
+- **AcquireWrite/AcquireNotify** return one end of a `SOCK_SEQPACKET` socketpair and the link MTU, as bluetoothd does. Each packet on the write socket becomes a write without response; notifications go to the notify socket as well as to `Value`. Closing the socket ends notifications. bleak uses AcquireNotify when `use_start_notify` is off.
+- **Pairing tests:** Bumble plays three BR/EDR devices (DisplayYesNo, KeyboardOnly, and one that pairs on its own). The test agent logs the passkey it shows and the number it confirms; the devices log what they compare or type, and the test checks both match.

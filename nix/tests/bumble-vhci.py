@@ -1159,6 +1159,98 @@ async def gatt_central(shared):
         log(f"failed: {e!r}")
 
 
+PAIR_LOG = "/run/bumble-pair.log"
+PASSKEY = "/run/bumble-passkey"
+PAIR_INCOMING = "/run/bumble-pair-incoming"
+
+
+def pair_log(line):
+    with open(PAIR_LOG, "a") as f:
+        f.write(line + "\n")
+    logger.info("pairing: %s", line)
+
+
+async def pairing_device(shared, address, name, io, cod, incoming=False):
+    """A BR/EDR device for the pairing tests with IO capability `io`. It
+    accepts numeric comparison, logging the number to PAIR_LOG; a keyboard
+    types the passkey the test writes to PASSKEY. With `incoming` it pairs
+    with Floss by itself when PAIR_INCOMING is written."""
+    from bumble import pairing, smp
+    from bumble.device import DeviceConfiguration
+
+    class Delegate(pairing.PairingDelegate):
+        def __init__(self):
+            super().__init__(io_capability=io)
+
+        async def accept(self):
+            return True
+
+        async def confirm(self, auto=False):
+            pair_log(f"{name} confirm")
+            return True
+
+        async def compare_numbers(self, number, digits):
+            pair_log(f"{name} compare {number:06d}")
+            return True
+
+        async def get_number(self):
+            for _ in range(300):
+                try:
+                    with open(PASSKEY) as f:
+                        n = int(f.read().strip())
+                    os.unlink(PASSKEY)
+                    pair_log(f"{name} typed {n:06d}")
+                    return n
+                except (FileNotFoundError, ValueError):
+                    await asyncio.sleep(0.1)
+            return None
+
+        async def display_number(self, number, digits):
+            pair_log(f"{name} display {number:06d}")
+
+    ctrl = controller.Controller(name, link=shared, public_address=address)
+    ctrl.lmp_features = (
+        F.EXTENDED_FEATURES
+        | F.ENCRYPTION
+        | F.EXTENDED_INQUIRY_RESPONSE
+        | F.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT
+        | F.SECURE_SIMPLE_PAIRING_HOST_SUPPORT
+    )
+    # Without Secure Connections, and without SMP over BR/EDR: see
+    # a2dp_headset.
+    config = DeviceConfiguration(
+        name=name, address=hci.Address(address), classic_enabled=True,
+        classic_sc_enabled=False, class_of_device=cod,
+    )
+    dev = Device.from_config_with_hci(config, ctrl, ctrl)
+    dev.pairing_config_factory = lambda _conn: pairing.PairingConfig(
+        sc=False, mitm=True, bonding=True, delegate=Delegate())
+    await dev.power_on()
+    dev.l2cap_channel_manager.deregister_fixed_channel(smp.SMP_BR_CID)
+    await dev.set_discoverable(True)
+    await dev.set_connectable(True)
+
+    async def pair_on_demand():
+        while True:
+            await asyncio.sleep(0.2)
+            try:
+                os.unlink(PAIR_INCOMING)
+            except FileNotFoundError:
+                continue
+            try:
+                conn = await dev.connect(FLOSS_ADDRESS, transport=PhysicalTransport.BR_EDR)
+                await conn.authenticate()
+                await conn.encrypt()
+                pair_log(f"{name} paired with Floss")
+            except Exception:
+                logger.exception("pairing with Floss failed")
+
+    if incoming:
+        asyncio.get_running_loop().create_task(pair_on_demand())
+    logger.info("%s %s: ready for pairing (io %s)", name, address, io.name)
+    return dev
+
+
 async def main():
     """One emulated controller attached to the kernel through /dev/vhci
     (hci0, public address F0:F0:F0:F0:F0:00) for Floss, and on the same
@@ -1198,6 +1290,20 @@ async def main():
 
     if "phone" in sys.argv[1:]:
         phone = await a2dp_phone(shared)  # noqa: F841 (keeps it alive)
+
+    if "pairing" in sys.argv[1:]:
+        from bumble.pairing import PairingDelegate as PD
+        pairing_devices = [  # noqa: F841 (keeps them alive)
+            # Numeric comparison, paired from Floss.
+            await pairing_device(shared, "F0:F0:F0:F0:F0:05", "bumble-confirm",
+                                 PD.DISPLAY_OUTPUT_AND_YES_NO_INPUT, 0x5A020C),
+            # A keyboard: Floss shows a passkey, the keyboard types it.
+            await pairing_device(shared, "F0:F0:F0:F0:F0:06", "bumble-keyboard",
+                                 PD.KEYBOARD_INPUT_ONLY, 0x002540),
+            # Numeric comparison, paired from the device (incoming).
+            await pairing_device(shared, "F0:F0:F0:F0:F0:07", "bumble-incoming",
+                                 PD.DISPLAY_OUTPUT_AND_YES_NO_INPUT, 0x5A020C, incoming=True),
+        ]
 
     await asyncio.get_running_loop().create_future()
 

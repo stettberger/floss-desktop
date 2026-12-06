@@ -86,8 +86,8 @@ same D-Bus API but have not been tried yet.
 - One adapter at a time (every `btadapterd` wants the same bus name).
 - A2DP codecs are SBC and AAC; LDAC and aptX are only stubs in Floss.
 - The shim covers adapters, devices, pairing, discovery, battery levels,
-  GATT (client and server) and LE advertising, not yet BlueZ' profile API
-  or AcquireWrite/AcquireNotify.
+  GATT (client and server, AcquireWrite/AcquireNotify), LE advertising and
+  BlueZ' profile API for RFCOMM profiles; L2CAP-only profiles are refused.
 - One PAN connection at a time, and Bluetooth's own speed: about 150 KB/s
   to a Pixel 9a, less while a keyboard is connected (see STATUS.md).
 - No phonebook or messages.
@@ -192,7 +192,9 @@ The VM tests emulate the controller and the remote devices with
 [Bumble](https://github.com/google/bumble) on `/dev/vhci`:
 
 - `module`: power, address, alias, LE discovery and pairing, disconnect and
-  removal with an unmodified `bluetoothctl`.
+  removal with an unmodified `bluetoothctl`; BR/EDR pairing through an
+  agent with numeric comparison, a passkey typed on an emulated keyboard,
+  and pairing started by the device.
 - `differential`: the same scenario against real bluetoothd and against Floss
   with the shim, comparing the D-Bus state after every step (report in
   `differential-report.txt`).
@@ -208,12 +210,14 @@ The VM tests emulate the controller and the remote devices with
   Last, a headset is paired while the phone is connected and has to
   become an output next to it.
 - `gatt`: an emulated LE peripheral is read, written and notified through
-  `org.bluez` with bleak and `bluetoothctl`; a GATT server application and
+  `org.bluez` with bleak and `bluetoothctl`, also over AcquireNotify and
+  AcquireWrite; a GATT server application and
   an advertisement registered over `org.bluez` are found and used by a
   second emulated device.
 - `pan`: an emulated phone offers a network access point; `Network1`
   connects to it, ping has to work both ways, and NetworkManager has to get
-  an address over DHCP.
+  an address over DHCP. A serial port profile registered over
+  `ProfileManager1` has to carry data both ways, connected by either side.
 
 The script builds only the test driver and runs the VM as your user through
 `/dev/kvm`, so `nixos-test` is not needed in nix.conf's `system-features`.

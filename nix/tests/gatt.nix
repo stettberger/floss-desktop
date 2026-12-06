@@ -72,9 +72,12 @@ pkgs.testers.runNixOSTest {
             print(out)
             assert "read hello" in out and "read after write floss" in out, out
             assert out.count("notified tick") == 3, out
+            assert out.count("acquired notification tick") == 3, out
+            assert "acquired write, mtu" in out, out
             written = machine.succeed("cat /run/bumble-gatt-written")
             assert "666c6f7373" in written, written           # floss
             assert "636f6d6d616e64" in written, written       # command
+            assert "6163717569726564" in written, written     # acquired
             # bleak disconnected: the link and the GATT objects are gone.
             machine.wait_until_succeeds(
                 f"busctl --system get-property org.bluez /org/bluez/hci0/dev_{peer.replace(':', '_')}"
@@ -100,8 +103,9 @@ pkgs.testers.runNixOSTest {
             )
             assert "ServicesResolved: yes" in out, out
             assert rw in out, out
-            # Value after bleak's last write ("command"), then ours ("bt").
-            assert "63 6f 6d 6d 61 6e 64" in out, out
+            # Value after the bleak script's last write ("acquired", through
+            # AcquireWrite), then ours ("bt").
+            assert "61 63 71 75 69 72 65 64" in out, out
             assert "62 74" in out, out
             machine.succeed("grep -q '^6274$' /run/bumble-gatt-written")
 

@@ -4,7 +4,10 @@
 
 Same setup as bumble-vhci.py (whose controller fixes it loads): a controller
 for Floss on /dev/vhci, and on the same virtual link a BR/EDR phone,
-"bumble-phone" at NAP_ADDRESS, that offers a PAN network access point (NAP).
+"bumble-phone" at NAP_ADDRESS, that offers a PAN network access point (NAP)
+and a serial port (SPP) for the ProfileManager1 test: it answers every
+line on an RFCOMM link with "pong from phone", and connects to Floss' own
+serial port when SPP_CONNECT is written.
 
 Bumble has no BNEP, so this is a minimal NAP side of BNEP 1.0 on L2CAP PSM
 15: it accepts the PANU's setup and filter requests and bridges Ethernet
@@ -25,7 +28,7 @@ vhci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vhci)
 
 import bumble.logging  # noqa: E402
-from bumble import controller, core, hci, l2cap, link, sdp, smp  # noqa: E402
+from bumble import controller, core, hci, l2cap, link, rfcomm, sdp, smp  # noqa: E402
 from bumble.device import Device, DeviceConfiguration  # noqa: E402
 
 logger = logging.getLogger("bumble-nap")
@@ -34,6 +37,9 @@ NAP_ADDRESS = "F0:F0:F0:F0:F0:04"
 NAP_NAME = "bumble-phone"
 TAP_NAME = "nap0"
 FRAMES = "/run/bumble-nap-frames"
+SPP_CONNECT = "/run/bumble-spp-connect"
+FLOSS_ADDRESS = "F0:F0:F0:F0:F0:00"
+SPP_UUID = "00001101-0000-1000-8000-00805F9B34FB"
 
 BNEP_PSM = 0x000F
 BNEP_MTU = 1691
@@ -237,8 +243,57 @@ async def phone(shared):
         channel.on("close", on_close)
 
     dev.create_l2cap_server(l2cap.ClassicChannelSpec(psm=BNEP_PSM, mtu=BNEP_MTU), on_channel)
+    serial_port(dev)
     logger.info("phone %s (%s): NAP ready, network on %s", NAP_ADDRESS, NAP_NAME, TAP_NAME)
     return dev
+
+
+def serial_port(dev):
+    """SPP both ways: answers what arrives, and opens Floss' SPP on demand."""
+
+    def attach(dlc, how):
+        def on_data(data):
+            logger.info("spp: got %r (%s)", bytes(data), how)
+            dlc.write(b"pong from phone\n")
+
+        dlc.sink = on_data
+
+    server = rfcomm.Server(dev)
+    channel = server.listen(lambda dlc: attach(dlc, "incoming"))
+    dev.sdp_service_records[0x00010002] = rfcomm.make_service_sdp_records(
+        0x00010002, channel, core.UUID(SPP_UUID))
+    logger.info("spp: serial port on RFCOMM channel %d", channel)
+
+    async def connect_on_demand():
+        while True:
+            await asyncio.sleep(0.2)
+            try:
+                os.unlink(SPP_CONNECT)
+            except FileNotFoundError:
+                continue
+            try:
+                conn = dev.find_connection_by_bd_addr(
+                    hci.Address(FLOSS_ADDRESS), transport=core.PhysicalTransport.BR_EDR)
+                if conn is None:
+                    conn = await dev.connect(FLOSS_ADDRESS, transport=core.PhysicalTransport.BR_EDR)
+                    await conn.authenticate()
+                    await conn.encrypt()
+                ch = await rfcomm.find_rfcomm_channel_with_uuid(conn, SPP_UUID)
+                logger.info("spp: Floss offers the serial port on channel %s", ch)
+                client = rfcomm.Client(conn)
+                mux = await client.start()
+                dlc = await mux.open_dlc(ch)
+                attach(dlc, "outgoing")
+                logger.info("spp: connected to Floss")
+                # Close the multiplexer again, so that Floss can open its
+                # own for the next test step.
+                await asyncio.sleep(5)
+                await client.shutdown()
+                logger.info("spp: closed")
+            except Exception:
+                logger.exception("spp: connecting to Floss failed")
+
+    asyncio.get_event_loop().create_task(connect_on_demand())
 
 
 async def main():

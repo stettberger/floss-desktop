@@ -8,7 +8,7 @@
 
 use crate::address::Address;
 use crate::backend::{
-    AdapterInfo, AddressType, Advertisement, AttStatus, Backend, BoxFut, DeviceInfo, DeviceType, Event,
+    AdapterInfo, AddressType, Advertisement, AttStatus, Backend, BoxFut, DeviceInfo, DeviceType, Event, Listen,
     GattService, PairingReply, PairingRequest, WriteKind,
 };
 use crate::floss_gatt::HciGatt;
@@ -293,6 +293,8 @@ pub struct Floss {
     batteries: Mutex<HashMap<i32, BatteryManagerProxy<'static>>>,
     /// GATT client/server and advertising, per adapter (floss_gatt.rs).
     gatt: Mutex<HashMap<i32, Arc<HciGatt>>>,
+    /// RFCOMM for ProfileManager1, per adapter (floss_socket.rs).
+    sockets: Mutex<HashMap<i32, Arc<crate::floss_socket::HciSockets>>>,
     pan: crate::pan::Pan,
 }
 
@@ -307,6 +309,7 @@ impl Floss {
             adapters: Mutex::new(HashMap::new()),
             batteries: Mutex::new(HashMap::new()),
             gatt: Mutex::new(HashMap::new()),
+            sockets: Mutex::new(HashMap::new()),
             pan: crate::pan::Pan::new(),
         }))
     }
@@ -322,6 +325,15 @@ impl Floss {
 
     async fn gatt(&self, hci: i32) -> Result<Arc<HciGatt>> {
         self.gatt
+            .lock()
+            .await
+            .get(&hci)
+            .cloned()
+            .ok_or_else(|| BluezError::NotReady(format!("hci{hci} is not powered")))
+    }
+
+    async fn sockets(&self, hci: i32) -> Result<Arc<crate::floss_socket::HciSockets>> {
+        self.sockets
             .lock()
             .await
             .get(&hci)
@@ -415,6 +427,12 @@ impl Floss {
             }
             Err(e) => warn!("hci{hci}: GATT: {e}"),
         }
+        match crate::floss_socket::HciSockets::new(&self.conn, hci, events.clone()).await {
+            Ok(s) => {
+                self.sockets.lock().await.insert(hci, s);
+            }
+            Err(e) => warn!("hci{hci}: sockets: {e}"),
+        }
         self.adapters.lock().await.insert(hci, adapter.clone());
         self.batteries.lock().await.insert(hci, battery);
         info!("attached to Floss adapter hci{hci}");
@@ -499,6 +517,9 @@ impl Floss {
             Note::HciEnabled(hci, false) => {
                 let a = self.adapters.lock().await.remove(&hci);
                 self.batteries.lock().await.remove(&hci);
+                if let Some(s) = self.sockets.lock().await.remove(&hci) {
+                    s.detach().await;
+                }
                 if let Some(g) = self.gatt.lock().await.remove(&hci) {
                     g.detach().await;
                 }
@@ -790,6 +811,18 @@ impl Backend for Floss {
 
     fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()> {
         Box::pin(self.pan.disconnect(addr))
+    }
+
+    fn socket_listen(&self, hci: i32, listen: Listen) -> BoxFut<'_, u64> {
+        Box::pin(async move { self.sockets(hci).await?.listen(listen).await })
+    }
+
+    fn socket_close(&self, hci: i32, listener: u64) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.sockets(hci).await?.close(listener).await })
+    }
+
+    fn socket_connect(&self, hci: i32, addr: Address, uuid: String) -> BoxFut<'_, std::os::fd::OwnedFd> {
+        Box::pin(async move { self.sockets(hci).await?.connect(addr, &uuid).await })
     }
 }
 
