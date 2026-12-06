@@ -65,6 +65,11 @@ clangStdenv.mkDerivation {
     # Linux) and serves it on a Unix socket for floss-desktop-system's
     # Network1 (sysprop bluetooth.profile.pan.panu.enabled, default on).
     ../patches/floss-pan.patch
+    # Source and sink side by side: a device neither side knows yet (a
+    # headset opening AVRCP first) goes by its SDP UUIDs, not by which side
+    # has peers; one A2DP link per side instead of one in total; and no null
+    # dereference on AVRCP_OPEN when a side is full.
+    ../patches/floss-a2dp-coexist.patch
   ];
 
   postPatch = ''

@@ -110,11 +110,10 @@ directions).
   - LE Audio (LC3) over Floss' `.lea_data`.
   - Phone audio with the Pixel 9a: music (44.1 kHz) with track info over
     MPRIS, and a 41 s call in mSBC (16 kHz) with the microphone fully
-    delivered. **Crash:** btadapterd segfaulted
-    (`BtifAvStateMachine::StateIdle::ProcessEvent`) when the soundcore
-    P40i connected right after the call, with the phone still using the
-    A2DP sink. That is likely sink/source coexistence from
-    `floss-a2dp-sink.patch`; not yet investigated. Echo
+    delivered. A headset connecting while the phone holds the A2DP sink
+    no longer crashes btadapterd, and both stay connected, one A2DP link
+    per side (`floss-a2dp-coexist.patch`). Echo
+    Echo
     cancellation (WebRTC) is only checked for routing in the VM, not for
     how well it cancels on real speakers. Only one SCO
     link at a time: a phone call and a headset call (`.sco_data`) at once

@@ -290,6 +290,26 @@ def on_hci_remote_name_request_command(self, command):
 
 
 controller.Controller.on_hci_remote_name_request_command = on_hci_remote_name_request_command
+
+
+_orig_create_connection = controller.Controller.on_hci_create_connection_command
+
+
+def on_hci_create_connection_command(self, command):
+    """Bumble refuses a BR/EDR Create Connection while an LE connection is
+    pending (CONTROLLER_BUSY). Real controllers page while they keep an LE
+    background connection armed, and Floss keeps one to every bonded phone
+    (its battery GATT client), so a second classic device could not be
+    paired. Hide the pending LE connection for the classic page."""
+    pending = self.pending_le_connection
+    self.pending_le_connection = None
+    try:
+        return _orig_create_connection(self, command)
+    finally:
+        self.pending_le_connection = pending
+
+
+controller.Controller.on_hci_create_connection_command = on_hci_create_connection_command
 controller.Controller.on_hci_set_connection_encryption_command = (
     on_hci_set_connection_encryption_command
 )
@@ -865,6 +885,7 @@ def phone_player(dev):
 
 AVRCP_VOLUME = "/run/bumble-avrcp-volume"
 AVRCP_PRESS = "/run/bumble-avrcp-press"
+AVRCP_FIRST = "/run/bumble-headset-avrcp-first"
 
 
 def avrcp_volume(dev):
@@ -903,6 +924,29 @@ def avrcp_volume(dev):
             protocol.notify_volume_changed(volume)
 
     asyncio.get_event_loop().create_task(buttons())
+
+    async def avrcp_first():
+        """Like the soundcore P40i: the headset connects to Floss and opens
+        AVRCP before any A2DP, when AVRCP_FIRST is written."""
+        while True:
+            await asyncio.sleep(0.2)
+            try:
+                os.unlink(AVRCP_FIRST)
+            except FileNotFoundError:
+                continue
+            try:
+                conn = dev.find_connection_by_bd_addr(
+                    hci.Address(FLOSS_ADDRESS), transport=PhysicalTransport.BR_EDR)
+                if conn is None:
+                    conn = await dev.connect(FLOSS_ADDRESS, transport=PhysicalTransport.BR_EDR)
+                    await conn.authenticate()
+                    await conn.encrypt()
+                await protocol.connect(conn)
+                logger.info("avrcp: opened first, without A2DP")
+            except Exception:
+                logger.exception("avrcp: opening first failed")
+
+    asyncio.get_event_loop().create_task(avrcp_first())
 
 
 def hands_free(dev):

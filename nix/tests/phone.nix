@@ -13,6 +13,8 @@ let
   phone = "F0:F0:F0:F0:F0:03";
   phonePath = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_03";
   node = "floss_phone.F0_F0_F0_F0_F0_03";
+  headset = "F0:F0:F0:F0:F0:02";
+  headsetPath = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_02";
 in
 pkgs.testers.runNixOSTest {
   name = "floss-phone";
@@ -23,7 +25,7 @@ pkgs.testers.runNixOSTest {
     boot.kernelModules = [ "hci_vhci" ];
 
     systemd.services.bumble-vhci.serviceConfig.ExecStart =
-      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} phone";
+      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} phone a2dp";
 
     services.pipewire = {
       enable = true;
@@ -314,6 +316,42 @@ pkgs.testers.runNixOSTest {
                 " | grep -q floss_call.F0_F0_F0_F0_F0_03",
                 timeout=30,
             )
+
+        with subtest("a headset opening AVRCP first while the phone is connected"):
+            # The soundcore P40i after a call: it opened AVRCP before A2DP,
+            # Floss put it on the sink side (the phone's), and btadapterd
+            # crashed on AVRCP_OPEN. Bond it first so its UUIDs are known.
+            # It has to become an output while the phone keeps the sink.
+            pid = machine.succeed("pgrep -x btadapterd").strip()
+            phone_gone = "journalctl -u 'btadapterd@*' | grep -c 'A2DP sink peer .*f0:03: connection state 0' || true"
+            phone_drops = machine.succeed(phone_gone).strip()
+            machine.succeed(
+                "busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/adapter"
+                " org.chromium.bluetooth.Bluetooth CreateBond 'a{sv}u' 2"
+                " address s ${headset} name s bumble-headset 1"
+            )
+            machine.wait_until_succeeds(
+                "busctl --system get-property org.bluez ${headsetPath} org.bluez.Device1 Paired"
+                " | grep -q true",
+                timeout=60,
+            )
+            machine.wait_until_succeeds(
+                "busctl --system get-property org.bluez ${headsetPath} org.bluez.Device1 UUIDs"
+                " | grep -qi 0000110b",
+                timeout=30,
+            )
+            machine.succeed("touch /run/bumble-headset-avrcp-first")
+            machine.wait_until_succeeds(
+                "journalctl -u bumble-vhci | grep -q 'avrcp: opened first'", timeout=60
+            )
+            # Floss opens A2DP to it after its 3 s AVRCP-without-AV timer.
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'headset ready: ${headset}'", timeout=60
+            )
+            assert machine.succeed("pgrep -x btadapterd").strip() == pid, "btadapterd restarted"
+            machine.fail("journalctl | grep -q 'btadapterd.*dumped core'")
+            # One A2DP link per side: the phone keeps the sink.
+            assert machine.succeed(phone_gone).strip() == phone_drops, "the phone's A2DP link dropped"
     finally:
         logs()
   '';

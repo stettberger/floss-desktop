@@ -1,0 +1,112 @@
+--- a/system/btif/src/btif_av.cc
++++ b/system/btif/src/btif_av.cc
+@@ -55,6 +55,7 @@
+ #include "btif/include/btif_common.h"
+ #include "btif/include/btif_profile_queue.h"
+ #include "btif/include/btif_rc.h"
++#include "btif/include/btif_storage.h"
+ #include "btif/include/btif_util.h"
+ #include "btif/include/stack_manager.h"
+ #include "btif_hf.h"
+@@ -1392,10 +1393,11 @@
+         break;
+     }
+   }
+-  const int sink_connected_peers_size = btif_av_sink.GetPeersCount();
++  // Floss: the sink's peers (a phone playing to us) do not count against the
++  // source's limit; a desktop plays to a headset while a phone plays to it.
+   log::info("connected={}, max_connected_peers_={}, sink_connected_peers_size={}", connected,
+             max_connected_peers_, btif_av_sink.GetPeersCount());
+-  return (connected + sink_connected_peers_size) < max_connected_peers_;
++  return connected < max_connected_peers_;
+ }
+ 
+ void BtifAvSource::DumpPeersInfo(int fd) {
+@@ -1690,10 +1692,11 @@
+         break;
+     }
+   }
+-  const int source_connected_peers_size = btif_av_source.GetPeersCount();
++  // Floss: the source's peers (headsets) do not count against the sink's
++  // limit, see BtifAvSource::AllowedToConnect.
+   log::info("connected={}, max_connected_peers_={}, source_connected_peers_size={}", connected,
+-            max_connected_peers_, source_connected_peers_size);
+-  return (connected + source_connected_peers_size) < max_connected_peers_;
++            max_connected_peers_, btif_av_source.GetPeersCount());
++  return connected < max_connected_peers_;
+ }
+ 
+ void BtifAvSink::DeleteIdlePeers() {
+@@ -1888,7 +1891,10 @@
+       if (peer_.IsSink() && !btif_av_source.AllowedToConnect(peer_.PeerAddress())) {
+         log::warn("Cannot connect as source to peer {}: too many connections", peer_.PeerAddress());
+         if (btif_av_src_sink_coexist_enabled()) {
+-          BTA_AvCloseRc((reinterpret_cast<tBTA_AV*>(p_data))->rc_open.rc_handle);
++          // Floss: AVRCP_OPEN (btif_av_connect_sink_delayed) has no data.
++          if (event == tBTA_AV_EVT::RC_OPEN && p_data != nullptr) {
++            BTA_AvCloseRc((reinterpret_cast<tBTA_AV*>(p_data))->rc_open.rc_handle);
++          }
+         } else {
+           btif_av_source_disconnect(peer_.PeerAddress());
+         }
+@@ -1896,7 +1902,10 @@
+       } else if (peer_.IsSource() && !btif_av_sink.AllowedToConnect(peer_.PeerAddress())) {
+         log::warn("Cannot connect as sink to peer {}: too many connections", peer_.PeerAddress());
+         if (btif_av_src_sink_coexist_enabled()) {
+-          BTA_AvCloseRc((reinterpret_cast<tBTA_AV*>(p_data))->rc_open.rc_handle);
++          // Floss: AVRCP_OPEN (btif_av_connect_sink_delayed) has no data.
++          if (event == tBTA_AV_EVT::RC_OPEN && p_data != nullptr) {
++            BTA_AvCloseRc((reinterpret_cast<tBTA_AV*>(p_data))->rc_open.rc_handle);
++          }
+         } else {
+           btif_av_sink_disconnect(peer_.PeerAddress());
+         }
+@@ -3268,6 +3277,31 @@
+   }
+ }
+ 
++// Floss on the Linux desktop: with source and sink side by side, a device
++// that neither side knows yet (AVRCP before A2DP, as headsets do) was put on
++// the side that already had peers: a headset connecting while a phone
++// streams to us landed on the sink side. Ask its stored SDP UUIDs first: a
++// headset offers only Audio Sink, a phone only Audio Source.
++static tAVDT_TSEP floss_peer_sep_from_uuids(const RawAddress& peer_address) {
++  Uuid uuids[BT_MAX_NUM_UUIDS];
++  bt_property_t prop = {BT_PROPERTY_UUIDS, sizeof(uuids), uuids};
++  if (btif_storage_get_remote_device_property(peer_address, &prop) != BT_STATUS_SUCCESS) {
++    return AVDT_TSEP_INVALID;
++  }
++  bool sink = false, source = false;
++  for (size_t i = 0; i < prop.len / sizeof(Uuid); i++) {
++    sink |= uuids[i] == Uuid::From16Bit(UUID_SERVCLASS_AUDIO_SINK);
++    source |= uuids[i] == Uuid::From16Bit(UUID_SERVCLASS_AUDIO_SOURCE);
++  }
++  if (sink && !source) {
++    return AVDT_TSEP_SNK;
++  }
++  if (source && !sink) {
++    return AVDT_TSEP_SRC;
++  }
++  return AVDT_TSEP_INVALID;
++}
++
+ static BtifAvPeer* btif_av_handle_both_peer(tAVDT_TSEP peer_sep, const RawAddress& peer_address,
+                                             tBTA_AV_HNDL bta_handle) {
+   BtifAvPeer* peer = nullptr;
+@@ -3284,7 +3318,15 @@
+           log::debug("peer_sep({}), create a new sink peer", peer_sep);
+           peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
+         } else {
+-          if (btif_av_source.GetPeersCount() != 0) {
++          tAVDT_TSEP known_sep = floss_peer_sep_from_uuids(peer_address);
++          if (known_sep == AVDT_TSEP_SNK) {
++            log::debug("peer_sep invalid, {} offers only Audio Sink: a new sink peer", peer_address);
++            peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++          } else if (known_sep == AVDT_TSEP_SRC) {
++            log::debug("peer_sep invalid, {} offers only Audio Source: a new source peer",
++                       peer_address);
++            peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++          } else if (btif_av_source.GetPeersCount() != 0) {
+             log::debug(
+                     "peer_sep invalid, and already has sink peer, so try create a new sink peer");
+             peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);

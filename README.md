@@ -205,6 +205,8 @@ The VM tests emulate the controller and the remote devices with
   reports its battery (it has to appear as `Battery1`), and gets a call that is answered over
   `org.floss_desktop_user.Phone1`; the caller's voice has to reach the
   speakers and a test microphone the phone, then the desktop hangs up.
+  Last, a headset is paired while the phone is connected and has to
+  become an output next to it.
 - `gatt`: an emulated LE peripheral is read, written and notified through
   `org.bluez` with bleak and `bluetoothctl`; a GATT server application and
   an advertisement registered over `org.bluez` are found and used by a
