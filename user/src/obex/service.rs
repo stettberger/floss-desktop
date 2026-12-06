@@ -580,7 +580,7 @@ async fn serve_incoming(sh: Arc<Shared>, sock: Socket) {
 /// Where the handle of our SDP record is kept, with the btadapterd it
 /// belongs to: Floss keeps the records of clients that went away.
 fn record_file() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("floss-pipewire-opp-sdp"))
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("floss-desktop-user-opp-sdp"))
 }
 
 /// Opens RFCOMM and L2CAP listeners and publishes one Object Push record

@@ -137,3 +137,7 @@ Found:
 - **Where the rest goes (btmon during laptop -> phone):** I-frames of 1010 bytes (ERTM MPS; window 10, Floss' defaults for sockets, the same on Android); the phone acknowledges every 2-4 frames. 296 pauses over 30 ms, about 13 s of 36 s; 254 of them end with Number of Completed Packets, i.e. the host waits for the controller to get packets out, not for the peer or for Floss. Without them it would be about 170 KB/s. Suspects: Wi-Fi coexistence on the MediaTek combo chip and the Keychron's 7.5 ms sniff interval cutting into 5-slot packets. Not tested.
 - **gate1:** `update` stopped floss-pipewire before asking for the sudo password; a forgotten password left file transfer down. It now asks first (`sudo -v`).
 
+
+## Renamed (2026-12-06)
+
+The two parts are now named after what they are: floss-bluez-shim became **floss-desktop-system** (`system/`), floss-pipewire, which by now also does file transfer, became **floss-desktop-user** (`user/`). Module options `services.floss.desktopSystem` and `services.floss.desktopUser`; the old `bluezShim` and `audio` options still work as aliases. scripts/gate1.sh became **scripts/try-floss.sh**; it moves `/var/lib/floss-gate1` to `/var/lib/try-floss` and removes the old unit and policy files on the next `up`/`update`/`down`. The remembered volumes move from `~/.local/state/floss-pipewire` on first start. Entries above keep the old names.

@@ -13,6 +13,15 @@ let
   stateDir = "/var/lib/bluetooth";
 in
 {
+  # Until 6.12.2026 the two parts were called floss-bluez-shim and
+  # floss-pipewire.
+  imports = [
+    (lib.mkRenamedOptionModule [ "services" "floss" "bluezShim" "enable" ] [ "services" "floss" "desktopSystem" "enable" ])
+    (lib.mkRenamedOptionModule [ "services" "floss" "bluezShim" "package" ] [ "services" "floss" "desktopSystem" "package" ])
+    (lib.mkRenamedOptionModule [ "services" "floss" "audio" "enable" ] [ "services" "floss" "desktopUser" "enable" ])
+    (lib.mkRenamedOptionModule [ "services" "floss" "audio" "package" ] [ "services" "floss" "desktopUser" "package" ])
+  ];
+
   options.services.floss = {
     enable = lib.mkEnableOption "the Floss Bluetooth stack instead of BlueZ";
 
@@ -23,40 +32,42 @@ in
       description = "The Floss package.";
     };
 
-    bluezShim = {
+    desktopSystem = {
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
         description = ''
-          Run floss-bluez-shim, which owns org.bluez and serves the BlueZ
+          Run floss-desktop-system, which owns org.bluez and serves the BlueZ
           D-Bus API on top of Floss, so that GNOME, KDE, blueman,
           bluetoothctl and UPower keep working.
         '';
       };
       package = lib.mkOption {
         type = lib.types.package;
-        default = flossPkgs.${pkgs.stdenv.hostPlatform.system}.floss-bluez-shim;
-        defaultText = lib.literalExpression "floss-bluez-shim";
-        description = "The shim package.";
+        default = flossPkgs.${pkgs.stdenv.hostPlatform.system}.floss-desktop-system;
+        defaultText = lib.literalExpression "floss-desktop-system";
+        description = "The floss-desktop-system package.";
       };
     };
 
-    audio = {
+    desktopUser = {
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
         description = ''
-          Run floss-pipewire in every user session that runs PipeWire. It
+          Run floss-desktop-user in every user session that runs PipeWire. It
           offers each headset Floss connects as a PipeWire sink and feeds
-          Floss' A2DP PCM socket. Users who play audio over Bluetooth must
-          be in the group `bluetooth-audio`, which owns the socket.
+          Floss' A2DP PCM socket, and it serves file transfer with phones
+          (org.bluez.obex) in place of obexd. Users who play audio over
+          Bluetooth must be in the group `bluetooth-audio`, which owns the
+          socket.
         '';
       };
       package = lib.mkOption {
         type = lib.types.package;
-        default = flossPkgs.${pkgs.stdenv.hostPlatform.system}.floss-pipewire;
-        defaultText = lib.literalExpression "floss-pipewire";
-        description = "The floss-pipewire package.";
+        default = flossPkgs.${pkgs.stdenv.hostPlatform.system}.floss-desktop-user;
+        defaultText = lib.literalExpression "floss-desktop-user";
+        description = "The floss-desktop-user package.";
       };
     };
 
@@ -98,7 +109,7 @@ in
     users.groups.mmc_service = { };
     # Floss gives its PCM sockets to this group if it exists
     # (audio_hal_interface/a2dp_encoding_uipc.cc).
-    users.groups.bluetooth-audio = lib.mkIf cfg.audio.enable { };
+    users.groups.bluetooth-audio = lib.mkIf cfg.desktopUser.enable { };
 
     systemd.tmpfiles.rules = [
       "d ${stateDir} 0700 root root -"
@@ -106,7 +117,7 @@ in
       # Floss' device quirks; it looks for them only here.
       "L+ ${stateDir}/interop_database.conf - - - - ${cfg.package.src}/system/conf/interop_database.conf"
       "d /run/bluetooth 0755 root root -"
-    ] ++ lib.optionals cfg.audio.enable [
+    ] ++ lib.optionals cfg.desktopUser.enable [
       # Floss creates the sockets but not the directory.
       "d /run/bluetooth/audio 2770 root bluetooth-audio -"
     ];
@@ -159,10 +170,10 @@ in
 
     # The package brings Floss' policies, MMC's included (mmc_service owns
     # its name, root and bluetooth may call it).
-    services.dbus.packages = [ cfg.package ] ++ lib.optional cfg.audio.enable
-      # btadapterd (root) calls back into floss-pipewire, a user's
+    services.dbus.packages = [ cfg.package ] ++ lib.optional cfg.desktopUser.enable
+      # btadapterd (root) calls back into floss-desktop-user, a user's
       # connection; the default policy forbids method calls to it.
-      (pkgs.writeTextDir "share/dbus-1/system.d/floss-pipewire.conf" ''
+      (pkgs.writeTextDir "share/dbus-1/system.d/floss-desktop-user.conf" ''
         <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
          "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
         <busconfig>
@@ -173,8 +184,8 @@ in
           </policy>
         </busconfig>
       '')
-      ++ lib.optional cfg.bluezShim.enable
-      (pkgs.writeTextDir "share/dbus-1/system.d/floss-bluez-shim.conf" ''
+      ++ lib.optional cfg.desktopSystem.enable
+      (pkgs.writeTextDir "share/dbus-1/system.d/floss-desktop-system.conf" ''
         <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
          "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
         <busconfig>
@@ -189,8 +200,8 @@ in
         </busconfig>
       '');
 
-    systemd.services.floss-bluez-shim = lib.mkIf cfg.bluezShim.enable {
-      description = "BlueZ D-Bus API on top of Floss";
+    systemd.services.floss-desktop-system = lib.mkIf cfg.desktopSystem.enable {
+      description = "Floss on the desktop, system part: the BlueZ D-Bus API";
       # Not bluetooth.target: a unit wanted by a target is ordered before it,
       # btmanagerd after it, and After=btmanagerd would close a cycle.
       wantedBy = [ "multi-user.target" ];
@@ -199,26 +210,26 @@ in
       serviceConfig = {
         Type = "dbus";
         BusName = "org.bluez";
-        ExecStart = lib.getExe cfg.bluezShim.package;
+        ExecStart = lib.getExe cfg.desktopSystem.package;
         Restart = "on-failure";
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
         NoNewPrivileges = true;
-        StateDirectory = "floss-bluez-shim";
+        StateDirectory = "floss-desktop-system";
       };
       unitConfig.Conflicts = [ "bluetooth.service" ];
     };
 
-    systemd.user.services.floss-pipewire = lib.mkIf cfg.audio.enable {
-      description = "PipeWire sinks for Bluetooth headsets on Floss";
+    systemd.user.services.floss-desktop-user = lib.mkIf cfg.desktopUser.enable {
+      description = "Floss on the desktop, user part: audio, file transfer";
       wantedBy = [ "pipewire.service" ];
       after = [ "pipewire.service" ];
       bindsTo = [ "pipewire.service" ];
       # Not for the display manager's session.
       unitConfig.ConditionUser = "!@system";
       serviceConfig = {
-        ExecStart = lib.getExe cfg.audio.package;
+        ExecStart = lib.getExe cfg.desktopUser.package;
         Restart = "on-failure";
         RestartSec = 2;
       };

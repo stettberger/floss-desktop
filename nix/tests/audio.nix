@@ -1,6 +1,6 @@
-# End-to-end audio: PipeWire -> floss-pipewire -> Floss (AAC, A2DP) -> an
+# End-to-end audio: PipeWire -> floss-desktop-user -> Floss (AAC, A2DP) -> an
 # emulated headset, and calls: the headset's microphone (HFP, SCO) ->
-# Floss -> floss-pipewire -> PipeWire and back. The headset is a Bumble A2DP
+# Floss -> floss-desktop-user -> PipeWire and back. The headset is a Bumble A2DP
 # sink (SBC and AAC), HFP hands-free unit and AVRCP target with absolute
 # volume on the same virtual link as Floss' controller (bumble-vhci.py
 # a2dp hfp aac); it counts the media packets it receives and sends a 1 kHz
@@ -35,10 +35,10 @@ pkgs.testers.runNixOSTest {
       linger = true;
       extraGroups = [ "bluetooth-audio" ];
     };
-    systemd.user.services.floss-pipewire.environment = {
-      RUST_LOG = "floss_pipewire=debug";
+    systemd.user.services.floss-desktop-user.environment = {
+      RUST_LOG = "floss_desktop_user=debug";
       # Far from where the ring would sit on its own (see the latency subtest).
-      FLOSS_PIPEWIRE_RING_TARGET_MS = "80";
+      FLOSS_DESKTOP_USER_RING_TARGET_MS = "80";
     };
 
     environment.systemPackages = [ pkgs.bluez pkgs.sox pkgs.pipewire ];
@@ -64,7 +64,7 @@ pkgs.testers.runNixOSTest {
     machine.systemctl("start bumble-vhci.service")
     machine.wait_until_succeeds("test -e /sys/class/bluetooth/hci0", timeout=30)
     machine.systemctl("start btmanagerd.service")
-    machine.wait_for_unit("floss-bluez-shim.service")
+    machine.wait_for_unit("floss-desktop-system.service")
 
     try:
         with subtest("adapter on"):
@@ -76,11 +76,11 @@ pkgs.testers.runNixOSTest {
             machine.succeed("bluetoothctl power on")
             machine.wait_until_succeeds("bluetoothctl show | grep -q 'Powered: yes'", timeout=120)
 
-        with subtest("floss-pipewire runs in the user session and registers with Floss"):
+        with subtest("floss-desktop-user runs in the user session and registers with Floss"):
             machine.succeed("stat -c '%a %G' /run/bluetooth/audio | grep -q '2770 bluetooth-audio'")
             machine.wait_for_unit("user@1000.service")
             user("systemctl --user start wireplumber.service")
-            machine.wait_for_unit("floss-pipewire.service", "alice")
+            machine.wait_for_unit("floss-desktop-user.service", "alice")
             machine.wait_until_succeeds(
                 "journalctl _UID=1000 | grep -q 'registered with Floss media on hci0'", timeout=60
             )
@@ -202,8 +202,8 @@ pkgs.testers.runNixOSTest {
         with subtest("after a restart of the bridge the headset keeps hardware volume"):
             # Floss does not say so for a headset that is already connected;
             # the bridge remembers it.
-            machine.succeed("test -s /home/alice/.local/state/floss-pipewire/absolute-volume")
-            user("systemctl --user restart floss-pipewire.service")
+            machine.succeed("test -s /home/alice/.local/state/floss-desktop-user/absolute-volume")
+            user("systemctl --user restart floss-desktop-user.service")
             machine.wait_until_succeeds(
                 "test $(journalctl _UID=1000 | grep -c 'sink for ${headset} .*volume in the headset') -ge 1",
                 timeout=60,

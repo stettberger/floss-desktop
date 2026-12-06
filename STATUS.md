@@ -9,10 +9,10 @@ findings: [docs/journal.md](docs/journal.md).
 |---|---|---|
 | Sources | Floss pinned to `android-17.0.0_r2`, helper repos pinned to the revisions from `build.py` and the dpkg scripts ([nix/sources.nix](nix/sources.nix)) | `nix build` |
 | **Floss** (btmanagerd, btadapterd, btclient, MMC codec service) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
-| NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-pipewire` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
-| Shim `org.bluez` ([shim/](shim/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 unit tests, VM test, comparison with bluetoothd, hardware |
-| `floss-pipewire` ([audio/](audio/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex` | 30 unit tests, VM test `audio`, hardware |
-| Gate 1 ([scripts/gate1.sh](scripts/gate1.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
+| NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-desktop-user` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
+| Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 unit tests, VM test, comparison with bluetoothd, hardware |
+| `floss-desktop-user` ([user/](user/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex` | 30 unit tests, VM test `audio`, hardware |
+| try-floss ([scripts/try-floss.sh](scripts/try-floss.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
 
 **Tested hardware:** MediaTek controller 0e8d:e616 (kernel ≥ 6.16 for
 SCO), Keychron K5 Pro (typing over Bluetooth), soundcore P40i (AAC,
@@ -21,7 +21,7 @@ directions).
 
 ## Tests
 
-- **Unit tests:** `cargo test` in `shim/` and `audio/`.
+- **Unit tests:** `cargo test` in `system/` and `user/`.
 - **VM tests** (`scripts/vm-test.sh [module|differential|audio]`, log in
   `vm-test-*.log`): Bumble emulates controller and remote devices on
   `/dev/vhci`.
@@ -45,12 +45,12 @@ directions).
   controller reset. On Dec 5 it ran stably. Needs a btmon capture.
 - **Keyboard repeated characters** (Dec 6): The controller delivered the
   Keychron's HID reports only in batches every 1.952 s. Cause
-  unknown; a full restart of the stack (`gate1.sh update`, not
+  unknown; a full restart of the stack (`try-floss.sh update`, not
   just btadapterd) fixed it. Findings in the journal.
 - **Headphone latency is estimated:** The P40i sends no Delay Report; the
   bridge assumes 150 ms. To measure: click over headphones and
   laptop speakers, record with a microphone.
-- **`gate1 down`/`up` loses pairings** that were made only under Floss
+- **`try-floss.sh down`/`up` loses pairings** that were made only under Floss
   (`down` restores the BlueZ backup). Pair the device again.
 - **Only one adapter at a time:** Every btadapterd wants
   `org.chromium.bluetooth`.
@@ -105,7 +105,7 @@ directions).
   its own build.
 - **Shim and Floss run side by side:** The shim owns `org.bluez`.
   It stores Trusted and Blocked itself
-  (`/var/lib/floss-bluez-shim/devices`), Pairable only in memory; Floss'
+  (`/var/lib/floss-desktop-system/devices`), Pairable only in memory; Floss'
   SSP policy follows Pairable.
 - **Audio as a PipeWire client in Rust** (pipewire-rs) instead of an SPA
   plugin in C. Floss encodes itself and takes PCM; the bridge selects AAC
@@ -113,16 +113,16 @@ directions).
 - **Bumble instead of btvirt** for the VM tests; the workarounds are
   explained in [nix/tests/bumble-vhci.py](nix/tests/bumble-vhci.py).
 
-## `floss-pipewire` settings
+## `floss-desktop-user` settings
 
 | Variable | Effect |
 |---|---|
-| `RUST_LOG=floss_pipewire=debug` | verbose log (volume, ring fill level, links) |
-| `FLOSS_PIPEWIRE_CODEC=sbc` | stay with SBC instead of requesting AAC |
-| `FLOSS_PIPEWIRE_HEADSET_DELAY_MS` | headphone latency without Delay Report (default 150) |
-| `FLOSS_PIPEWIRE_RING_TARGET_MS` | target fill level of the ring (default 25), for large quanta |
-| `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS` | bit mask of disabled call codecs (2 mSBC, 4 LC3) |
-| `FLOSS_PIPEWIRE_SCO_DUMP=<file>` | write raw data from the SCO socket to a file |
+| `RUST_LOG=floss_desktop_user=debug` | verbose log (volume, ring fill level, links) |
+| `FLOSS_DESKTOP_USER_CODEC=sbc` | stay with SBC instead of requesting AAC |
+| `FLOSS_DESKTOP_USER_HEADSET_DELAY_MS` | headphone latency without Delay Report (default 150) |
+| `FLOSS_DESKTOP_USER_RING_TARGET_MS` | target fill level of the ring (default 25), for large quanta |
+| `FLOSS_DESKTOP_USER_SCO_DISABLED_CODECS` | bit mask of disabled call codecs (2 mSBC, 4 LC3) |
+| `FLOSS_DESKTOP_USER_SCO_DUMP=<file>` | write raw data from the SCO socket to a file |
 
 Floss' own debug log: `busctl --system call org.chromium.bluetooth
 /org/chromium/bluetooth/hci0/logging org.chromium.bluetooth.Logging

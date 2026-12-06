@@ -1,12 +1,12 @@
 [package]
-name = "floss-bluez-shim"
+name = "floss-desktop-system"
 version = "0.1.0"
 edition = "2021"
 description = "Exports the BlueZ D-Bus API (org.bluez) on top of the Floss Bluetooth stack"
 license = "Apache-2.0"
 
 [[bin]]
-name = "floss-bluez-shim"
+name = "floss-desktop-system"
 path = "src/main.rs"
 
 [dependencies]

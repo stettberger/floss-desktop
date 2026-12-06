@@ -70,13 +70,20 @@ pub struct Remembered {
 }
 
 impl Remembered {
-    /// `$XDG_STATE_HOME/floss-pipewire/absolute-volume`, else under
+    /// `$XDG_STATE_HOME/floss-desktop-user/absolute-volume`, else under
     /// `~/.local/state`.
     pub fn load() -> Remembered {
         let dir = std::env::var_os("XDG_STATE_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/state")));
-        Remembered::at(dir.map(|d| d.join("floss-pipewire/absolute-volume")))
+        let Some(dir) = dir else { return Remembered::at(None) };
+        let path = dir.join("floss-desktop-user/absolute-volume");
+        // Until 6.12.2026 this daemon was floss-pipewire.
+        let old = dir.join("floss-pipewire");
+        if !path.exists() && old.join("absolute-volume").exists() {
+            let _ = std::fs::rename(&old, dir.join("floss-desktop-user"));
+        }
+        Remembered::at(Some(path))
     }
 
     pub fn at(path: Option<std::path::PathBuf>) -> Remembered {
@@ -140,7 +147,7 @@ mod tests {
 
     #[test]
     fn remembers_across_loads() {
-        let dir = std::env::temp_dir().join(format!("floss-pipewire-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("floss-desktop-user-test-{}", std::process::id()));
         let path = dir.join("sub/absolute-volume");
         let mut r = Remembered::at(Some(path.clone()));
         assert!(!r.contains("f0:f0:f0:aa:bb:0c"));

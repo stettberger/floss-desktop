@@ -1,5 +1,5 @@
 # Differential test: the same scenario against real bluetoothd and against
-# Floss + floss-bluez-shim, both on the emulated controller and Bumble peer
+# Floss + floss-desktop-system, both on the emulated controller and Bumble peer
 # from bumble-vhci.py. After every step it takes a GetManagedObjects snapshot
 # on both machines and compares them.
 #

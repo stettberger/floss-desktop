@@ -22,7 +22,7 @@ pkgs.testers.runNixOSTest {
 
     # bluetoothctl as an unchanged BlueZ client; bluetoothd stays off.
     environment.systemPackages = [ pkgs.bluez ];
-    systemd.services.floss-bluez-shim.environment.RUST_LOG = "debug,zbus=info";
+    systemd.services.floss-desktop-system.environment.RUST_LOG = "debug,zbus=info";
   };
 
   testScript = ''
@@ -52,7 +52,7 @@ pkgs.testers.runNixOSTest {
 
     def logs():
         print(machine.execute(
-            "journalctl -u btmanagerd -u 'btadapterd@*' -u floss-bluez-shim --no-pager | tail -80;"
+            "journalctl -u btmanagerd -u 'btadapterd@*' -u floss-desktop-system --no-pager | tail -80;"
             " systemctl status bumble-vhci --no-pager; ls /sys/class/bluetooth;"
             " echo vhci-fds:; ls -l /proc/$(systemctl show -p MainPID --value bumble-vhci)/fd | grep -c vhci;"
             " journalctl -k --no-pager | grep -i -e bluetooth -e hci -e vhci | tail -20"
@@ -60,7 +60,7 @@ pkgs.testers.runNixOSTest {
 
     try:
         with subtest("shim owns org.bluez and shows hci0"):
-            machine.wait_for_unit("floss-bluez-shim.service")
+            machine.wait_for_unit("floss-desktop-system.service")
             machine.wait_until_succeeds(
                 "busctl --system call org.bluez / org.freedesktop.DBus.ObjectManager GetManagedObjects"
                 " | grep -q /org/bluez/hci0",

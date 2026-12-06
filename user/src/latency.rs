@@ -33,7 +33,7 @@ pub const SOCK_TARGET: Duration = Duration::from_millis(50);
 /// Floss: a tick from reading the socket to the radio.
 pub const FLOSS: Duration = Duration::from_millis(20);
 /// The headset, when it sends no delay report. Measured on a soundcore P40i
-/// (AAC); FLOSS_PIPEWIRE_HEADSET_DELAY_MS overrides.
+/// (AAC); FLOSS_DESKTOP_USER_HEADSET_DELAY_MS overrides.
 pub const HEADSET_DEFAULT: Duration = Duration::from_millis(150);
 
 pub fn bytes(d: Duration) -> usize {
@@ -75,9 +75,9 @@ impl Flow {
     }
 }
 
-/// RING_TARGET, or FLOSS_PIPEWIRE_RING_TARGET_MS (for a large quantum).
+/// RING_TARGET, or FLOSS_DESKTOP_USER_RING_TARGET_MS (for a large quantum).
 pub fn ring_target() -> Duration {
-    std::env::var("FLOSS_PIPEWIRE_RING_TARGET_MS")
+    std::env::var("FLOSS_DESKTOP_USER_RING_TARGET_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .map(Duration::from_millis)
@@ -85,7 +85,7 @@ pub fn ring_target() -> Duration {
 }
 
 pub fn headset_default() -> Duration {
-    std::env::var("FLOSS_PIPEWIRE_HEADSET_DELAY_MS")
+    std::env::var("FLOSS_DESKTOP_USER_HEADSET_DELAY_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .map(Duration::from_millis)

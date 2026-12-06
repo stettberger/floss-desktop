@@ -26,7 +26,7 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
-        # PipeWire -> floss-pipewire -> Floss -> emulated A2DP headset.
+        # PipeWire -> floss-desktop-user -> Floss -> emulated A2DP headset.
         audio = import ./nix/tests/audio.nix {
           inherit pkgs;
           module = self.nixosModules.default;

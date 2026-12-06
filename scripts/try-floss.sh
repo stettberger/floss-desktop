@@ -1,82 +1,103 @@
 #!/usr/bin/env bash
-# Gate 1: Floss + floss-bluez-shim on this (non-NixOS) machine's real
-# controller, without installing anything.
+# try-floss: Floss with floss-desktop-system (org.bluez) and
+# floss-desktop-user (audio, file transfer) on this (non-NixOS) machine's
+# real controller, without installing anything.
 #
-#   scripts/gate1.sh up      build (as you), then via sudo: back up
+#   scripts/try-floss.sh up      build (as you), then via sudo: back up
 #                            /var/lib/bluetooth, block bluetoothd, start
-#                            Floss and the shim from the Nix store; then,
-#                            as you, floss-pipewire (headsets as PipeWire
-#                            sinks) as a transient user unit
-#   scripts/gate1.sh down    via sudo: stop them, restore /var/lib/bluetooth,
+#                            Floss and floss-desktop-system from the Nix
+#                            store; then, as you, floss-desktop-user (audio,
+#                            file transfer) as a transient user unit
+#   scripts/try-floss.sh down    via sudo: stop them, restore /var/lib/bluetooth,
 #                            remove everything "up" added
-#   scripts/gate1.sh update  while up: build again and restart everything
+#   scripts/try-floss.sh update  while up: build again and restart everything
 #                            on the new builds; keeps /var/lib/bluetooth,
 #                            so pairings made under Floss stay
-#   scripts/gate1.sh status  (as you) what runs, what org.bluez shows
+#   scripts/try-floss.sh status  (as you) what runs, what org.bluez shows
 #
 # What "up" touches:
-#   /run/systemd/system/{btmanagerd,btadapterd@,floss-bluez-shim,floss-mmc}.service
+#   /run/systemd/system/{btmanagerd,btadapterd@,floss-desktop-system,floss-mmc}.service
 #   /run/bluetooth/audio                            (Floss' PCM sockets; group
 #                                                    of the calling user)
 #   systemctl mask --runtime bluetooth.service     (both gone after a reboot)
-#   systemctl --user mask --runtime obex.service   (floss-pipewire takes
+#   systemctl --user mask --runtime obex.service   (floss-desktop-user takes
 #                                                    org.bluez.obex)
-#   /etc/dbus-1/system.d/floss-gate1-*.conf         (D-Bus reads no /run)
+#   /etc/dbus-1/system.d/try-floss-*.conf         (D-Bus reads no /run)
 #   /var/lib/bluetooth                              (Floss writes its config
 #                                                    there; backed up first)
-#   /var/lib/floss-gate1/                           (backup, shim state,
+#   /var/lib/try-floss/                             (backup, state of
+#                                                    floss-desktop-system,
 #                                                    pairings of absent adapters)
 # "down" removes all of it and restores /var/lib/bluetooth from the backup.
 # It does not start bluetoothd; `systemctl start bluetooth` does that.
 set -euo pipefail
 
-STATE=/var/lib/floss-gate1
+STATE=/var/lib/try-floss
 BACKUP=$STATE/var-lib-bluetooth.tar
 UNITS=/run/systemd/system
 POLICY=/etc/dbus-1/system.d
 here=$(cd "$(dirname "$0")/.." && pwd)
 
-die() { echo "gate1: $*" >&2; exit 1; }
-say() { echo "gate1: $*"; }
+die() { echo "try-floss: $*" >&2; exit 1; }
+say() { echo "try-floss: $*"; }
 
 as_root() {
     # Build as the calling user (root's Nix may differ), then come back as root
     # with the store paths.
     local cmd=$1
     [ "$(id -u)" -eq 0 ] && die "run as your user; the script calls sudo itself"
-    say "building Floss and the shim"
-    local floss shim audio src
+    say "building Floss, floss-desktop-system and floss-desktop-user"
+    local floss sys user src
     floss=$(nix build --no-link --print-out-paths "$here#floss")
-    shim=$(nix build --no-link --print-out-paths "$here#floss-bluez-shim")
-    audio=$(nix build --no-link --print-out-paths "$here#floss-pipewire")
+    sys=$(nix build --no-link --print-out-paths "$here#floss-desktop-system")
+    user=$(nix build --no-link --print-out-paths "$here#floss-desktop-user")
     src=$(nix build --no-link --print-out-paths "$here#floss.src")
-    # Ask for the password first: floss-pipewire stays up until sudo works.
+    # Ask for the password first: floss-desktop-user stays up until sudo works.
     sudo -v
-    [ "$cmd" != up ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
-    sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)" "$src"
+    [ "$cmd" != up ] && systemctl --user stop floss-desktop-user.service 2>/dev/null || true
+    systemctl --user stop floss-pipewire.service 2>/dev/null || true   # old name
+    sudo "$here/scripts/try-floss.sh" "_$cmd" "$floss" "$sys" "$(id -gn)" "$src"
     if [ "$cmd" = down ]; then
         systemctl --user unmask --runtime obex.service 2>/dev/null || true
     else
         # obexd cannot work under Floss (kernel sockets, bluetoothd's
-        # ProfileManager1); floss-pipewire serves org.bluez.obex instead.
+        # ProfileManager1); floss-desktop-user serves org.bluez.obex instead.
         systemctl --user mask --runtime --now obex.service 2>/dev/null || true
-        say "starting floss-pipewire in your session"
-        systemctl --user reset-failed floss-pipewire.service 2>/dev/null || true
-        systemd-run --user --quiet --unit=floss-pipewire -p Restart=on-failure \
-            -p RestartSec=2 "$audio/bin/floss-pipewire"
-        say "its log: journalctl --user -u floss-pipewire -f"
+        say "starting floss-desktop-user in your session"
+        systemctl --user reset-failed floss-desktop-user.service 2>/dev/null || true
+        systemd-run --user --quiet --unit=floss-desktop-user -p Restart=on-failure \
+            -p RestartSec=2 "$user/bin/floss-desktop-user"
+        say "its log: journalctl --user -u floss-desktop-user -f"
+    fi
+}
+
+# This script was scripts/gate1.sh, the components floss-bluez-shim and
+# floss-pipewire: take over a system brought up under the old names.
+OLD_STATE=/var/lib/floss-gate1
+migrate_old_names() {
+    if [ -e "$UNITS/floss-bluez-shim.service" ]; then
+        say "replacing floss-bluez-shim (old name)"
+        systemctl stop floss-bluez-shim.service 2>/dev/null || true
+        rm -f "$UNITS/floss-bluez-shim.service"
+        systemctl reset-failed floss-bluez-shim 2>/dev/null || true
+    fi
+    rm -f "$POLICY"/floss-gate1-*.conf
+    if [ -d "$OLD_STATE" ] && [ ! -e "$STATE" ]; then
+        say "moving $OLD_STATE to $STATE"
+        mv "$OLD_STATE" "$STATE"
+        if [ -d "$STATE/shim" ]; then mv "$STATE/shim" "$STATE/system"; fi
     fi
 }
 
 stop_floss() {
-    systemctl stop floss-bluez-shim.service btmanagerd.service 2>/dev/null || true
+    systemctl stop floss-desktop-system.service btmanagerd.service 2>/dev/null || true
     systemctl stop 'btadapterd@*.service' 2>/dev/null || true
     systemctl stop floss-mmc.service 2>/dev/null || true
 }
 
 # D-Bus policies, units and the audio directory for these store paths.
 install_floss() {
-    local floss=$1 shim=$2 group=$3 src=$4
+    local floss=$1 sys=$2 group=$3 src=$4
     # Floss' device quirks, from its source; it looks for them only in
     # /var/lib/bluetooth ('down' restores the backup, dropping the link).
     if [ -f "$src/system/conf/interop_database.conf" ]; then
@@ -84,8 +105,8 @@ install_floss() {
     fi
     say "D-Bus policies"
     install -m 0644 "$floss/share/dbus-1/system.d/org.chromium.bluetooth.conf" \
-        "$POLICY/floss-gate1-org.chromium.bluetooth.conf"
-    cat > "$POLICY/floss-gate1-shim.conf" <<'EOF'
+        "$POLICY/try-floss-org.chromium.bluetooth.conf"
+    cat > "$POLICY/try-floss-system.conf" <<'EOF'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
@@ -99,9 +120,9 @@ install_floss() {
   </policy>
 </busconfig>
 EOF
-    # Floss (root) calls back into floss-pipewire, a user's connection; the
+    # Floss (root) calls back into floss-desktop-user, a user's connection; the
     # default policy forbids method calls to it.
-    cat > "$POLICY/floss-gate1-audio.conf" <<'EOF'
+    cat > "$POLICY/try-floss-user.conf" <<'EOF'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
@@ -112,9 +133,9 @@ EOF
   </policy>
 </busconfig>
 EOF
-    # MMC: Floss' out-of-process codecs (AAC). Root here, so gate1 needs no
+    # MMC: Floss' out-of-process codecs (AAC). Root here, so try-floss needs no
     # system user; the NixOS module runs it as its own user.
-    cat > "$POLICY/floss-gate1-mmc.conf" <<'EOF'
+    cat > "$POLICY/try-floss-mmc.conf" <<'EOF'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
@@ -131,9 +152,9 @@ EOF
         sed 's/^\[Unit\]$/[Unit]\nConflicts=bluetooth.service/' \
             "$floss/lib/systemd/system/$u" > "$UNITS/$u"
     done
-    cat > "$UNITS/floss-bluez-shim.service" <<EOF
+    cat > "$UNITS/floss-desktop-system.service" <<EOF
 [Unit]
-Description=BlueZ D-Bus API on top of Floss (gate1)
+Description=BlueZ D-Bus API on top of Floss (try-floss)
 After=btmanagerd.service
 Requires=btmanagerd.service
 Conflicts=bluetooth.service
@@ -141,14 +162,14 @@ Conflicts=bluetooth.service
 [Service]
 Type=dbus
 BusName=org.bluez
-ExecStart=$shim/bin/floss-bluez-shim
-Environment=RUST_LOG=floss_bluez_shim=debug,info
-Environment=STATE_DIRECTORY=$STATE/shim
+ExecStart=$sys/bin/floss-desktop-system
+Environment=RUST_LOG=floss_desktop_system=debug,info
+Environment=STATE_DIRECTORY=$STATE/system
 Restart=on-failure
 EOF
     cat > "$UNITS/floss-mmc.service" <<EOF
 [Unit]
-Description=Floss media codecs (MMC, gate1)
+Description=Floss media codecs (MMC, try-floss)
 Conflicts=bluetooth.service
 
 [Service]
@@ -158,7 +179,7 @@ ExecStart=$floss/libexec/bluetooth/mmc_service
 RuntimeDirectory=mmc/sockets
 Restart=on-failure
 EOF
-    install -d -m 0700 "$STATE/shim"
+    install -d -m 0700 "$STATE/system"
     install -d -m 0755 /run/bluetooth
     # Floss creates its PCM sockets here with mode 0770 and gives them to
     # group bluetooth-audio if that exists; otherwise the setgid directory
@@ -169,9 +190,9 @@ EOF
 }
 
 do_up() {
-    local floss=$1 shim=$2 group=$3 src=$4
+    local floss=$1 sys=$2 group=$3 src=$4
     [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
-    [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
+    [ -x "$sys/bin/floss-desktop-system" ] || die "no floss-desktop-system in $sys"
     [ -e "$BACKUP" ] && die "$BACKUP exists: already up? Run 'down' first."
     compgen -G '/sys/class/bluetooth/hci*' >/dev/null || die "no Bluetooth controller"
 
@@ -207,7 +228,7 @@ do_up() {
         btmgmt --index "${h##*hci}" power off >/dev/null 2>&1 || true
     done
 
-    install_floss "$floss" "$shim" "$group" "$src"
+    install_floss "$floss" "$sys" "$group" "$src"
 
     # Pairings stored by BlueZ: Floss imports them only when it is switched
     # from BlueZ to Floss (see nix/module.nix).
@@ -225,23 +246,23 @@ do_up() {
         busctl --system call org.chromium.bluetooth.Manager /org/chromium/bluetooth/Manager \
             org.chromium.bluetooth.Manager SetFlossEnabled b true || say "migration call failed"
     fi
-    say "starting the shim"
-    systemctl start floss-bluez-shim.service
-    say "up. Logs: journalctl -u btmanagerd -u 'btadapterd@*' -u floss-bluez-shim -f"
-    say "back to before: scripts/gate1.sh down"
+    say "starting floss-desktop-system"
+    systemctl start floss-desktop-system.service
+    say "up. Logs: journalctl -u btmanagerd -u 'btadapterd@*' -u floss-desktop-system -f"
+    say "back to before: scripts/try-floss.sh down"
 }
 
 do_down() {
-    say "stopping Floss and the shim"
+    say "stopping Floss and floss-desktop-system"
     stop_floss
-    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-bluez-shim.service" \
+    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-desktop-system.service" \
         "$UNITS/floss-mmc.service"
     rm -rf /run/bluetooth/audio
     systemctl daemon-reload
-    systemctl reset-failed 'btadapterd@*' btmanagerd floss-bluez-shim floss-mmc 2>/dev/null || true
+    systemctl reset-failed 'btadapterd@*' btmanagerd floss-desktop-system floss-mmc 2>/dev/null || true
 
-    rm -f "$POLICY/floss-gate1-org.chromium.bluetooth.conf" "$POLICY/floss-gate1-shim.conf" \
-        "$POLICY/floss-gate1-audio.conf" "$POLICY/floss-gate1-mmc.conf"
+    rm -f "$POLICY/try-floss-org.chromium.bluetooth.conf" "$POLICY/try-floss-system.conf" \
+        "$POLICY/try-floss-user.conf" "$POLICY/try-floss-mmc.conf"
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     if [ -e "$BACKUP" ]; then
@@ -265,24 +286,24 @@ do_down() {
 # New builds while up: swap the units over to them and restart, keeping
 # /var/lib/bluetooth and with it the pairings made under Floss.
 do_update() {
-    local floss=$1 shim=$2 group=$3 src=$4
+    local floss=$1 sys=$2 group=$3 src=$4
     [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
-    [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
+    [ -x "$sys/bin/floss-desktop-system" ] || die "no floss-desktop-system in $sys"
     [ -e "$BACKUP" ] || die "not up; use 'up'"
-    say "stopping Floss and the shim"
+    say "stopping Floss and floss-desktop-system"
     stop_floss
-    install_floss "$floss" "$shim" "$group" "$src"
-    say "starting the codec service, btmanagerd and the shim"
+    install_floss "$floss" "$sys" "$group" "$src"
+    say "starting the codec service, btmanagerd and floss-desktop-system"
     systemctl start floss-mmc.service
     systemctl start btmanagerd.service
-    systemctl start floss-bluez-shim.service
+    systemctl start floss-desktop-system.service
     say "updated to $floss"
 }
 
 do_status() {
-    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-bluez-shim floss-mmc bluetooth 2>/dev/null \
+    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-desktop-system floss-mmc bluetooth 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true
-    systemctl --user --no-pager --lines=0 status floss-pipewire 2>/dev/null \
+    systemctl --user --no-pager --lines=0 status floss-desktop-user 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true
     pw-cli ls Node 2>/dev/null | grep -A0 'floss_output' || true
     rfkill list bluetooth || true
@@ -294,8 +315,8 @@ case "${1:-}" in
     down) as_root down ;;
     update) as_root update ;;
     status) do_status ;;
-    _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" "$4" "${5:-}" ;;
-    _down) [ "$(id -u)" -eq 0 ] || die "internal"; do_down ;;
-    _update) [ "$(id -u)" -eq 0 ] || die "internal"; do_update "$2" "$3" "$4" "${5:-}" ;;
-    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    _up) [ "$(id -u)" -eq 0 ] || die "internal"; migrate_old_names; do_up "$2" "$3" "$4" "${5:-}" ;;
+    _down) [ "$(id -u)" -eq 0 ] || die "internal"; migrate_old_names; do_down ;;
+    _update) [ "$(id -u)" -eq 0 ] || die "internal"; migrate_old_names; do_update "$2" "$3" "$4" "${5:-}" ;;
+    *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

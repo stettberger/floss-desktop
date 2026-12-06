@@ -26,8 +26,8 @@ let
     pdl-compiler = callPackage ./pkgs/pdl-compiler.nix { };
     grpcio-compiler = callPackage ./pkgs/grpcio-compiler.nix { };
     floss = callPackage ./pkgs/floss.nix { };
-    floss-bluez-shim = callPackage ./pkgs/floss-bluez-shim.nix { };
-    floss-pipewire = callPackage ./pkgs/floss-pipewire.nix { };
+    floss-desktop-system = callPackage ./pkgs/floss-desktop-system.nix { };
+    floss-desktop-user = callPackage ./pkgs/floss-desktop-user.nix { };
   };
 in
 self

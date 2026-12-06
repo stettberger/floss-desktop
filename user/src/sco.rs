@@ -79,9 +79,9 @@ fn run(addr: &str, mut sock: UnixStream, rate: u32, mic: MicRing, speaker: Ring,
     let started = Instant::now();
     let mut last_report = Instant::now();
 
-    // For debugging: FLOSS_PIPEWIRE_SCO_DUMP=<file> keeps the raw voice from
+    // For debugging: FLOSS_DESKTOP_USER_SCO_DUMP=<file> keeps the raw voice from
     // the headset (S16LE mono at `rate`), as Floss delivered it.
-    let mut dump = std::env::var_os("FLOSS_PIPEWIRE_SCO_DUMP").and_then(|p| std::fs::File::create(p).ok());
+    let mut dump = std::env::var_os("FLOSS_DESKTOP_USER_SCO_DUMP").and_then(|p| std::fs::File::create(p).ok());
     log::info!("{addr}: call audio running at {rate} Hz");
     while !stop.load(Ordering::Relaxed) {
         let n = match sock.read(&mut buf) {

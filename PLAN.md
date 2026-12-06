@@ -76,7 +76,7 @@ Plan: **shim for the control plane + PipeWire plugin for audio + packaging.**
 - [x] D-Bus policy for `org.chromium.bluetooth.*`: which users/groups may
       control adapter and pairing.
 - [x] Switcher: btmanagerd reads `/var/lib/bluetooth/bluetooth-daemon.current`
-      → in the module and in gate1.sh.
+      → in the module and in try-floss.sh.
       (`floss` or `bluez`, if the file is missing: floss). `SetFlossEnabled`
       starts and stops bluetoothd through `initctl` (Upstart) – ineffective
       under systemd, the switch must go through systemd/NixOS.
@@ -123,7 +123,7 @@ objects. Floss interface names *(verify)*.
 ## 3. Audio: PipeWire backend for Floss
 
 Originally planned as an SPA plugin `floss` next to `bluez5`; implemented as
-a PipeWire client in Rust ([audio/](audio/)).
+a PipeWire client in Rust ([user/](user/)).
 
 | Task | BlueZ + PipeWire | Floss (ChromeOS/CRAS) |
 |---|---|---|
@@ -137,7 +137,7 @@ a PipeWire client in Rust ([audio/](audio/)).
 ### A2DP and AVRCP
 - [x] SPA plugin: discover devices through BluetoothMedia, one node per
       device, PCM into the Floss socket.
-      → as a PipeWire client in Rust (`floss-pipewire`), no SPA plugin.
+      → as a PipeWire client in Rust (`floss-desktop-user`), no SPA plugin.
 - [x] Codec coverage in the Linux build (AAC/LDAC licenses, aptX probably
       not) *(verify)*.
       → SBC and AAC (MMC + FFmpeg); aptX, LDAC, Opus only stubs.
@@ -165,7 +165,7 @@ a PipeWire client in Rust ([audio/](audio/)).
 - [ ] UPower (Battery1).
 - [ ] NetworkManager: PAN/DUN – dropped as long as Floss does not offer it.
 - [x] OBEX file transfer (OPP) with the phone, in both directions, from
-      blueman (Dec 6, in `floss-pipewire`; see journal).
+      blueman (Dec 6, in `floss-desktop-user`; see journal).
 - [x] Faster OPP: GOEP 2.0 over L2CAP with SRM and our own SDP record
       (Dec 6; 66 -> ~100 KB/s both ways, see journal).
 - [ ] OPP throughput test without the keyboard connected / with Wi-Fi off,

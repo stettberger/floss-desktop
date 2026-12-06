@@ -39,8 +39,8 @@ use zbus::{interface, proxy, Connection};
 
 use super::Res;
 
-const CB_PATH: &str = "/org/floss_pipewire/sockets";
-const BT_CB_PATH: &str = "/org/floss_pipewire/bluetooth";
+const CB_PATH: &str = "/org/floss_desktop_user/sockets";
+const BT_CB_PATH: &str = "/org/floss_desktop_user/bluetooth";
 /// SOCK_FLAG_ENCRYPT | SOCK_FLAG_AUTH | SOCK_FLAG_NO_SDP.
 const SECURE_NO_SDP: i32 = 1 | 2 | 4;
 /// BluetoothSocket.sock_type.

@@ -1,4 +1,4 @@
-//! floss-bluez-shim: owns `org.bluez` on the system bus and serves the BlueZ
+//! floss-desktop-system: owns `org.bluez` on the system bus and serves the BlueZ
 //! API (Adapter1, Device1, AgentManager1, Battery1, ObjectManager) on top
 //! of Floss.
 //!
@@ -34,7 +34,7 @@ async fn main() -> anyhow_lite::Result {
     // systemd's StateDirectory= sets $STATE_DIRECTORY.
     let state_dir = std::env::var_os("STATE_DIRECTORY")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/var/lib/floss-bluez-shim".into());
+        .unwrap_or_else(|| "/var/lib/floss-desktop-system".into());
     let mut state = State::load(state_dir.join("devices"));
     state.default_alias = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_string())

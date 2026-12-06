@@ -1,8 +1,8 @@
 [package]
-name = "floss-pipewire"
+name = "floss-desktop-user"
 version = "0.1.0"
 edition = "2021"
-description = "PipeWire sink nodes for Bluetooth headsets connected through Floss"
+description = "Floss on the desktop, user part: Bluetooth headsets in PipeWire, file transfer as org.bluez.obex"
 license = "Apache-2.0"
 
 [dependencies]

@@ -41,7 +41,7 @@ use zbus::zvariant::{Fd, ObjectPath, OwnedValue};
 use zbus::{interface, proxy, Connection};
 
 const FLOSS: &str = "org.chromium.bluetooth";
-const CB_PATH: &str = "/org/floss_pipewire/media";
+const CB_PATH: &str = "/org/floss_desktop_user/media";
 const DATA_SOCKET: &str = "/var/run/bluetooth/audio/.a2dp_data";
 const SCO_SOCKET: &str = "/var/run/bluetooth/audio/.sco_data";
 /// After a call ended on the headset's side (or failed to start), wait this
@@ -414,9 +414,9 @@ impl Bridge {
     /// Asks Floss for AAC where the headset has it: Floss offers only SBC
     /// unless its client picks a codec. Always 44.1 kHz, 16 bit, stereo, the
     /// PCM the sink delivers; Floss refuses what the headset cannot take.
-    /// FLOSS_PIPEWIRE_CODEC=sbc keeps SBC.
+    /// FLOSS_DESKTOP_USER_CODEC=sbc keeps SBC.
     async fn prefer_codec(&mut self, addr: &str) {
-        if std::env::var("FLOSS_PIPEWIRE_CODEC").is_ok_and(|c| c.eq_ignore_ascii_case("sbc")) {
+        if std::env::var("FLOSS_DESKTOP_USER_CODEC").is_ok_and(|c| c.eq_ignore_ascii_case("sbc")) {
             return;
         }
         let Some(media) = &self.media else { return };
@@ -642,8 +642,8 @@ impl Bridge {
         let (mine, theirs) = UnixStream::pair()?;
         let theirs: OwnedFd = theirs.into();
         // HfpCodecBitId mask of codecs not to use (2 mSBC, 4 LC3); for
-        // comparing codecs, e.g. FLOSS_PIPEWIRE_SCO_DISABLED_CODECS=6 for CVSD.
-        let disabled = std::env::var("FLOSS_PIPEWIRE_SCO_DISABLED_CODECS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        // comparing codecs, e.g. FLOSS_DESKTOP_USER_SCO_DISABLED_CODECS=6 for CVSD.
+        let disabled = std::env::var("FLOSS_DESKTOP_USER_SCO_DISABLED_CODECS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         if !media.start_sco_call(addr, false, disabled, Fd::from(&theirs)).await? {
             return Err("StartScoCall refused".into());
         }

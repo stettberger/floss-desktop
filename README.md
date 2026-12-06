@@ -9,9 +9,9 @@ session daemon turns headsets into PipeWire devices and sends files to and
 from your phone, and Nix builds all of it, Floss included, from source.
 
 ```
-blueman, bluetoothctl, UPower ──► org.bluez        ──► floss-bluez-shim ──┐
-PipeWire (headsets, mics)     ──► floss-pipewire                        ├──► Floss ──► your controller
-blueman "Send/receive files"  ──► org.bluez.obex   ──► floss-pipewire ────┘   (btmanagerd, btadapterd)
+blueman, bluetoothctl, UPower ──► org.bluez        ──► floss-desktop-system ──┐
+PipeWire (headsets, mics)     ──► floss-desktop-user                        ├──► Floss ──► your controller
+blueman "Send/receive files"  ──► org.bluez.obex   ──► floss-desktop-user ────┘   (btmanagerd, btadapterd)
 ```
 
 > **Status: experimental.** This swaps out your system's Bluetooth stack.
@@ -74,23 +74,23 @@ Known problems are listed in [STATUS.md](STATUS.md).
 ## Try it on any distribution
 
 ```bash
-scripts/gate1.sh up
+scripts/try-floss.sh up
 ```
 
 `up` builds everything, backs up `/var/lib/bluetooth`, stops and masks
-bluetoothd until the next reboot, and runs Floss and the shim straight from
-the Nix store with units under `/run`. `floss-pipewire` starts as a transient
-unit in your session (`journalctl --user -u floss-pipewire`). Run it as your
+bluetoothd until the next reboot, and runs Floss and floss-desktop-system straight from
+the Nix store with units under `/run`. `floss-desktop-user` starts as a transient
+unit in your session (`journalctl --user -u floss-desktop-user`). Run it as your
 user; it calls `sudo` where it needs root.
 
 ```bash
-scripts/gate1.sh update
+scripts/try-floss.sh update
 ```
 
 brings in new builds and keeps the pairings made under Floss.
 
 ```bash
-scripts/gate1.sh down
+scripts/try-floss.sh down
 ```
 
 restores BlueZ' state; then `sudo systemctl start bluetooth` brings
@@ -119,8 +119,8 @@ script's header lists everything it touches.
 }
 ```
 
-Members of `bluetooth-audio` get `floss-pipewire` as a user service next to
-PipeWire. `services.floss.audio.enable` and `services.floss.bluezShim.enable`
+Members of `bluetooth-audio` get `floss-desktop-user` as a user service next to
+PipeWire. `services.floss.desktopUser.enable` and `services.floss.desktopSystem.enable`
 switch the two parts off, `services.floss.sysprops` sets Floss' system
 properties, and `services.floss.migrateBluezPairings` controls the one-time
 import of BlueZ' pairings (directories of adapters no longer present move to
@@ -129,7 +129,7 @@ import of BlueZ' pairings (directories of adapters no longer present move to
 ## Building and testing
 
 ```bash
-nix build .#floss .#floss-bluez-shim .#floss-pipewire
+nix build .#floss .#floss-desktop-system .#floss-desktop-user
 ```
 
 The first build takes about an hour and a half (abseil, protobuf, Floss);
@@ -137,10 +137,10 @@ later Floss builds about 20 minutes. `scripts/dev-build-floss.sh` builds
 Floss incrementally in `./build-floss`.
 
 ```bash
-cd shim && cargo test
+cd system && cargo test
 ```
 ```bash
-cd audio && cargo test
+cd user && cargo test
 ```
 ```bash
 scripts/vm-test.sh module
@@ -171,8 +171,8 @@ The script builds only the test driver and runs the VM as your user through
 
 | Path | What |
 |---|---|
-| [`shim/`](shim/) | `floss-bluez-shim`: `org.bluez` on top of Floss' `org.chromium.bluetooth` (Rust, zbus) |
-| [`audio/`](audio/) | `floss-pipewire`: headsets as PipeWire outputs and microphones, file transfer as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
+| [`system/`](system/) | `floss-desktop-system`: `org.bluez` on top of Floss' `org.chromium.bluetooth` (Rust, zbus) |
+| [`user/`](user/) | `floss-desktop-user`: headsets as PipeWire outputs and microphones, file transfer as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
 | [`nix/`](nix/) | Floss and its dependencies ([floss.nix](nix/pkgs/floss.nix)), the NixOS module ([module.nix](nix/module.nix)), patches to Floss ([patches/](nix/patches/)), VM tests ([tests/](nix/tests/)) |
 | [`scripts/`](scripts/) | trying Floss on a running system, VM tests, incremental Floss builds |
 | [`docs/`](docs/) | Floss' D-Bus API and audio path, read from its source |

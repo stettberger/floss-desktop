@@ -1,4 +1,5 @@
-//! floss-pipewire: PipeWire sinks for headsets connected through Floss.
+//! floss-desktop-user: the user-session part of Floss on the desktop:
+//! headsets as PipeWire devices, and file transfer with phones.
 //!
 //! Floss does A2DP itself and takes raw PCM over a Unix socket
 //! (docs/floss-audio.md). This daemon runs in the user session next to

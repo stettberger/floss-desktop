@@ -54,7 +54,7 @@ def step(name, cmd, timeout=60):
 def diagnose(m):
     print(m.execute(
         "btmgmt --index 0 info; timeout 10 btmgmt --index 0 find -l; "
-        "journalctl -u bluetooth -u floss-bluez-shim -u bumble-vhci --no-pager | tail -40"
+        "journalctl -u bluetooth -u floss-desktop-system -u bumble-vhci --no-pager | tail -40"
     )[1])
 
 
@@ -129,7 +129,7 @@ def compare(label, results=None):
 
 start_all()
 bluez.wait_for_unit("bluetooth.service")  # noqa: F821
-floss.wait_for_unit("floss-bluez-shim.service")  # noqa: F821
+floss.wait_for_unit("floss-desktop-system.service")  # noqa: F821
 wait_both(f"busctl --system introspect org.bluez {ADAPTER}")
 
 adapter = "busctl --system {} org.bluez " + ADAPTER + " org.bluez.Adapter1 {}"
