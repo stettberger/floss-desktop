@@ -42,6 +42,13 @@ Lautstärke, Mikrofon mit mSBC).
 - **SCO auf dem MediaTek-Chip wacklig** (6.12.): einmal hing der Aufbau,
   einmal lief mSBC 19 s, dann `btusb: urb submission failed (90)` und ein
   Controller-Reset. Am 5.12. lief es stabil. Braucht einen btmon-Mitschnitt.
+- **Tastatur wiederholte Zeichen** (6.12.): Der Controller lieferte die
+  HID-Reports der Keychron nur alle 1,952 s gebündelt aus. Ursache
+  ungeklärt; ein vollständiger Neustart des Stacks (`gate1.sh update`, nicht
+  nur btadapterd) hat es behoben. Befunde im Journal.
+- **Quirk-Datenbank nicht installiert:** Floss liest
+  `/var/lib/bluetooth/interop_database.conf`; Modul und gate1 legen sie
+  nicht ab, die Geräte-Quirks sind also aus.
 - **Kopfhörer-Latenz geschätzt:** Der P40i schickt keinen Delay Report; die
   Brücke nimmt 150 ms an. Messen: Klick über Kopfhörer und
   Laptop-Lautsprecher, mit einem Mikrofon aufnehmen.
