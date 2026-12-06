@@ -356,6 +356,52 @@ pkgs.testers.runNixOSTest {
                 assert want in out.splitlines(), f"missing {want!r}"
             machine.succeed("grep -q 'map status 0400000000000001 indicator 0 value 1' /run/bumble-phone-obex.log")
 
+        with subtest("org.bluez.Telephony1: an app answers, dials and hangs up"):
+            tel = "${phonePath}/telephony0"
+            call1 = f"{tel}/call1"
+
+            def tprop(path, iface, prop):
+                return machine.succeed(f"busctl --system get-property org.bluez {path} org.bluez.{iface} {prop}").strip()
+
+            def wait_call(state):
+                machine.wait_until_succeeds(
+                    f"busctl --system get-property org.bluez {call1} org.bluez.Call1 State | grep -qx 's \"{state}\"'",
+                    timeout=30,
+                )
+
+            def hfp_count(word):
+                return int(machine.succeed(f"grep -cx '{word}' /run/bumble-phone-hfp || true").strip())
+
+            machine.wait_until_succeeds(
+                f"busctl --system get-property org.bluez {tel} org.bluez.Telephony1 State | grep -qx 's \"connected\"'",
+                timeout=30,
+            )
+            assert tprop(tel, "Telephony1", "BattChg") == "y 3", tprop(tel, "Telephony1", "BattChg")
+            assert tprop(tel, "Telephony1", "UUID") == 's "0000111f-0000-1000-8000-00805f9b34fb"'
+            answered, hung_up = hfp_count("answered"), hfp_count("hung_up")
+
+            machine.succeed("echo 'incoming +4953112345' > /run/bumble-phone-cmd")
+            wait_call("incoming")
+            assert tprop(call1, "Call1", "LineIdentification") == 's "+4953112345"'
+            machine.succeed(f"busctl --system call org.bluez {call1} org.bluez.Call1 Answer")
+            machine.wait_until_succeeds(f"test $(grep -cx answered /run/bumble-phone-hfp) -gt {answered}", timeout=30)
+            wait_call("active")
+            machine.succeed(f"busctl --system call org.bluez {call1} org.bluez.Call1 Hangup")
+            machine.wait_until_succeeds(f"test $(grep -cx hung_up /run/bumble-phone-hfp) -gt {hung_up}", timeout=30)
+            machine.wait_until_fails(f"busctl --system get-property org.bluez {call1} org.bluez.Call1 State", timeout=30)
+
+            out = machine.succeed(
+                f"busctl --system --timeout=30 call org.bluez {tel} org.bluez.Telephony1 Dial s 'tel:+49 531 999'"
+            ).strip()
+            assert out == f'o "{call1}"', out
+            machine.wait_until_succeeds("grep -qx 'dialed +49531999' /run/bumble-phone-hfp", timeout=30)
+            wait_call("alerting")
+            assert tprop(call1, "Call1", "LineIdentification") == 's "+49531999"'
+            hung_up = hfp_count("hung_up")
+            machine.succeed(f"busctl --system call org.bluez {tel} org.bluez.Telephony1 HangupAll")
+            machine.wait_until_succeeds(f"test $(grep -cx hung_up /run/bumble-phone-hfp) -gt {hung_up}", timeout=30)
+            machine.wait_until_fails(f"busctl --system get-property org.bluez {call1} org.bluez.Call1 State", timeout=30)
+
         with subtest("a headset opening AVRCP first while the phone is connected"):
             # The soundcore P40i after a call: it opened AVRCP before A2DP,
             # Floss put it on the sink side (the phone's), and btadapterd

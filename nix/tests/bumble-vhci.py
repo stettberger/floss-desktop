@@ -648,7 +648,9 @@ def phone_extra_services(dev):
       battery N         battery indicator, 0..5
       incoming NUMBER   a call comes in: ring with caller ID every 2 s
       hangup            the far end hangs up
-    Events go to PHONE_HFP, one word per line: slc, answered, hung_up. When
+    Events go to PHONE_HFP, one word per line: slc, answered, hung_up, and
+    "dialed NUMBER" when the hands-free side dials (the call then alerts
+    until it is hung up). The calls are listed for AT+CLCC. When
     the call is answered the phone opens SCO and sends a 600 Hz tone as the
     caller's voice; what it receives goes to PHONE_SCO_RX as in hands_free."""
     import math
@@ -676,7 +678,7 @@ def phone_extra_services(dev):
     )
     # The phone's own record; Floss does not need it to accept the phone.
     dev.sdp_service_records[0x00010003] = hfp.make_ag_sdp_records(0x00010003, 1, config)
-    state = {"ag": None, "conn": None, "ringing": False, "sco": None}
+    state = {"ag": None, "conn": None, "ringing": False, "dialing": False, "sco": None}
     for path, text in ((PHONE_HFP, ""), (PHONE_SCO_RX, "0 0\n")):
         with open(path, "w") as f:
             f.write(text)
@@ -708,10 +710,35 @@ def phone_extra_services(dev):
         ag.on("slc_complete", lambda: event("slc"))
         ag.on("answer", lambda: asyncio.create_task(answered()))
         ag.on("hang_up", lambda: asyncio.create_task(ended("hung_up")))
+        ag.on("dial", lambda number: asyncio.create_task(dialed(number)))
+
+    def call_info(status, number, incoming):
+        return hfp.CallInfo(
+            index=1,
+            direction=hfp.CallInfoDirection.MOBILE_TERMINATED_CALL if incoming else hfp.CallInfoDirection.MOBILE_ORIGINATED_CALL,
+            status=status,
+            mode=hfp.CallInfoMode.VOICE,
+            multi_party=hfp.CallInfoMultiParty.NOT_IN_CONFERENCE,
+            number=number,
+            type=145 if number.startswith("+") else 129,
+        )
+
+    async def dialed(number):
+        ag = state["ag"]
+        number = number.rstrip(";")
+        state["dialing"] = True
+        ag.calls = [call_info(hfp.CallInfoStatus.DIALING, number, False)]
+        ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 2)
+        event(f"dialed {number}")
+        await asyncio.sleep(1)
+        if state["dialing"]:
+            ag.calls = [call_info(hfp.CallInfoStatus.ALERTING, number, False)]
+            ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 3)
 
     async def ring(number):
         ag = state["ag"]
         state["ringing"] = True
+        ag.calls = [call_info(hfp.CallInfoStatus.INCOMING, number, True)]
         ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 1)
         while state["ringing"]:
             ag.send_ring()
@@ -724,6 +751,8 @@ def phone_extra_services(dev):
     async def answered():
         ag = state["ag"]
         state["ringing"] = False
+        for c in ag.calls:
+            c.status = hfp.CallInfoStatus.ACTIVE
         ag.update_ag_indicator(hfp.AgIndicator.CALL, 1)
         ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 0)
         event("answered")
@@ -736,8 +765,9 @@ def phone_extra_services(dev):
 
     async def ended(word):
         ag = state["ag"]
-        was_ringing = state["ringing"]
-        state["ringing"] = False
+        was_ringing = state["ringing"] or state["dialing"]
+        state["ringing"] = state["dialing"] = False
+        ag.calls = []
         if state["sco"] is not None:
             await dev.send_command(
                 hci.HCI_Disconnect_Command(connection_handle=state["sco"], reason=hci.HCI_REMOTE_USER_TERMINATED_CONNECTION_ERROR)
@@ -803,7 +833,8 @@ def phone_extra_services(dev):
                 elif what == "hangup":
                     await ended("hung_up")
                 elif what == "sms":
-                    await PHONE_OBEX["sms"](state["conn"])
+                    # Its own task: the MNS may not answer the OBEX disconnect.
+                    asyncio.create_task(PHONE_OBEX["sms"](state["conn"]))
             except Exception:
                 logger.exception("phone: %s failed", what)
 

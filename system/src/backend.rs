@@ -242,6 +242,8 @@ pub enum Event {
     AdvertisingStopped { hci: i32, id: i32 },
     /// PAN state of a device (Floss runs one adapter, so no hci).
     Pan { address: Address, state: PanState },
+    /// A line from Floss' hands-free client about a phone (hf.rs).
+    Hf { address: Address, event: crate::hf::HfEvent },
 
     /// A remote device connected to one of our profile listeners.
     SocketIncoming { hci: i32, listener: u64, address: Address, fd: SocketFd },
@@ -317,6 +319,9 @@ pub trait Backend: Send + Sync + 'static {
     /// comes as [`Event::Pan`].
     fn pan_connect(&self, addr: Address) -> BoxFut<'_, ()>;
     fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()>;
+    /// A command line for Floss' hands-free client (hf.rs), such as
+    /// `dial ADDR NUMBER`; results come as [`Event::Hf`].
+    fn hf_command(&self, line: String) -> BoxFut<'_, ()>;
 
     // RFCOMM for ProfileManager1. A listener publishes an SDP record and
     // accepts until closed; connections arrive as Event::SocketIncoming.

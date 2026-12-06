@@ -296,6 +296,7 @@ pub struct Floss {
     /// RFCOMM for ProfileManager1, per adapter (floss_socket.rs).
     sockets: Mutex<HashMap<i32, Arc<crate::floss_socket::HciSockets>>>,
     pan: crate::pan::Pan,
+    hf: crate::hf::Hf,
 }
 
 const CB_ROOT: &str = "/org/bluez/floss_shim";
@@ -311,6 +312,7 @@ impl Floss {
             gatt: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
             pan: crate::pan::Pan::new(),
+            hf: crate::hf::Hf::new(),
         }))
     }
 
@@ -358,6 +360,10 @@ impl Floss {
             fn drop(&mut self) { self.0.abort(); }
         }
         let _pan_task = AbortOnDrop(pan_task);
+        // So do the phone's calls, see hf.rs.
+        let hf = self.clone();
+        let hf_events = events.clone();
+        let _hf_task = AbortOnDrop(tokio::spawn(async move { hf.hf.run(hf_events).await }));
 
         for a in self.manager.get_available_adapters().await? {
             let hci = a.get("hci_interface").and_then(|v| i32::try_from(v).ok());
@@ -811,6 +817,10 @@ impl Backend for Floss {
 
     fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()> {
         Box::pin(self.pan.disconnect(addr))
+    }
+
+    fn hf_command(&self, line: String) -> BoxFut<'_, ()> {
+        Box::pin(self.hf.send(line))
     }
 
     fn socket_listen(&self, hci: i32, listen: Listen) -> BoxFut<'_, u64> {

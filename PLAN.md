@@ -210,6 +210,9 @@ a PipeWire client in Rust ([user/](user/)).
 - [x] Phone book/messages (PBAP/MAP) as obexd's PhonebookAccess1 and
       MessageAccess1; new SMS as notifications, caller names in call
       notifications (Dec 6; VM test `phone`). Open: real phone.
+- [x] org.bluez.Telephony1/Call1 in the shim, so phone apps written for
+      BlueZ get calls (Dec 6; VM test `phone`). Open: real phone, a phone
+      app on top, three-way calls on hardware.
 - [x] Which codecs does the Linux build actually provide?
       → SBC, with a flag AAC.
 - [x] Does SCO over the user channel need non-mainline kernel patches?

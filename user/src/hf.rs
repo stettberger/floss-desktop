@@ -9,7 +9,9 @@
 //! - While the phone routes a call to us (SCO), the caller's voice plays as
 //!   a PipeWire playback stream and the default microphone goes to the
 //!   phone, over the same SCO socket and thread as a headset's call.
-//! - An incoming call shows a desktop notification with Answer and Decline.
+//! - An incoming call shows a desktop notification with Answer and Decline
+//!   (FLOSS_DESKTOP_USER_CALL_NOTIFICATIONS=off leaves calls to an app of
+//!   its own, which uses org.bluez.Telephony1 from floss-desktop-system).
 //! - org.floss_desktop_user.Phone1 on the session bus answers, hangs up and
 //!   dials, for scripts and desktop integrations.
 
@@ -202,6 +204,11 @@ async fn name_of(addr: &str) -> String {
     crate::phone::name_of(addr).await.unwrap_or_else(|| addr.to_string())
 }
 
+fn notifications_enabled() -> bool {
+    !std::env::var("FLOSS_DESKTOP_USER_CALL_NOTIFICATIONS")
+        .is_ok_and(|v| matches!(v.to_lowercase().as_str(), "0" | "off" | "no"))
+}
+
 pub async fn run(cmd: pipewire::channel::Sender<Cmd>, link: crate::obex::Link) {
     let phones: Phones = Arc::default();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
@@ -216,7 +223,11 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, link: crate::obex::Link) {
             } else if let Err(e) = session.request_name("org.floss_desktop_user").await {
                 log::warn!("phone API: bus name: {e}");
             }
-            tokio::spawn(notifications(session, notify_rx, cmd_tx.clone()));
+            if notifications_enabled() {
+                tokio::spawn(notifications(session, notify_rx, cmd_tx.clone()));
+            } else {
+                log::info!("call notifications off");
+            }
         }
         Err(e) => log::warn!("no session bus, no call notifications: {e}"),
     }

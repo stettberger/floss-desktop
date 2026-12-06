@@ -33,7 +33,9 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
 - 📱 **The laptop as your phone's speaker and hands-free set.** Music from
   the phone plays as a PipeWire stream named after it. Calls routed to the
   laptop play the caller on your speakers and send your microphone, with
-  echo cancellation; an incoming call shows a notification with Answer and Decline. The phone's
+  echo cancellation; an incoming call shows a notification with Answer and Decline. Phone
+  apps that speak BlueZ' `org.bluez.Telephony1` and `Call1` dial, answer,
+  hold and hang up through it. The phone's
   battery level shows in the panel, and what it plays shows up as an MPRIS
   player (title, artist, play/pause/next from your panel or media keys).
   (Small patches to Floss: its A2DP sink, AVRCP controller and hands-free
@@ -218,7 +220,9 @@ The VM tests emulate the controller and the remote devices with
   The phone's contacts and messages (PBAP, MAP) are fetched when it
   connects: the call notification has to name the caller, a new SMS has to
   become a notification, and `PhonebookAccess1` and `MessageAccess1` have
-  to list, pull and mark them. Last, a headset is paired while the phone
+  to list, pull and mark them. An app's view through `org.bluez.Telephony1`:
+  a call is answered and hung up over `Call1`, and `Dial` has to return the
+  call the phone starts. Last, a headset is paired while the phone
   is connected and has to become an output next to it.
 - `gatt`: an emulated LE peripheral is read, written and notified through
   `org.bluez` with bleak and `bluetoothctl`, also over AcquireNotify and

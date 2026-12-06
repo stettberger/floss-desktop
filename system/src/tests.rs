@@ -161,6 +161,10 @@ impl Backend for Mock {
         self.log(format!("pan_disconnect {a}"));
         Box::pin(async { Ok(()) })
     }
+    fn hf_command(&self, line: String) -> BoxFut<'_, ()> {
+        self.log(format!("hf {line}"));
+        Box::pin(async { Ok(()) })
+    }
     fn socket_listen(&self, hci: i32, l: Listen) -> BoxFut<'_, u64> {
         self.log(format!("socket_listen {hci} {} {} {:?} {}", l.name, l.uuid, l.channel, l.secure));
         let id = {
@@ -1413,4 +1417,105 @@ async fn gatt_acquire_write_and_notify() {
     }
     assert!(stopped, "{:?}", mock.calls());
     assert!(!flag(chr.clone(), "NotifyAcquired").await);
+}
+
+/// Telephony1 and Call1 follow the hands-free lines: the phone appears,
+/// an incoming call is answered and hung up through Call1, Dial returns
+/// the new call once the phone lists it, and the objects go with the link.
+#[tokio::test]
+async fn telephony_follows_the_phone() {
+    use crate::hf::{CurrentCall, HfEvent};
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let hf = |event| tree::handle_event(&ctx, Event::Hf { address: addr(), event });
+    let tpath = "/org/bluez/hci0/dev_00_11_22_33_44_55/telephony0";
+    let props_at = |path: &'static str| {
+        let c = client.clone();
+        async move {
+            let p = zbus::fdo::PropertiesProxy::builder(&c)
+                .destination("org.bluez").unwrap().path(path).unwrap().build().await.unwrap();
+            let iface = if path.contains("/call") { "org.bluez.Call1" } else { "org.bluez.Telephony1" };
+            p.get_all(iface.try_into().unwrap()).await
+        }
+    };
+    let s = |v: &OwnedValue| String::try_from(v.try_clone().unwrap()).unwrap();
+    let c2 = client.clone();
+    let call = move |path: &'static str, iface: &'static str, method: &'static str, arg: Option<String>| {
+        let c = c2.clone();
+        tokio::spawn(async move {
+            match arg {
+                Some(a) => c.call_method(Some("org.bluez"), path, Some(iface), method, &(a,)).await,
+                None => c.call_method(Some("org.bluez"), path, Some(iface), method, &()).await,
+            }
+        })
+    };
+    let cc = |index, incoming, state, number: &str| CurrentCall { index, incoming, state, multiparty: false, number: number.into() };
+    let sent = |m: &Mock, l: &str| m.calls().iter().any(|c| c == &format!("hf {l}"));
+    let a = addr();
+
+    hf(HfEvent::Connection { state: 2, peer_feat: 0, chld_feat: 0 }).await.unwrap();
+    assert_eq!(s(&props_at(tpath).await.unwrap()["State"]), "slc_connecting");
+    hf(HfEvent::Connection { state: 3, peer_feat: 0x40 | 0x80, chld_feat: 0x7f }).await.unwrap();
+    hf(HfEvent::Battery(4)).await.unwrap();
+    hf(HfEvent::Operator("Tele Kom".into())).await.unwrap();
+    let all = props_at(tpath).await.unwrap();
+    assert_eq!(s(&all["State"]), "connected");
+    assert_eq!(u8::try_from(&all["BattChg"]).unwrap(), 4);
+    assert_eq!(s(&all["OperatorName"]), "Tele Kom");
+    assert_eq!(s(&all["UUID"]), crate::telephony::HFP_AG_UUID);
+    let objects = zbus::fdo::ObjectManagerProxy::builder(&client)
+        .destination("org.bluez").unwrap().path("/").unwrap().build().await.unwrap()
+        .get_managed_objects().await.unwrap();
+    assert!(objects.keys().any(|k| k.as_str() == tpath), "{:?}", objects.keys());
+
+    // Incoming: the indicator asks for the list, the list makes the call.
+    hf(HfEvent::CallSetup(1)).await.unwrap();
+    assert!(sent(&mock, &format!("query_calls {a}")), "{:?}", mock.calls());
+    hf(HfEvent::Calls(vec![cc(1, true, 4, "+49151")])).await.unwrap();
+    let c1 = "/org/bluez/hci0/dev_00_11_22_33_44_55/telephony0/call1";
+    let all = props_at(c1).await.unwrap();
+    assert_eq!(s(&all["State"]), "incoming");
+    assert_eq!(s(&all["LineIdentification"]), "+49151");
+    call(c1, "org.bluez.Call1", "Answer", None).await.unwrap().unwrap();
+    assert!(sent(&mock, &format!("answer {a}")));
+    hf(HfEvent::Call(1)).await.unwrap();
+    hf(HfEvent::CallSetup(0)).await.unwrap();
+    hf(HfEvent::Calls(vec![cc(1, true, 0, "+49151")])).await.unwrap();
+    assert_eq!(s(&props_at(c1).await.unwrap()["State"]), "active");
+    let err = call(c1, "org.bluez.Call1", "Answer", None).await.unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("InvalidState"), "{err:?}");
+    call(tpath, "org.bluez.Telephony1", "SendTones", Some("1#".into())).await.unwrap().unwrap();
+    assert!(sent(&mock, &format!("dtmf {a} 1")) && sent(&mock, &format!("dtmf {a} #")));
+    call(c1, "org.bluez.Call1", "Hangup", None).await.unwrap().unwrap();
+    assert!(sent(&mock, &format!("hangup {a}")));
+    hf(HfEvent::Call(0)).await.unwrap();
+    assert!(props_at(c1).await.is_err(), "call1 still there");
+
+    // Dial returns the call the phone lists next.
+    let d = call(tpath, "org.bluez.Telephony1", "Dial", Some("tel:+49 531 1".into()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(sent(&mock, &format!("dial {a} +495311")), "{:?}", mock.calls());
+    assert!(!d.is_finished());
+    hf(HfEvent::CallSetup(2)).await.unwrap();
+    hf(HfEvent::Calls(vec![cc(2, false, 2, "+495311")])).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), d).await.unwrap().unwrap().unwrap();
+    let path: OwnedObjectPath = reply.body().deserialize().unwrap();
+    assert_eq!(path.as_str(), "/org/bluez/hci0/dev_00_11_22_33_44_55/telephony0/call2");
+    assert_eq!(s(&props_at("/org/bluez/hci0/dev_00_11_22_33_44_55/telephony0/call2").await.unwrap()["State"]), "dialing");
+
+    // A refused dial fails.
+    let d = call(tpath, "org.bluez.Telephony1", "Dial", Some("tel:110".into()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hf(HfEvent::Result { kind: 1, cme: 0 }).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), d).await.unwrap().unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("Failed"), "{err:?}");
+    let err = call(tpath, "org.bluez.Telephony1", "Dial", Some("mailto:x".into())).await.unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("InvalidArguments"), "{err:?}");
+
+    // The link goes: calls and Telephony1 with it.
+    hf(HfEvent::Connection { state: 0, peer_feat: 0, chld_feat: 0 }).await.unwrap();
+    assert!(props_at(tpath).await.is_err());
+    assert!(props_at("/org/bluez/hci0/dev_00_11_22_33_44_55/telephony0/call2").await.is_err());
+    assert!(ctx.state.lock().await.telephony.is_empty());
 }

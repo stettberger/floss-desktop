@@ -61,6 +61,8 @@ pub struct State {
     pending_pan: HashMap<Address, Vec<tokio::sync::mpsc::UnboundedSender<PanState>>>,
     /// Profiles registered through ProfileManager1.
     pub profiles: crate::profile::ProfileState,
+    /// Phones connected through hands-free (Telephony1).
+    pub telephony: crate::telephony::TelephonyState,
 }
 
 /// Floss does not always report the end of a failed pairing (seen: timeout
@@ -906,6 +908,10 @@ impl OrderedObjectManager {
             ];
             objects.push((path, ifaces));
         }
+        for path in crate::telephony::exported(&self.ctx).await {
+            let ifaces = crate::telephony::props_at(os, conn, &path).await;
+            objects.push((path, ifaces));
+        }
         for path in crate::gatt::exported(&self.ctx).await {
             let ifaces = crate::gatt::props_at(os, conn, &path).await;
             objects.push((path, ifaces));
@@ -1179,6 +1185,7 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
             }
         }
         Event::Pan { address, state } => update_pan(ctx, address, state).await?,
+        Event::Hf { address, event } => crate::telephony::handle(ctx, address, event).await?,
         Event::SocketIncoming { hci, listener, address, fd } => {
             crate::profile::incoming(ctx, hci, listener, address, fd).await
         }

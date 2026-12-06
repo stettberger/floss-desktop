@@ -10,6 +10,7 @@ pub enum BluezError {
     ZBus(zbus::Error),
     Failed(String),
     InvalidArguments(String),
+    InvalidState(String),
     InProgress(String),
     NotReady(String),
     NotSupported(String),

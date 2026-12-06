@@ -15,9 +15,11 @@ mod floss_gatt;
 mod floss_socket;
 mod gatt;
 mod gatt_server;
+mod hf;
 mod icon;
 mod pan;
 mod profile;
+mod telephony;
 mod tree;
 
 #[cfg(test)]
