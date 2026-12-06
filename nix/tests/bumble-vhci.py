@@ -516,6 +516,7 @@ async def a2dp_phone(shared):
     dev = Device.from_config_with_hci(config, ctrl, ctrl)
     dev.sdp_service_records = {0x00010001: a2dp.make_audio_source_service_sdp_records(0x00010001)}
     phone_extra_services(dev)
+    phone_player(dev)
     await dev.power_on()
     dev.l2cap_channel_manager.deregister_fixed_channel(smp.SMP_BR_CID)
     await dev.set_discoverable(True)
@@ -590,8 +591,10 @@ async def a2dp_phone(shared):
             av["source"].packet_pump = pump
         logger.info("phone: stream open, starting")
         await av["stream"].start()
+        dev.phone_set_playing(True)
         await pump.completed.wait()
         await av["stream"].stop()
+        dev.phone_set_playing(False)
         logger.info("phone: stream suspended")
 
     async def watch():
@@ -780,6 +783,84 @@ def phone_extra_services(dev):
                 logger.exception("phone: %s failed", what)
 
     asyncio.get_event_loop().create_task(commands())
+
+
+PHONE_KEYS = "/run/bumble-phone-keys"
+PHONE_TRACK = ("Test Song", "Test Artist", "Test Album")
+
+
+def phone_player(dev):
+    """The phone's media player: an AVRCP target that plays PHONE_TRACK.
+    Play status follows the A2DP stream's state: Floss sees "playing" while
+    a file plays (set via set_playing). Every pass-through key Floss presses
+    is appended to PHONE_KEYS as its name in lower case (play, pause, ...);
+    play and pause also change the play status, as on a real phone."""
+    from bumble import avc, avrcp
+
+    class Player(avrcp.Delegate):
+        async def on_key_event(self, key, pressed, data):
+            if not pressed:
+                return
+            name = key.name.lower()
+            logger.info("phone: key %s", name)
+            with open(PHONE_KEYS, "a") as f:
+                f.write(name + "\n")
+            if name == "pause":
+                set_playing(False)
+            elif name == "play":
+                set_playing(True)
+
+    delegate = Player(
+        supported_events=[
+            avrcp.EventId.PLAYBACK_STATUS_CHANGED,
+            avrcp.EventId.TRACK_CHANGED,
+        ]
+    )
+    delegate.current_track_uid = 0  # a track is selected
+    values = dict(zip(
+        (avrcp.MediaAttributeId.TITLE, avrcp.MediaAttributeId.ARTIST_NAME,
+         avrcp.MediaAttributeId.ALBUM_NAME),
+        PHONE_TRACK,
+    ))
+    values[avrcp.MediaAttributeId.PLAYING_TIME] = "180000"
+
+    # Bumble's target has no GetElementAttributes; answer it here.
+    class Target(avrcp.Protocol):
+        def _on_command_pdu(self, pdu_id, pdu):
+            if pdu_id != avrcp.PduId.GET_ELEMENT_ATTRIBUTES:
+                return super()._on_command_pdu(pdu_id, pdu)
+            label = self.receive_command_state.transaction_label
+            self.receive_command_state = None
+            command = avrcp.Command.from_bytes(pdu_id, pdu)
+            wanted = list(command.attribute_ids) or list(values)
+            logger.info("phone: element attributes %s", [int(a) for a in wanted])
+            self.send_avrcp_response(
+                label,
+                avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
+                avrcp.GetElementAttributesResponse([
+                    avrcp.MediaAttribute(a, avrcp.CharacterSetId.UTF_8, values[a])
+                    for a in wanted if a in values
+                ]),
+            )
+
+    protocol = Target(delegate)
+    protocol.listen(dev)
+    protocol.on(protocol.EVENT_START, lambda: logger.info("phone: AVRCP connected"))
+    dev.sdp_service_records[0x00010004] = avrcp.TargetServiceSdpRecord(0x00010004).to_service_attributes()
+    dev.sdp_service_records[0x00010005] = avrcp.ControllerServiceSdpRecord(0x00010005).to_service_attributes()
+
+    def set_playing(playing):
+        status = avrcp.PlayStatus.PLAYING if playing else avrcp.PlayStatus.PAUSED
+        if delegate.playback_status == status:
+            return
+        delegate.playback_status = status
+        logger.info("phone: play status %s", status.name)
+        try:
+            protocol.notify_playback_status_changed(status)
+        except Exception:
+            logger.exception("phone: notify failed")
+
+    dev.phone_set_playing = set_playing
 
 
 AVRCP_VOLUME = "/run/bumble-avrcp-volume"

@@ -30,6 +30,9 @@
 //! - `phone`: music from a phone (A2DP sink in Floss, our patch) as a
 //!   PipeWire playback stream.
 //!
+//! - `mpris`: what the phone plays as an MPRIS player (AVRCP controller in
+//!   Floss, our patch), for the desktop's media controls.
+//!
 //! - `hf`: calls through a phone (HF client in Floss, our patch): the
 //!   caller as a playback stream, the default microphone to the phone, the
 //!   phone's battery level, notifications for incoming calls.
@@ -40,6 +43,7 @@
 mod floss;
 mod hf;
 mod latency;
+mod mpris;
 mod obex;
 mod phone;
 mod pump;
@@ -131,6 +135,7 @@ fn main() {
             });
             rt.spawn(phone::run(cmd_tx.clone()));
             rt.spawn(hf::run(cmd_tx.clone()));
+            rt.spawn(mpris::run());
             if let Err(e) = rt.block_on(floss::run(cmd_tx, up_rx)) {
                 log::error!("Floss side: {e}");
             }

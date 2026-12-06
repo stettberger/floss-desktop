@@ -94,6 +94,15 @@ pkgs.testers.runNixOSTest {
             f" org.floss_desktop_user.Phone1 {method} {sig} " + " ".join(args)
         )
 
+    mpris = "org.mpris.MediaPlayer2.floss_F0_F0_F0_F0_F0_03 /org/mpris/MediaPlayer2"
+
+    def mpris_get(prop):
+        return (
+            "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000"
+            " DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+            f" busctl --user get-property {mpris} org.mpris.MediaPlayer2.Player {prop}"
+        )
+
     def tone_freq(wav):
         stat = machine.succeed(f"sox {wav} -n remix 1 stat 2>&1")
         print(stat)
@@ -113,7 +122,7 @@ pkgs.testers.runNixOSTest {
         print(machine.execute(
             "journalctl -u btmanagerd -u 'btadapterd@*' --no-pager | grep -v -i -e 'sysprop'"
             " | grep -i -e a2dp -e sink -e avdt -e bta_av -e btif_av -e error | tail -150;"
-            " journalctl -u 'btadapterd@*' --no-pager | grep -e 'HF client' -e hf_client -e sco | tail -80;"
+            " journalctl -u 'btadapterd@*' --no-pager | grep -e 'HF client' -e hf_client -e sco -e 'AVRCP' | tail -80;"
             " journalctl -u bumble-vhci --no-pager | grep -e phone -e Error -e error -e Traceback -A3 | tail -60;"
             " cat /run/bumble-phone-sco-rx;"
             " runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 wpctl status;"
@@ -210,6 +219,26 @@ pkgs.testers.runNixOSTest {
                 "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${node}",
                 timeout=30,
             )
+
+        with subtest("MPRIS: the phone's player shows what it plays"):
+            machine.wait_until_succeeds(
+                f"{mpris_get('PlaybackStatus')} | grep -q Playing", timeout=30
+            )
+            machine.wait_until_succeeds(
+                f"{mpris_get('Metadata')} | grep -q 'Test Song'", timeout=30
+            )
+            meta = machine.succeed(mpris_get("Metadata"))
+            print(meta)
+            assert "Test Artist" in meta, meta
+
+        with subtest("MPRIS: pause and play from the desktop reach the phone"):
+            user(f"busctl --user call {mpris} org.mpris.MediaPlayer2.Player Pause")
+            machine.wait_until_succeeds("grep -qx pause /run/bumble-phone-keys", timeout=30)
+            machine.wait_until_succeeds(
+                f"{mpris_get('PlaybackStatus')} | grep -q Paused", timeout=30
+            )
+            user(f"busctl --user call {mpris} org.mpris.MediaPlayer2.Player Play")
+            machine.wait_until_succeeds("grep -qx play /run/bumble-phone-keys", timeout=30)
 
         with subtest("hands-free: the phone connects HFP"):
             machine.wait_until_succeeds(

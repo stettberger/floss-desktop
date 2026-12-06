@@ -92,17 +92,257 @@
  
 --- a/system/btif/BUILD.gn
 +++ b/system/btif/BUILD.gn
-@@ -56,6 +56,7 @@
+@@ -56,6 +56,8 @@
      "src/btif_vap_server.cc",
      "src/btif_hf.cc",
      "src/btif_hf_client.cc",
 +    "src/floss_hf_client.cc",
++    "src/floss_line_server.cc",
      "src/btif_hh.cc",
      "src/btif_iot_config.cc",
      "src/btif_jni_task.cc",
 --- /dev/null
++++ b/system/btif/src/floss_line_server.h
+@@ -0,0 +1,46 @@
++/*
++ * Floss on the Linux desktop: a line-based Unix socket server for roles that
++ * Floss' Rust layer does not expose (floss_hf_client.cc,
++ * floss_avrcp_ctrl.cc). Any number of clients; lines of text both ways.
++ *
++ * Locking: Broadcast() may be called with the owner's own lock held; the
++ * snapshot function is called without the server's lock, so it may take the
++ * owner's lock. A new client gets the live lines from the moment it is
++ * accepted and then the snapshot; state lines may thus come twice, never
++ * out of date.
++ */
++
++#pragma once
++
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++class FlossLineServer {
++public:
++  using CommandFn = std::function<void(const std::string&)>;
++  using SnapshotFn = std::function<std::vector<std::string>()>;
++
++  // Creates the socket at `path` (mode 0770, group bluetooth-audio if it
++  // exists) and serves it on a thread of its own.
++  bool Start(const char* path, CommandFn on_command, SnapshotFn snapshot);
++  void Stop();
++  // Sends `line` (without newline) to every client; a client too slow to
++  // take a whole line is dropped.
++  void Broadcast(const std::string& line);
++
++private:
++  void Serve();
++  void DropLocked(int fd);
++
++  std::string path_;
++  CommandFn on_command_;
++  SnapshotFn snapshot_;
++  std::mutex lock_;
++  std::vector<int> clients_;
++  int listen_fd_ = -1;
++  int wake_fd_ = -1;
++  std::thread thread_;
++};
+--- /dev/null
++++ b/system/btif/src/floss_line_server.cc
+@@ -0,0 +1,187 @@
++/*
++ * Floss on the Linux desktop: see floss_line_server.h.
++ */
++
++#include "floss_line_server.h"
++
++#include <bluetooth/log.h>
++#include <errno.h>
++#include <grp.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <map>
++
++using namespace bluetooth;
++
++namespace {
++
++constexpr char kGroup[] = "bluetooth-audio";
++
++// A whole line or nothing.
++bool send_line(int fd, const std::string& line) {
++  std::string l = line + "\n";
++  ssize_t n = send(fd, l.data(), l.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
++  return n == static_cast<ssize_t>(l.size());
++}
++
++}  // namespace
++
++bool FlossLineServer::Start(const char* path, CommandFn on_command, SnapshotFn snapshot) {
++  path_ = path;
++  on_command_ = std::move(on_command);
++  snapshot_ = std::move(snapshot);
++  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++  if (fd < 0) {
++    log::error("socket {}: {}", path_, strerror(errno));
++    return false;
++  }
++  struct sockaddr_un addr = {};
++  addr.sun_family = AF_UNIX;
++  strncpy(addr.sun_path, path_.c_str(), sizeof(addr.sun_path) - 1);
++  unlink(path_.c_str());
++  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 4) < 0) {
++    log::error("socket {}: {}", path_, strerror(errno));
++    close(fd);
++    return false;
++  }
++  chmod(path_.c_str(), 0770);
++  if (struct group* grp = getgrnam(kGroup)) {
++    if (chown(path_.c_str(), -1, grp->gr_gid) < 0) {
++      log::warn("chown {}: {}", path_, strerror(errno));
++    }
++  }
++  wake_fd_ = eventfd(0, EFD_CLOEXEC);
++  if (wake_fd_ < 0) {
++    close(fd);
++    return false;
++  }
++  listen_fd_ = fd;
++  thread_ = std::thread([this] { Serve(); });
++  return true;
++}
++
++void FlossLineServer::Stop() {
++  if (thread_.joinable()) {
++    uint64_t one = 1;
++    if (write(wake_fd_, &one, sizeof(one)) < 0) {
++      log::warn("wake {}: {}", path_, strerror(errno));
++    }
++    thread_.join();
++  }
++  {
++    std::lock_guard<std::mutex> lock(lock_);
++    for (int c : clients_) {
++      close(c);
++    }
++    clients_.clear();
++  }
++  if (listen_fd_ >= 0) {
++    close(listen_fd_);
++    unlink(path_.c_str());
++    listen_fd_ = -1;
++  }
++  if (wake_fd_ >= 0) {
++    close(wake_fd_);
++    wake_fd_ = -1;
++  }
++}
++
++void FlossLineServer::DropLocked(int fd) {
++  for (auto it = clients_.begin(); it != clients_.end(); ++it) {
++    if (*it == fd) {
++      clients_.erase(it);
++      close(fd);
++      return;
++    }
++  }
++}
++
++void FlossLineServer::Broadcast(const std::string& line) {
++  std::lock_guard<std::mutex> lock(lock_);
++  std::vector<int> dead;
++  for (int fd : clients_) {
++    if (!send_line(fd, line)) {
++      dead.push_back(fd);
++    }
++  }
++  for (int fd : dead) {
++    DropLocked(fd);
++  }
++}
++
++void FlossLineServer::Serve() {
++  std::map<int, std::string> partial;
++  while (true) {
++    std::vector<struct pollfd> fds = {{wake_fd_, POLLIN, 0}, {listen_fd_, POLLIN, 0}};
++    {
++      std::lock_guard<std::mutex> lock(lock_);
++      for (int c : clients_) {
++        fds.push_back({c, POLLIN, 0});
++      }
++    }
++    if (poll(fds.data(), fds.size(), -1) < 0) {
++      if (errno == EINTR) {
++        continue;
++      }
++      log::error("poll {}: {}", path_, strerror(errno));
++      return;
++    }
++    if (fds[0].revents) {
++      return;
++    }
++    if (fds[1].revents & POLLIN) {
++      int c = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
++      if (c >= 0) {
++        {
++          std::lock_guard<std::mutex> lock(lock_);
++          clients_.push_back(c);
++        }
++        std::vector<std::string> snap = snapshot_ ? snapshot_() : std::vector<std::string>{};
++        std::lock_guard<std::mutex> lock(lock_);
++        bool ok = send_line(c, "hello 1");
++        for (const auto& l : snap) {
++          ok = ok && send_line(c, l);
++        }
++        if (!ok) {
++          DropLocked(c);
++        }
++      }
++    }
++    for (size_t i = 2; i < fds.size(); i++) {
++      if (!fds[i].revents) {
++        continue;
++      }
++      int c = fds[i].fd;
++      char buf[512];
++      ssize_t n = recv(c, buf, sizeof(buf), MSG_DONTWAIT);
++      if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
++        continue;
++      }
++      if (n <= 0) {
++        partial.erase(c);
++        std::lock_guard<std::mutex> lock(lock_);
++        DropLocked(c);
++        continue;
++      }
++      std::string& s = partial[c];
++      s.append(buf, n);
++      size_t nl;
++      while ((nl = s.find('\n')) != std::string::npos) {
++        std::string line = s.substr(0, nl);
++        s.erase(0, nl + 1);
++        if (!line.empty() && on_command_) {
++          on_command_(line);
++        }
++      }
++      if (s.size() > 4096) {
++        s.clear();
++      }
++    }
++  }
++}
+--- /dev/null
 +++ b/system/btif/src/floss_hf_client.cc
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,392 @@
 +/*
 + * Floss on the Linux desktop: the hands-free role (this machine as the
 + * phone's car kit), without Floss' Rust layer.
@@ -150,29 +390,19 @@
 + */
 +
 +#include <bluetooth/log.h>
-+#include <errno.h>
-+#include <fcntl.h>
-+#include <grp.h>
 +#include <hardware/bt_hf_client.h>
-+#include <poll.h>
-+#include <string.h>
-+#include <sys/eventfd.h>
-+#include <sys/socket.h>
-+#include <sys/stat.h>
-+#include <sys/un.h>
-+#include <unistd.h>
 +
 +#include <cstdio>
 +#include <map>
 +#include <mutex>
 +#include <sstream>
 +#include <string>
-+#include <thread>
 +#include <vector>
 +
 +#include "btif/include/btif_common.h"
 +#include "btif/include/btif_hf_client.h"
 +#include "btif_status.h"
++#include "floss_line_server.h"
 +#include <bluetooth/sysprop.h>
 +
 +using namespace bluetooth;
@@ -180,7 +410,6 @@
 +namespace {
 +
 +constexpr char FLOSS_HF_CLIENT_PATH[] = "/var/run/bluetooth/audio/.hf_client";
-+constexpr char FLOSS_HF_CLIENT_GROUP[] = "bluetooth-audio";
 +
 +struct Phone {
 +  int connection = 0;
@@ -194,10 +423,7 @@
 +
 +std::mutex g_lock;
 +std::map<RawAddress, Phone> g_phones;
-+std::vector<int> g_clients;
-+int g_listen_fd = -1;
-+int g_wake_fd = -1;
-+std::thread g_thread;
++FlossLineServer g_server;
 +bool g_started = false;
 +const bthf_client_interface_t* g_hf = nullptr;
 +
@@ -219,34 +445,8 @@
 +  return out;
 +}
 +
-+// A whole line or nothing: a client too slow to take it is dropped.
-+void send_line(int fd, const std::string& line, std::vector<int>* dead) {
-+  ssize_t n = send(fd, line.data(), line.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-+  if (n != static_cast<ssize_t>(line.size())) {
-+    dead->push_back(fd);
-+  }
-+}
-+
-+void drop_clients(const std::vector<int>& dead) {
-+  for (int fd : dead) {
-+    for (auto it = g_clients.begin(); it != g_clients.end(); ++it) {
-+      if (*it == fd) {
-+        g_clients.erase(it);
-+        close(fd);
-+        break;
-+      }
-+    }
-+  }
-+}
-+
 +// Called with g_lock held.
-+void broadcast_locked(const std::string& line) {
-+  std::vector<int> dead;
-+  for (int fd : g_clients) {
-+    send_line(fd, line + "\n", &dead);
-+  }
-+  drop_clients(dead);
-+}
++void broadcast_locked(const std::string& line) { g_server.Broadcast(line); }
 +
 +void broadcast(const std::string& line) {
 +  log::info("HF client: {}", line);
@@ -489,99 +689,15 @@
 +          cmd, a, arg, rest));
 +}
 +
-+void open_listener() {
-+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-+  if (fd < 0) {
-+    log::error("HF client socket: {}", strerror(errno));
-+    return;
-+  }
-+  struct sockaddr_un addr = {};
-+  addr.sun_family = AF_UNIX;
-+  strncpy(addr.sun_path, FLOSS_HF_CLIENT_PATH, sizeof(addr.sun_path) - 1);
-+  unlink(FLOSS_HF_CLIENT_PATH);
-+  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 4) < 0) {
-+    log::error("HF client socket {}: {}", FLOSS_HF_CLIENT_PATH, strerror(errno));
-+    close(fd);
-+    return;
-+  }
-+  chmod(FLOSS_HF_CLIENT_PATH, 0770);
-+  if (struct group* grp = getgrnam(FLOSS_HF_CLIENT_GROUP)) {
-+    if (chown(FLOSS_HF_CLIENT_PATH, -1, grp->gr_gid) < 0) {
-+      log::warn("chown {}: {}", FLOSS_HF_CLIENT_PATH, strerror(errno));
++std::vector<std::string> snapshot() {
++  std::lock_guard<std::mutex> lock(g_lock);
++  std::vector<std::string> all;
++  for (auto& [a, p] : g_phones) {
++    for (auto& l : state_lines(a, p)) {
++      all.push_back(l);
 +    }
 +  }
-+  g_listen_fd = fd;
-+}
-+
-+void serve() {
-+  std::map<int, std::string> partial;
-+  while (true) {
-+    std::vector<struct pollfd> fds = {{g_wake_fd, POLLIN, 0}, {g_listen_fd, POLLIN, 0}};
-+    {
-+      std::lock_guard<std::mutex> lock(g_lock);
-+      for (int c : g_clients) {
-+        fds.push_back({c, POLLIN, 0});
-+      }
-+    }
-+    if (poll(fds.data(), fds.size(), -1) < 0) {
-+      if (errno == EINTR) {
-+        continue;
-+      }
-+      log::error("HF client poll: {}", strerror(errno));
-+      return;
-+    }
-+    if (fds[0].revents) {
-+      return;  // stop
-+    }
-+    if (fds[1].revents & POLLIN) {
-+      int c = accept4(g_listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-+      if (c >= 0) {
-+        std::lock_guard<std::mutex> lock(g_lock);
-+        std::vector<int> dead;
-+        send_line(c, "hello 1\n", &dead);
-+        for (auto& [a, p] : g_phones) {
-+          for (auto& l : state_lines(a, p)) {
-+            send_line(c, l + "\n", &dead);
-+          }
-+        }
-+        if (dead.empty()) {
-+          g_clients.push_back(c);
-+        } else {
-+          close(c);
-+        }
-+      }
-+    }
-+    for (size_t i = 2; i < fds.size(); i++) {
-+      if (!fds[i].revents) {
-+        continue;
-+      }
-+      int c = fds[i].fd;
-+      char buf[512];
-+      ssize_t n = recv(c, buf, sizeof(buf), MSG_DONTWAIT);
-+      if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR))) {
-+        partial.erase(c);
-+        std::lock_guard<std::mutex> lock(g_lock);
-+        drop_clients({c});
-+        continue;
-+      }
-+      if (n <= 0) {
-+        continue;
-+      }
-+      std::string& s = partial[c];
-+      s.append(buf, n);
-+      size_t nl;
-+      while ((nl = s.find('\n')) != std::string::npos) {
-+        std::string line = s.substr(0, nl);
-+        s.erase(0, nl + 1);
-+        if (!line.empty()) {
-+          run_command(line);
-+        }
-+      }
-+      if (s.size() > 4096) {
-+        s.clear();
-+      }
-+    }
-+  }
++  return all;
 +}
 +
 +}  // namespace
@@ -597,10 +713,8 @@
 +    g_hf = nullptr;
 +    return;
 +  }
-+  open_listener();
-+  g_wake_fd = eventfd(0, EFD_CLOEXEC);
-+  if (g_listen_fd >= 0 && g_wake_fd >= 0) {
-+    g_thread = std::thread(serve);
++  if (!g_server.Start(FLOSS_HF_CLIENT_PATH, run_command, snapshot)) {
++    log::error("HF client: no socket, the role is not reachable");
 +  }
 +  g_started = true;
 +  log::info("HF client enabled beside the audio gateway, at {}", FLOSS_HF_CLIENT_PATH);
@@ -611,29 +725,10 @@
 +    return;
 +  }
 +  g_started = false;
-+  if (g_thread.joinable()) {
-+    uint64_t one = 1;
-+    if (write(g_wake_fd, &one, sizeof(one)) < 0) {
-+      log::warn("HF client: wake: {}", strerror(errno));
-+    }
-+    g_thread.join();
-+  }
++  g_server.Stop();
 +  {
 +    std::lock_guard<std::mutex> lock(g_lock);
-+    for (int c : g_clients) {
-+      close(c);
-+    }
-+    g_clients.clear();
 +    g_phones.clear();
-+  }
-+  if (g_listen_fd >= 0) {
-+    close(g_listen_fd);
-+    unlink(FLOSS_HF_CLIENT_PATH);
-+    g_listen_fd = -1;
-+  }
-+  if (g_wake_fd >= 0) {
-+    close(g_wake_fd);
-+    g_wake_fd = -1;
 +  }
 +  if (g_hf) {
 +    g_hf->cleanup();

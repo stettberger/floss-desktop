@@ -57,6 +57,10 @@ clangStdenv.mkDerivation {
     # beside the audio gateway, carries its SCO over HCI, and serves it on a
     # Unix socket that floss-desktop-user uses (system/btif/src/floss_hf_client.cc).
     ../patches/floss-hf-client.patch
+    # The A2DP sink's AVRCP controller (track info, play/pause from the
+    # desktop), served on a Unix socket like the HF client (needs its
+    # floss_line_server).
+    ../patches/floss-avrcp-ctrl.patch
   ];
 
   postPatch = ''

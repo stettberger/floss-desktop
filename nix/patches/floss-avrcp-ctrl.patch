@@ -1,0 +1,331 @@
+--- a/system/btif/src/btif_av.cc
++++ b/system/btif/src/btif_av.cc
+@@ -1211,6 +1211,9 @@
+ // and audio focus is always granted.
+ static void floss_sink_start();
+ static void floss_sink_stop();
++// The sink's AVRCP controller (floss_avrcp_ctrl.cc).
++void floss_avrcp_ctrl_start();
++void floss_avrcp_ctrl_stop();
+ #endif
+ 
+ BtifAvSource::~BtifAvSource() { CleanupAllPeers(); }
+@@ -4585,6 +4588,7 @@
+   }
+   floss_sink_started = true;
+   btif_a2dp_sink_set_focus_state_req(BTIF_A2DP_SINK_FOCUS_GRANTED);
++  floss_avrcp_ctrl_start();
+   log::info("A2DP sink enabled beside the source");
+ }
+ 
+@@ -4593,6 +4597,7 @@
+     return;
+   }
+   floss_sink_started = false;
++  floss_avrcp_ctrl_stop();
+   btif_av_sink.Cleanup();
+ }
+ #endif  // __ANDROID__
+--- a/system/btif/BUILD.gn
++++ b/system/btif/BUILD.gn
+@@ -58,6 +58,7 @@
+     "src/btif_hf_client.cc",
+     "src/floss_hf_client.cc",
+     "src/floss_line_server.cc",
++    "src/floss_avrcp_ctrl.cc",
+     "src/btif_hh.cc",
+     "src/btif_iot_config.cc",
+     "src/btif_jni_task.cc",
+--- /dev/null
++++ b/system/btif/src/floss_avrcp_ctrl.cc
+@@ -0,0 +1,290 @@
++/*
++ * Floss on the Linux desktop: the AVRCP controller for the A2DP sink, so the
++ * desktop can show what the phone plays and control it (MPRIS in
++ * floss-desktop-user).
++ *
++ * Started with the sink (btif_av.cc, floss_sink_start), served on the Unix
++ * socket FLOSS_AVRCP_CTRL_PATH by FlossLineServer. Lines of text, fields
++ * separated by single spaces, addresses as AA:BB:CC:DD:EE:FF.
++ *
++ * Stack -> client ("hello 1", then the current state as these lines):
++ *   connection ADDR 0|1
++ *   status ADDR STATE              btrc_play_status_t: 0 stopped, 1 playing,
++ *                                  2 paused, 3 fwd seek, 4 rev seek, 255 error
++ *   position ADDR LENGTH_MS POSITION_MS
++ *   track ADDR                     a new track; its attributes follow:
++ *   attr ADDR ID TEXT...           BTRC_MEDIA_ATTR_ID_* (1 title, 2 artist,
++ *                                  3 album, 4 track number, 5 tracks,
++ *                                  6 genre, 7 length in ms)
++ *   track_end ADDR
++ *
++ * Client -> stack:
++ *   key ADDR play|pause|stop|next|previous|forward|rewind
++ *   refresh ADDR                   ask for play status and metadata again
++ */
++
++#include <bluetooth/log.h>
++#include <bluetooth/types/address.h>
++#include <hardware/bt_rc.h>
++
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "btif/include/btif_common.h"
++#include "floss_line_server.h"
++
++const btrc_ctrl_interface_t* btif_rc_ctrl_get_interface(void);
++
++using namespace bluetooth;
++
++namespace {
++
++constexpr char FLOSS_AVRCP_CTRL_PATH[] = "/var/run/bluetooth/audio/.avrcp_ctrl";
++
++struct Player {
++  int status = -1;
++  uint32_t length = 0, position = 0;
++  bool has_position = false;
++  std::map<uint32_t, std::string> attrs;
++};
++
++std::mutex g_lock;
++std::map<RawAddress, Player> g_players;
++FlossLineServer g_server;
++bool g_started = false;
++const btrc_ctrl_interface_t* g_rc = nullptr;
++
++std::string addr_str(const RawAddress& a) {
++  char buf[18];
++  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", a.address[0], a.address[1],
++           a.address[2], a.address[3], a.address[4], a.address[5]);
++  return buf;
++}
++
++std::string clean(const uint8_t* s, size_t max) {
++  std::string out;
++  for (size_t i = 0; i < max && s[i]; i++) {
++    char c = static_cast<char>(s[i]);
++    out.push_back(c == '\n' || c == '\r' ? ' ' : c);
++  }
++  return out;
++}
++
++std::vector<std::string> player_lines(const RawAddress& a, const Player& p) {
++  std::string ad = addr_str(a);
++  std::vector<std::string> l = {"connection " + ad + " 1"};
++  if (p.status >= 0) {
++    l.push_back("status " + ad + " " + std::to_string(p.status));
++  }
++  if (!p.attrs.empty()) {
++    l.push_back("track " + ad);
++    for (auto& [id, text] : p.attrs) {
++      l.push_back("attr " + ad + " " + std::to_string(id) + " " + text);
++    }
++    l.push_back("track_end " + ad);
++  }
++  if (p.has_position) {
++    l.push_back("position " + ad + " " + std::to_string(p.length) + " " + std::to_string(p.position));
++  }
++  return l;
++}
++
++// ---- callbacks (JNI thread) ----
++
++void passthrough_rsp_cb(const RawAddress&, int, int) {}
++void groupnavigation_rsp_cb(int, int) {}
++
++void connection_state_cb(const RawAddress& a, btrc_connection_state_t rc_state,
++                         btrc_connection_state_t) {
++  bool up = rc_state == BTRC_CONNECTION_STATE_CONNECTED;
++  log::info("AVRCP controller: {} {}", a, up ? "connected" : "disconnected");
++  std::lock_guard<std::mutex> lock(g_lock);
++  if (up) {
++    g_players[a];
++  } else {
++    g_players.erase(a);
++  }
++  g_server.Broadcast("connection " + addr_str(a) + (up ? " 1" : " 0"));
++}
++
++void getrcfeatures_cb(const RawAddress& a, int features) {
++  log::info("AVRCP controller: {} features 0x{:x}", a, features);
++}
++void setplayerappsetting_rsp_cb(const RawAddress&, uint8_t) {}
++void playerapplicationsetting_cb(const RawAddress&, uint8_t, btrc_player_app_attr_t*) {}
++void playerapplicationsetting_changed_cb(const RawAddress&, const btrc_player_settings_t&) {}
++
++// The phone sets our volume (we are its sink): accept, the desktop keeps its
++// own mixer.
++void setabsvol_cmd_cb(const RawAddress& a, uint8_t abs_vol, uint8_t label) {
++  if (g_rc) {
++    g_rc->set_volume_rsp(a, true, abs_vol, label);
++  }
++}
++void registernotification_absvol_cb(const RawAddress& a, uint8_t label) {
++  if (g_rc) {
++    g_rc->register_abs_vol_rsp(a, BTRC_NOTIFICATION_TYPE_INTERIM, 0x7f, label);
++  }
++}
++
++void track_changed_cb(const RawAddress& a, uint8_t num_attr, btrc_element_attr_val_t* p_attrs) {
++  std::string ad = addr_str(a);
++  std::lock_guard<std::mutex> lock(g_lock);
++  Player& p = g_players[a];
++  p.attrs.clear();
++  g_server.Broadcast("track " + ad);
++  for (int i = 0; i < num_attr; i++) {
++    std::string text = clean(p_attrs[i].text, BTRC_MAX_ATTR_STR_LEN);
++    p.attrs[p_attrs[i].attr_id] = text;
++    g_server.Broadcast("attr " + ad + " " + std::to_string(p_attrs[i].attr_id) + " " + text);
++  }
++  g_server.Broadcast("track_end " + ad);
++}
++
++void play_position_changed_cb(const RawAddress& a, uint32_t song_len, uint32_t song_pos) {
++  std::lock_guard<std::mutex> lock(g_lock);
++  Player& p = g_players[a];
++  p.length = song_len;
++  p.position = song_pos;
++  p.has_position = true;
++  g_server.Broadcast("position " + addr_str(a) + " " + std::to_string(song_len) + " " +
++                     std::to_string(song_pos));
++}
++
++void play_status_changed_cb(const RawAddress& a, btrc_play_status_t status) {
++  log::info("AVRCP controller: {} play status {}", a, static_cast<int>(status));
++  std::lock_guard<std::mutex> lock(g_lock);
++  g_players[a].status = status;
++  g_server.Broadcast("status " + addr_str(a) + " " + std::to_string(status));
++}
++
++void get_folder_items_cb(const RawAddress&, btrc_status_t, const btrc_folder_items_t*, uint8_t) {}
++void change_folder_path_cb(const RawAddress&, uint32_t) {}
++void set_browsed_player_cb(const RawAddress&, uint8_t, uint8_t) {}
++void set_addressed_player_cb(const RawAddress&, uint8_t) {}
++void addressed_player_changed_cb(const RawAddress&, uint16_t) {}
++void now_playing_contents_changed_cb(const RawAddress&) {}
++void available_player_changed_cb(const RawAddress&) {}
++void get_cover_art_psm_cb(const RawAddress&, const uint16_t) {}
++
++btrc_ctrl_callbacks_t g_callbacks = {
++        sizeof(btrc_ctrl_callbacks_t),
++        passthrough_rsp_cb,
++        groupnavigation_rsp_cb,
++        connection_state_cb,
++        getrcfeatures_cb,
++        setplayerappsetting_rsp_cb,
++        playerapplicationsetting_cb,
++        playerapplicationsetting_changed_cb,
++        setabsvol_cmd_cb,
++        registernotification_absvol_cb,
++        track_changed_cb,
++        play_position_changed_cb,
++        play_status_changed_cb,
++        get_folder_items_cb,
++        change_folder_path_cb,
++        set_browsed_player_cb,
++        set_addressed_player_cb,
++        addressed_player_changed_cb,
++        now_playing_contents_changed_cb,
++        available_player_changed_cb,
++        get_cover_art_psm_cb,
++};
++
++// AVRCP pass-through operation IDs (stack/include/avrc_defs.h).
++int key_code(const std::string& k) {
++  if (k == "play") return 0x44;
++  if (k == "stop") return 0x45;
++  if (k == "pause") return 0x46;
++  if (k == "rewind") return 0x48;
++  if (k == "forward") return 0x49;
++  if (k == "next") return 0x4B;
++  if (k == "previous") return 0x4C;
++  return -1;
++}
++
++void run_command(const std::string& line) {
++  std::istringstream in(line);
++  std::string cmd, addr, arg;
++  in >> cmd >> addr >> arg;
++  auto parsed = RawAddress::FromString(addr);
++  if (!parsed) {
++    log::warn("AVRCP controller: bad command '{}'", line);
++    return;
++  }
++  RawAddress a = *parsed;
++  log::info("AVRCP controller command: {}", line);
++  do_in_jni_thread(base::BindOnce(
++          [](std::string cmd, RawAddress a, std::string arg) {
++            if (g_rc == nullptr) {
++              return;
++            }
++            if (cmd == "key") {
++              int code = key_code(arg);
++              if (code < 0) {
++                log::warn("AVRCP controller: unknown key {}", arg);
++                return;
++              }
++              g_rc->send_pass_through_cmd(a, code, 0);  // press
++              g_rc->send_pass_through_cmd(a, code, 1);  // release
++            } else if (cmd == "refresh") {
++              g_rc->get_playback_state_cmd(a);
++              g_rc->get_current_metadata_cmd(a);
++            } else {
++              log::warn("AVRCP controller: unknown command {}", cmd);
++            }
++          },
++          cmd, a, arg));
++}
++
++std::vector<std::string> snapshot() {
++  std::lock_guard<std::mutex> lock(g_lock);
++  std::vector<std::string> all;
++  for (auto& [a, p] : g_players) {
++    for (auto& l : player_lines(a, p)) {
++      all.push_back(l);
++    }
++  }
++  return all;
++}
++
++}  // namespace
++
++// From floss_sink_start (btif_av.cc), on the main thread before the sink
++// takes connections.
++void floss_avrcp_ctrl_start() {
++  if (g_started) {
++    return;
++  }
++  g_rc = btif_rc_ctrl_get_interface();
++  if (!g_rc->init(&g_callbacks).isSuccess()) {
++    log::error("AVRCP controller: init failed");
++    g_rc = nullptr;
++    return;
++  }
++  if (!g_server.Start(FLOSS_AVRCP_CTRL_PATH, run_command, snapshot)) {
++    log::error("AVRCP controller: no socket");
++  }
++  g_started = true;
++  log::info("AVRCP controller for the A2DP sink at {}", FLOSS_AVRCP_CTRL_PATH);
++}
++
++void floss_avrcp_ctrl_stop() {
++  if (!g_started) {
++    return;
++  }
++  g_started = false;
++  g_server.Stop();
++  {
++    std::lock_guard<std::mutex> lock(g_lock);
++    g_players.clear();
++  }
++  if (g_rc) {
++    g_rc->cleanup();
++    g_rc = nullptr;
++  }
++}

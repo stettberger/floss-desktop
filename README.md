@@ -30,8 +30,10 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
   the phone plays as a PipeWire stream named after it. Calls routed to the
   laptop play the caller on your speakers and send your microphone; an
   incoming call shows a notification with Answer and Decline. The phone's
-  battery level shows in the panel. (Two small patches to Floss: its A2DP
-  sink and hands-free client exist in the C++ core but are off on Linux.)
+  battery level shows in the panel, and what it plays shows up as an MPRIS
+  player (title, artist, play/pause/next from your panel or media keys).
+  (Small patches to Floss: its A2DP sink, AVRCP controller and hands-free
+  client exist in the C++ core but are off on Linux.)
 - ⌨️ **Keyboards, mice, phones:** discovery, pairing with your desktop's
   agent (passkey, confirmation), connecting, trusting, removing.
 - 📁 **File transfer with phones**, both ways, from blueman: it talks to us as
@@ -73,8 +75,7 @@ but have not been tried yet.
 - The shim covers adapters, devices, pairing, discovery and battery levels,
   not yet GATT, advertising or BlueZ' profile API. Programs that talk GATT to
   BLE devices themselves do not work yet.
-- No tethering, no phone audio on the laptop (A2DP sink, hands-free), no
-  phonebook or messages.
+- No tethering, no phonebook or messages.
 
 Known problems are listed in [STATUS.md](STATUS.md).
 
@@ -175,7 +176,8 @@ The VM tests emulate the controller and the remote devices with
   to arrive as AAC, volume has to work both ways. Then a recording from its
   microphone starts a call, and sound has to flow both ways over SCO.
 - `phone`: an emulated phone plays music to us (it has to reach the default
-  output as the same tone), connects HFP, reports its battery (it has to
+  output as the same tone; its track and play status have to show up over
+  MPRIS, and Pause/Play over MPRIS have to reach it), connects HFP, reports its battery (it has to
   appear as `Battery1`), and gets a call that is answered over
   `org.floss_desktop_user.Phone1`; the caller's voice has to reach the
   speakers and a test microphone the phone, then the desktop hangs up.

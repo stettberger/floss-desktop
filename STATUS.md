@@ -36,7 +36,8 @@ directions).
     bridge restart, disconnect.
   - `phone`: emulated phone with A2DP source and HFP audio gateway:
     music reaches the default output (440 Hz measured), the stream goes
-    and comes back with pause/play, HFP connects, battery 3/5 appears as
+    and comes back with pause/play, the MPRIS player shows title, artist
+    and play status, MPRIS Pause/Play reach the phone, HFP connects, battery 3/5 appears as
     `Battery1` 60 %, an incoming call with caller ID is answered over
     `Phone1.Answer`, caller (600 Hz) reaches the output, a test microphone
     (1 kHz) reaches the phone, `Phone1.HangUp` ends the call audio.
@@ -78,7 +79,8 @@ directions).
   works).
 - **Audio:**
   - Microphone level in software (Floss offers no VGM); test LC3-SWB.
-  - Track and playback status over AVRCP from MPRIS.
+  - Track and playback status over AVRCP from MPRIS (the other way:
+    desktop player → headset display).
   - SBC-XQ for headphones without AAC.
   - Headphones as a PipeWire device with profiles (A2DP/AAC, A2DP/SBC, HFP),
     so that pavucontrol shows them under "Configuration".
@@ -87,8 +89,7 @@ directions).
     cancellation for calls over the laptop's own speakers and microphone
     (PipeWire's echo-cancel module would do; not wired up). Only one SCO
     link at a time: a phone call and a headset call (`.sco_data`) at once
-    are not handled. A2DP sink has no AVRCP controller yet (play/pause and
-    track info from the laptop).
+    are not handled. MPRIS: no seeking, no cover art, no browsing.
 - **Publication:**
   1. Done: LICENSE (Apache-2.0), home paths and real device addresses
      removed from the files. They are still in the Git history; so squash
