@@ -1,132 +1,131 @@
-# Protokoll
+# Journal
 
-Befunde und Entscheidungen in der Reihenfolge, in der sie anfielen, mit
-Datum. Einträge werden nicht nachträglich umgeschrieben; was später anders
-kam, steht weiter unten. Den aktuellen Stand fasst [STATUS.md](../STATUS.md)
-zusammen.
+Findings and decisions in the order they came up, with dates. Entries are
+not rewritten afterwards; what turned out differently later is further
+down. [STATUS.md](../STATUS.md) summarizes the current state.
 
-## Befunde aus dem Floss-Quelltext (4.12.2026)
+## Findings from the Floss source (2026-12-04)
 
-- **Nur ein Adapter gleichzeitig.** Jeder btadapterd will den Busnamen `org.chromium.bluetooth`; ein zweiter Controller startet nie. Für Desktops mit einem Adapter egal, für Rechner mit USB-Dongle plus internem Chip nicht.
-- `SetFlossEnabled` startet und stoppt bluetoothd per `initctl` (Upstart). Unter systemd läuft das ins Leere. Das Modul regelt den Wechsel selbst und löst die Migration der Pairings einmalig über `SetFlossEnabled(true)` aus.
-- Der Pfad heißt `/var/lib/bluetooth/bluetooth-daemon.current`, nicht `/var/lib/misc/...`. PLAN.md ist korrigiert.
-- btmanagerd hängt für Suspend an ChromeOS-powerd. Auf dem Desktop braucht es logind.
-- btmanagerd startet btadapterd nicht als `btadapterd@N.service`, sondern als `btadapterd@N_M`; der Shim und der Test hängen deshalb nicht am Unit-Namen.
-- Pairing hat in Floss keinen Agenten: Anfragen kommen als Callbacks an alle Clients. Der Shim leitet sie an den BlueZ-Agenten weiter.
-- `SetPasskey` braucht genau 4 Bytes, sonst stürzt btadapterd ab. Der Shim sendet immer 4 Bytes.
-- **Audio:** Im Standard-Build gibt es für A2DP nur SBC, als Quelle nur 44,1 kHz. AAC braucht `bt_nonstandard_codecs`, den MMC-Daemon und FFmpeg. LDAC und aptX gibt es nicht. Den Takt gibt der Stack vor; PCM läuft roh über `/var/run/bluetooth/audio/.a2dp_data`. HFP-Audio kommt über `.sco_data`, mSBC und LC3 werden im Host codiert.
+- **Only one adapter at a time.** Every btadapterd wants the bus name `org.chromium.bluetooth`; a second controller never starts. Irrelevant for desktops with one adapter, not for machines with a USB dongle plus an internal chip.
+- `SetFlossEnabled` starts and stops bluetoothd through `initctl` (Upstart). Under systemd this goes nowhere. The module handles the switch itself and triggers the pairing migration once through `SetFlossEnabled(true)`.
+- The path is `/var/lib/bluetooth/bluetooth-daemon.current`, not `/var/lib/misc/...`. PLAN.md is corrected.
+- btmanagerd hooks into ChromeOS powerd for suspend. The desktop needs logind.
+- btmanagerd does not start btadapterd as `btadapterd@N.service` but as `btadapterd@N_M`; the shim and the test therefore do not depend on the unit name.
+- Floss has no agent for pairing: requests arrive as callbacks at all clients. The shim forwards them to the BlueZ agent.
+- `SetPasskey` needs exactly 4 bytes, otherwise btadapterd crashes. The shim always sends 4 bytes.
+- **Audio:** The default build has only SBC for A2DP, as a source only 44.1 kHz. AAC needs `bt_nonstandard_codecs`, the MMC daemon and FFmpeg. There is no LDAC or aptX. The stack sets the clock; PCM runs raw over `/var/run/bluetooth/audio/.a2dp_data`. HFP audio comes over `.sco_data`, mSBC and LC3 are encoded in the host.
 
-## Differentieller Test gegen bluetoothd (5.12.2026)
+## Differential test against bluetoothd (2026-12-05)
 
-[nix/tests/differential.nix](../nix/tests/differential.nix): dasselbe Szenario auf bluetoothd und auf Floss + Shim, nach jedem Schritt `GetManagedObjects` verglichen, Bericht in `differential-report.txt` (`scripts/vm-test.sh differential`). **Stand: keine Kernunterschiede mehr.** Angeglichen: Pairable (Standard aus, an mit Agent), Alias über Power-Zyklen und sofort nach dem Einschalten, Adresse/Name im ausgeschalteten Zustand, Class/Appearance/Icon/RSSI nur wenn bekannt, ohne Agent wird abgelehnt, Discovery pro Client (läuft weiter, wenn Floss sie selbst beendet; endet mit dem Client). Bekannt und nur im Bericht:
-- GATT-Objekte (service/char/desc) fehlen im Shim.
-- Just Works: bluetoothd fragt den Agenten (RequestAuthorization), Floss nicht.
+[nix/tests/differential.nix](../nix/tests/differential.nix): the same scenario on bluetoothd and on Floss + shim, `GetManagedObjects` compared after every step, report in `differential-report.txt` (`scripts/vm-test.sh differential`). **Status: no core differences left.** Aligned: Pairable (off by default, on with an agent), alias across power cycles and right after power-on, address/name while powered off, Class/Appearance/Icon/RSSI only when known, rejected without an agent, discovery per client (keeps running when Floss ends it itself; ends with the client). Known and only in the report:
+- GATT objects (service/char/desc) are missing in the shim.
+- Just Works: bluetoothd asks the agent (RequestAuthorization), Floss does not.
 
-## Was der VM-Test gefunden hat (4./5.12.2026, behoben)
+## What the VM test found (2026-12-04/05, fixed)
 
-- **Ordnungszyklus im Modul:** Der Shim hing an `bluetooth.target`, btmanagerd startet *nach* `bluetooth.target`, der Shim nach btmanagerd. systemd hat den Shim-Job verworfen. Jetzt `multi-user.target`.
-- **Geräte fehlten in bluetoothctl:** zbus liefert `GetManagedObjects` als HashMap in beliebiger Reihenfolge, bluetoothctl verwirft ein Device1, dessen Adapter es noch nicht kennt (`client/main.c: device_added`). Der Shim hat jetzt einen eigenen ObjectManager, der Eltern vor Kindern liefert. Das hätte auch auf echter Hardware zufällig Geräte verschluckt.
-- **Startreihenfolge in Floss:** Floss meldet einen Adapter manchmal als „enabled“, bevor es ihn als „present“ meldet. Der Shim hat dabei den Zustand verloren; jetzt egal, in welcher Reihenfolge.
-- **Sysprops wirkungslos:** Das Modul schrieb die Datei ohne `[Sysprops]`-Abschnitt; Floss liest nur Schlüssel darin. Behoben, der VM-Test setzt jetzt einen Sysprop und prüft dessen Wirkung.
-- **RemoveDevice kam zurück:** Floss meldet nach dem Entfernen noch den Bond-Status, der Shim hat das Gerät daraufhin neu angelegt. Jetzt erzeugt nur Discovery, eine Verbindung oder ein Pairing ein Geräteobjekt.
-- **Just Works fragte den Agenten:** Bei selbst gestartetem Pairing ruft bluetoothd den Agenten nicht; der Shim tat es (GNOME hätte einen unnötigen Dialog gezeigt). Angeglichen.
-- **Stille Fehler:** Scheiterte die Verbindung zu Floss, lief der Shim weiter und zeigte einen eingefrorenen Baum. Jetzt beendet er sich und systemd startet ihn neu.
+- **Ordering cycle in the module:** The shim depended on `bluetooth.target`, btmanagerd starts *after* `bluetooth.target`, the shim after btmanagerd. systemd dropped the shim job. Now `multi-user.target`.
+- **Devices missing in bluetoothctl:** zbus returns `GetManagedObjects` as a HashMap in arbitrary order, bluetoothctl discards a Device1 whose adapter it does not know yet (`client/main.c: device_added`). The shim now has its own ObjectManager that returns parents before children. On real hardware this would also have swallowed devices at random.
+- **Startup order in Floss:** Floss sometimes reports an adapter as "enabled" before it reports it as "present". The shim lost its state in that case; now the order does not matter.
+- **Sysprops without effect:** The module wrote the file without a `[Sysprops]` section; Floss reads only keys inside it. Fixed, the VM test now sets a sysprop and checks its effect.
+- **RemoveDevice came back:** After removal Floss still reports the bond state, and the shim then created the device again. Now only discovery, a connection or a pairing creates a device object.
+- **Just Works asked the agent:** For a pairing started by itself, bluetoothd does not call the agent; the shim did (GNOME would have shown an unnecessary dialog). Aligned.
+- **Silent failures:** If the connection to Floss failed, the shim kept running and showed a frozen tree. Now it exits and systemd restarts it.
 
-## Gate 1 auf echter Hardware (5.12.2026)
+## Gate 1 on real hardware (2026-12-05)
 
-Mit [scripts/gate1.sh](../scripts/gate1.sh) (`up`/`down`/`status`): Floss und Shim aus dem Nix-Store, Units unter `/run`, `/var/lib/bluetooth` gesichert und bei `down` zurückgespielt, bluetoothd per `mask --runtime` gesperrt. MediaTek-Controller 0e8d:e616 (hci0).
+With [scripts/gate1.sh](../scripts/gate1.sh) (`up`/`down`/`status`): Floss and shim from the Nix store, units under `/run`, `/var/lib/bluetooth` backed up and restored on `down`, bluetoothd blocked with `mask --runtime`. MediaTek controller 0e8d:e616 (hci0).
 
-| Was | Ergebnis |
+| What | Result |
 |---|---|
-| Floss übernimmt den Controller (HCI User Channel, Firmware) | geht |
-| Adapter in `bluetoothctl show`, Alias = Hostname | geht |
-| Übernahme der BlueZ-Pairings | geht, seit gate1 nur den vorhandenen Adapter migrieren lässt (s. u.) |
-| Discovery (Classic + LE) | geht |
-| **Keychron K5 Pro: Pairing, HID-Verbindung, Tippen über Bluetooth** | **geht** (uhid-Tastatur und -Maus), erst nachdem die Tastatur ihre alte Kopplung aufgegeben hatte; mit BlueZ hatte sie dasselbe Flackern |
-| soundcore P40i verbinden | Page Timeout, die Kopfhörer antworten nicht (vermutlich mit einem anderen Gerät verbunden); ungeklärt |
+| Floss takes over the controller (HCI user channel, firmware) | works |
+| Adapter in `bluetoothctl show`, alias = hostname | works |
+| Import of the BlueZ pairings | works, since gate1 migrates only the existing adapter (see below) |
+| Discovery (Classic + LE) | works |
+| **Keychron K5 Pro: pairing, HID connection, typing over Bluetooth** | **works** (uhid keyboard and mouse), only after the keyboard had dropped its old pairing; with BlueZ it had the same flicker |
+| Connect soundcore P40i | page timeout, the headphones do not answer (probably connected to another device); unresolved |
 
-Gefunden:
-- **Floss-Migration mit mehreren Adapter-Verzeichnissen ist zufällig.** `migrate_bluez_devices` (mgmt/src/migrate.rs) schreibt `bt_config.conf` einmal pro Adapter in HashMap-Reihenfolge und wirft dabei die Geräte der anderen weg. Auf diesem Rechner liegen vier Adapter-Verzeichnisse; beim zweiten Lauf blieb nur das Handy eines alten Adapters übrig. **Behoben** in gate1 und im Modul: Vor der Migration werden die Verzeichnisse nicht vorhandener Adapter beiseitegelegt (Modul: nach `/var/lib/bluetooth-other-adapters`).
-- **Floss lehnt eingehendes Just-Works-Pairing selbst ab**, ohne den Shim zu fragen (`bluetooth.rs: ssp_request`, Admin-Policy `accept_ssp_request`, Standard aus). So scheiterte das Pairing, das die P40i selbst begonnen haben. **Behoben:** Der Shim setzt die Policy gleich BlueZ' Pairable (an, solange ein Agent registriert ist oder Pairable gesetzt wurde). Auf Hardware noch nicht erneut geprüft.
-- **Floss meldet ein abgebrochenes Pairing manchmal nicht** (Timeout in `WAIT_LOCAL_IOCAPS`). **Behoben:** `Pair()` bricht nach 90 s ab (AuthenticationTimeout) und storniert den Bond.
-- **Behoben im Shim:** `Connect()` wartet auf die Verbindung und meldet Fehler wie bluetoothd (`br-connection-page-timeout`); RSSI fehlt bei Geräten außer Reichweite; Agenten und Discovery enden mit ihrem D-Bus-Client; Trusted/Blocked werden beim ersten Start aus BlueZ übernommen.
-- **`gate1 down`/`up` verliert Pairings, die nur in Floss entstanden sind** (`down` spielt die BlueZ-Sicherung zurück). Die Geräte behalten ihren Schlüssel, verbinden sich selbst und werden nach ~250 ms getrennt, ohne Pairing-Versuch. Abhilfe: Gerät in den Pairing-Modus und neu koppeln (Keychron 5.12. so wieder gekoppelt, Tippen geht).
-- Kein Fehler: Die Keychron heißt wirklich `"Keychron K5 Pro"` mit Anführungszeichen (so steht es auch in Floss' Log).
-- Ein Aufruf von `bluetoothctl` startet bluetoothd per D-Bus-Aktivierung, wenn org.bluez fehlt (ist mir passiert, bevor gate1 lief).
+Found:
+- **Floss migration with multiple adapter directories is random.** `migrate_bluez_devices` (mgmt/src/migrate.rs) writes `bt_config.conf` once per adapter in HashMap order and discards the devices of the others in the process. This machine has four adapter directories; on the second run only the phone of an old adapter was left. **Fixed** in gate1 and in the module: before the migration, the directories of adapters that are not present are set aside (module: to `/var/lib/bluetooth-other-adapters`).
+- **Floss rejects incoming Just Works pairing itself**, without asking the shim (`bluetooth.rs: ssp_request`, admin policy `accept_ssp_request`, off by default). That is why the pairing the P40i started itself failed. **Fixed:** The shim sets the policy equal to BlueZ' Pairable (on as long as an agent is registered or Pairable was set). Not yet rechecked on hardware.
+- **Floss sometimes does not report an aborted pairing** (timeout in `WAIT_LOCAL_IOCAPS`). **Fixed:** `Pair()` aborts after 90 s (AuthenticationTimeout) and cancels the bond.
+- **Fixed in the shim:** `Connect()` waits for the connection and reports errors like bluetoothd (`br-connection-page-timeout`); RSSI is missing for devices out of range; agents and discovery end with their D-Bus client; Trusted/Blocked are taken over from BlueZ on first start.
+- **`gate1 down`/`up` loses pairings that were made only in Floss** (`down` restores the BlueZ backup). The devices keep their key, connect by themselves and are disconnected after ~250 ms, without a pairing attempt. Remedy: put the device in pairing mode and pair again (Keychron paired again this way on Dec 5, typing works).
+- Not a bug: The Keychron really is named `"Keychron K5 Pro"` with quotation marks (that is how it appears in Floss' log).
+- A call to `bluetoothctl` starts bluetoothd through D-Bus activation when org.bluez is missing (it happened to me before gate1 was running).
 
-## Audio über Floss (5.12.2026)
+## Audio over Floss (2026-12-05)
 
-`floss-pipewire` ([audio/](../audio/), Rust) läuft als User-Dienst neben PipeWire. Jeder Kopfhörer, den Floss meldet oder der beim Start schon verbunden ist, wird ein PipeWire-Ausgang (`Audio/Sink`, S16LE 44,1 kHz stereo). Spielt etwas darauf, startet es Floss' A2DP-Weg (`SetActiveDevice`, `StartAudioRequest`) und pumpt PCM in `/var/run/bluetooth/audio/.a2dp_data`. Untergelaufene Stellen füllt es mit Stille, weil Floss das nicht tut. Wird der Ausgang still (WirePlumber pausiert ihn nach 5 s), stoppt es den Stream.
+`floss-pipewire` ([audio/](../audio/), Rust) runs as a user service next to PipeWire. Every headset that Floss reports or that is already connected at startup becomes a PipeWire output (`Audio/Sink`, S16LE 44.1 kHz stereo). When something plays on it, it starts Floss' A2DP path (`SetActiveDevice`, `StartAudioRequest`) and pumps PCM into `/var/run/bluetooth/audio/.a2dp_data`. It fills underrun gaps with silence, because Floss does not. When the output goes silent (WirePlumber pauses it after 5 s), it stops the stream.
 
-- **Echte Hardware:** soundcore P40i neu gekoppelt (SSP über den Shim), Testton mit `pw-play` auf dem Ausgang ist zu hören. 3,6 s Audio, 0,01 s Stille aufgefüllt (das Startpolster). Danach echte Musik (Punk) über den GNOME-Ausgang: klingt, wie sie soll, ohne Aussetzer.
-- **VM-Test `audio`** (grün, 8 Schritte): Bumble emuliert einen BR/EDR-Kopfhörer mit A2DP-Sink und SBC. Floss koppelt ihn, `floss-pipewire` legt den Ausgang an, `pw-play` spielt darauf, beim Kopfhörer kommen SBC-Pakete an; Pause, erneutes Abspielen und Trennen werden geprüft.
-- **Gefunden und behoben:**
-  - Der D-Bus-Daemon verwarf Floss' Callbacks (root → Sitzung des Benutzers). Modul und gate1 erlauben jetzt `org.chromium.bluetooth.BluetoothMediaCallback` für root.
-  - Floss legt `/run/bluetooth/audio` nicht an. Das Modul tut es (`2770 root:bluetooth-audio`); gate1 legt es mit der Gruppe des Benutzers an (setgid, weil Floss den Socket nur auf `bluetooth-audio` umstellt, wenn es die Gruppe gibt).
-  - Shim: `Connect()` auf eine Verbindung, die vom Pairing übrig ist, gab „already connected“ zurück, ohne Profile zu verbinden. bluetoothd verbindet dann die fehlenden Profile; der Shim jetzt auch.
-- **Bumble kann jetzt Classic** für den Test: Host-Features bei der Namensabfrage, BR/EDR-Verschlüsselung, Schlüssellänge. Der emulierte Kopfhörer ist reines BR/EDR ohne Secure Connections, sonst versucht Floss CTKD und verwirft das Pairing.
-- **Grenzen jetzt:** Nur SBC und nur Wiedergabe. Lautstärke in Software. Laufen der Takt von PipeWire und der des Kopfhörers auseinander, gleicht das Backend mit kurzer Stille oder verworfenen Samples aus statt mit Ratenanpassung.
+- **Real hardware:** soundcore P40i paired again (SSP through the shim), test tone with `pw-play` on the output is audible. 3.6 s of audio, 0.01 s of silence filled in (the start padding). Then real music (punk) through the GNOME output: sounds as it should, without dropouts.
+- **VM test `audio`** (green, 8 steps): Bumble emulates a BR/EDR headset with an A2DP sink and SBC. Floss pairs it, `floss-pipewire` creates the output, `pw-play` plays on it, SBC packets arrive at the headset; pause, playing again and disconnect are checked.
+- **Found and fixed:**
+  - The D-Bus daemon dropped Floss' callbacks (root → the user's session). Module and gate1 now allow `org.chromium.bluetooth.BluetoothMediaCallback` for root.
+  - Floss does not create `/run/bluetooth/audio`. The module does (`2770 root:bluetooth-audio`); gate1 creates it with the user's group (setgid, because Floss switches the socket to `bluetooth-audio` only if the group exists).
+  - Shim: `Connect()` on a connection left over from pairing returned "already connected" without connecting profiles. bluetoothd then connects the missing profiles; the shim now does too.
+- **Bumble can now do Classic** for the test: host features on the name request, BR/EDR encryption, key length. The emulated headset is pure BR/EDR without Secure Connections, otherwise Floss tries CTKD and discards the pairing.
+- **Limits now:** Only SBC and only playback. Volume in software. If the PipeWire clock and the headset's clock drift apart, the backend compensates with short silence or dropped samples instead of rate adjustment.
 
-### Mikrofon über HFP (5.12.2026)
+### Microphone over HFP (2026-12-05)
 
-- **Floss bekommt auf Mainline-Kerneln kein SCO-Audio.** Der Link kommt hoch, über USB fließt aber nichts (0 Byte in 5 s): btusb schaltet die isochrone Alt-Einstellung im User-Channel-Modus nicht selbst um, und Floss fragt dafür zwei MGMT-Opcodes (`0x0100`/`0x0101`), die es nur im ChromeOS-Kernel gibt. Ohne sie kennt Floss auch kein mSBC. **Behoben** mit `nix/patches/floss-sco-hci-drv.patch`: HCI-Drv-Pakete (`0xf1`, Kernel ≥ 6.16) über den User Channel, Alt 2 für CVSD, Alt 6 für mSBC/LC3 (Details in docs/floss-audio.md, 2.2).
-- **floss-pipewire:** je Headset mit HFP eine Quelle `floss_input.<addr>.hfp-mic` (16 kHz mono, Priorität unter eingebauten Mikrofonen). Nimmt etwas davon auf, startet die Brücke den Call (`StartScoCall`); was dann in die Senke des Headsets spielt, geht heruntergemischt und umgetastet mit in den Call, weil Floss währenddessen kein A2DP erlaubt. Danach zurück zu A2DP. Ob jemand aufnimmt, zählt die Brücke an den Links des Mikrofon-Knotens in der Registry: Der Stream-Zustand taugt nicht, weil ein Knoten ohne Links weiterläuft, solange sein Treiber läuft (etwa wenn weiter etwas auf den Kopfhörer spielt). Eigener kleiner Resampler (gefensterter Sinc, Tests).
-- **Hardware (P40i):** mSBC läuft, volle Rate, 0 Underruns; nach 0,4 s Einschwingen ~0,2 % Paketverlust. Die Aufnahme ist bis auf die Latenz (151 ms) identisch mit Floss' Rohdaten. Klang: leise (−32 dBFS) und „metallisch“, mit mSBC kaum anders als mit CVSD; über 5 kHz kommt fast nichts an. Das liegt sehr wahrscheinlich am Headset (Rauschunterdrückung im Freisprechmodus). Gegenprobe mit BlueZ oder einem Telefon steht aus.
-- **Diagnose:** `FLOSS_PIPEWIRE_SCO_DUMP=<datei>` schreibt die Rohdaten vom SCO-Socket mit, `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS=6` erzwingt CVSD; Floss' Debug-Log: `busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/logging org.chromium.bluetooth.Logging SetDebugLogging b true` (zeigt Paketverlust und PLC-Statistik).
-- **`scripts/gate1.sh update`:** neue Builds einspielen, ohne `/var/lib/bluetooth` anzufassen (Pairings bleiben).
+- **Floss gets no SCO audio on mainline kernels.** The link comes up, but nothing flows over USB (0 bytes in 5 s): btusb does not switch the isochronous alt setting by itself in user-channel mode, and Floss asks for that through two MGMT opcodes (`0x0100`/`0x0101`) that exist only in the ChromeOS kernel. Without them Floss does not know mSBC either. **Fixed** with `nix/patches/floss-sco-hci-drv.patch`: HCI-Drv packets (`0xf1`, kernel ≥ 6.16) over the user channel, alt 2 for CVSD, alt 6 for mSBC/LC3 (details in docs/floss-audio.md, 2.2).
+- **floss-pipewire:** one source `floss_input.<addr>.hfp-mic` per headset with HFP (16 kHz mono, priority below built-in microphones). When something records from it, the bridge starts the call (`StartScoCall`); what then plays into the headset's sink is downmixed and resampled into the call, because Floss allows no A2DP during that time. Afterwards back to A2DP. Whether someone is recording, the bridge counts from the links of the microphone node in the registry: the stream state is no good, because a node without links keeps running as long as its driver runs (for example when something keeps playing to the headphones). Own small resampler (windowed sinc, tests).
+- **Hardware (P40i):** mSBC works, full rate, 0 underruns; after 0.4 s of settling ~0.2 % packet loss. The recording is identical to Floss' raw data except for latency (151 ms). Sound: quiet (−32 dBFS) and "metallic", hardly different with mSBC than with CVSD; almost nothing arrives above 5 kHz. This is very likely the headset (noise suppression in hands-free mode). A control test with BlueZ or a phone is pending.
+- **Diagnostics:** `FLOSS_PIPEWIRE_SCO_DUMP=<file>` writes the raw data from the SCO socket to a file, `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS=6` forces CVSD; Floss' debug log: `busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/logging org.chromium.bluetooth.Logging SetDebugLogging b true` (shows packet loss and PLC statistics).
+- **`scripts/gate1.sh update`:** install new builds without touching `/var/lib/bluetooth` (pairings stay).
 
-### Lautstärke (5.12.2026)
+### Volume (2026-12-05)
 
-- **Hardware-Lautstärke:** Kann der Kopfhörer AVRCP Absolute Volume, ist der Regler seines PipeWire-Ausgangs seine eigene Lautstärke: `SetVolume` 0..127, im Call zusätzlich `SetHfpVolume` 0..15, kubisch abgebildet wie bei bluez5. PipeWire lässt die Samples dann in Ruhe (`softVolumes` 1, wie PipeWires RAOP-Ausgang). Meldet der Kopfhörer eine Lautstärke (Tasten, nach dem Verbinden), folgt der Regler; eine Meldung, die nur bestätigt, was wir geschickt haben, wird ignoriert, damit der Regler beim Ziehen nicht zurückspringt. Ohne Absolute Volume regelt PipeWire wie bisher.
-- **Startlautstärke kommt vom Rechner.** Floss reicht die erste Lautstärkemeldung des Kopfhörers absichtlich nicht weiter (`Device::HandleVolumeChanged`: die Interim-Antwort meldet nur Unterstützung; wie unter ChromeOS setzt der Rechner die Lautstärke). Die Brücke schickt deshalb beim Verbinden den Reglerwert, höchstens 50 % (kubisch), damit ein neuer Kopfhörer nicht mit 100 % startet. Spätere Änderungen am Kopfhörer meldet Floss nur für das aktive A2DP-Gerät; die Brücke macht einen neuen Kopfhörer deshalb gleich aktiv, wenn nichts anderes spielt.
-- **P40i:** kann Absolute Volume, Stufen klar hörbar.
-- **Gemerkt je Kopfhörer:** Ob ein Kopfhörer, der beim Start der Brücke schon verbunden ist, Absolute Volume kann, verrät Floss nicht (kein Getter). Die Brücke merkt es sich je Adresse in `$XDG_STATE_HOME/floss-pipewire/absolute-volume` (sonst `~/.local/state/…`); auf dem P40i nach Neustart der Brücke ohne neues Verbinden geprüft.
-- **Pegelanzeigen starten keinen Call mehr.** pavucontrol (und Desktop-Einstellungen) nehmen zur Pegelanzeige von jeder Quelle auf; das startete beim P40i einen Call, und Musik lief über SCO. Solche Aufnahmen sind passiv (`node.passive`, der Link bekommt `link.passive`); die Brücke zählt nur nicht-passive Links. PipeWires Link-Info trägt die Props nur in der ersten Meldung.
+- **Hardware volume:** If the headphones support AVRCP Absolute Volume, the slider of their PipeWire output is their own volume: `SetVolume` 0..127, in a call additionally `SetHfpVolume` 0..15, mapped cubically as in bluez5. PipeWire then leaves the samples alone (`softVolumes` 1, like PipeWire's RAOP output). If the headphones report a volume (buttons, after connecting), the slider follows; a report that only confirms what we sent is ignored, so the slider does not jump back while dragging. Without Absolute Volume PipeWire adjusts as before.
+- **The start volume comes from the computer.** Floss deliberately does not pass on the headphones' first volume report (`Device::HandleVolumeChanged`: the interim response only reports support; as under ChromeOS, the computer sets the volume). The bridge therefore sends the slider value when connecting, at most 50 % (cubic), so a new headset does not start at 100 %. Floss reports later changes on the headphones only for the active A2DP device; the bridge therefore makes a new headset active right away if nothing else is playing.
+- **P40i:** supports Absolute Volume, steps clearly audible.
+- **Remembered per headset:** Whether a headset that is already connected when the bridge starts supports Absolute Volume, Floss does not tell (no getter). The bridge remembers it per address in `$XDG_STATE_HOME/floss-pipewire/absolute-volume` (else `~/.local/state/…`); checked on the P40i after a bridge restart without reconnecting.
+- **Level meters no longer start a call.** pavucontrol (and desktop settings) record from every source for the level meter; on the P40i this started a call, and music ran over SCO. Such recordings are passive (`node.passive`, the link gets `link.passive`); the bridge counts only non-passive links. PipeWire's link info carries the props only in the first report.
 
-### AAC (5.12.2026)
+### AAC (2026-12-05)
 
-- **Floss mit AAC gebaut:** `bt_nonstandard_codecs`, FFmpeg (`ffmpeg-headless`) und der MMC-Daemon (`mmc_service`, Systembus `org.chromium.mmc.CodecManager`, Sockets in `/run/mmc/sockets`), der den AAC-Encoder in einem eigenen Prozess fährt. Das NixOS-Modul startet ihn als `floss-mmc.service` unter eigenem Benutzer `mmc_service`; `gate1.sh` legt die Unit ebenfalls an (als root).
-- **Build-Patch `nix/patches/floss-aac-build.patch`:** Mit dem Flag fehlten beim Linken die LHDC-V5-Stubs (Datei nicht im GN) und `getTrackBitRate` der aptX/LDAC/Opus-Stubs (vtables). aptX, LDAC, Opus, LHDC bleiben Stubs.
-- **AAC wählt der Client.** Floss meldet AAC an, verhandelt aber nur SBC mit höchster Priorität (`btav_shim.cc`, `A2dpIntf::init`). Die Brücke ruft deshalb beim Verbinden `SetAudioConfig(Adresse, AAC, 44,1 kHz, 16 Bit, Stereo)`; Floss prüft das gegen die Fähigkeiten des Kopfhörers und lehnt sonst ab, dann bleibt SBC. 44,1 kHz fest, weil der Ausgang dieses PCM liefert. `FLOSS_PIPEWIRE_CODEC=sbc` bleibt bei SBC.
-- **btadapterd braucht die Gruppe `mmc_service`:** Die Codec-Sockets sind `mmc_service:mmc_service 0770`, und die btadapterd-Unit behält nur `CAP_NET_ADMIN`/`CAP_NET_BIND_SERVICE`; root ohne `CAP_DAC_OVERRIDE` bekam „Permission denied“, AAC wurde ausgehandelt und spielte nicht. Das Modul gibt btadapterd@ `SupplementaryGroups=mmc_service` (wie ChromeOS). In gate1 läuft MMC als root, der Socket gehört root.
-- **P40i (6.12.2026):** spielt AAC 44,1 kHz/16 Bit/Stereo, Ton klar, keine Encoder-Fehler im Log. In gate1 läuft MMC als root, ohne Berechtigungsprobleme.
-- **VM-Test:** Der Bumble-Kopfhörer bietet SBC und AAC; der Test verlangt, dass der Stream als AAC startet.
-- **Warnung „Invalid user-name bluetooth“** beim Laden der MMC-Policy: Die Policy erlaubt `CodecInit` einem Benutzer `bluetooth`, den es hier nicht gibt; btadapterd läuft als root, und für root hat die Policy einen eigenen Abschnitt. Harmlos.
+- **Floss built with AAC:** `bt_nonstandard_codecs`, FFmpeg (`ffmpeg-headless`) and the MMC daemon (`mmc_service`, system bus `org.chromium.mmc.CodecManager`, sockets in `/run/mmc/sockets`), which runs the AAC encoder in a separate process. The NixOS module starts it as `floss-mmc.service` under its own user `mmc_service`; `gate1.sh` also creates the unit (as root).
+- **Build patch `nix/patches/floss-aac-build.patch`:** With the flag, linking lacked the LHDC V5 stubs (file not in GN) and `getTrackBitRate` of the aptX/LDAC/Opus stubs (vtables). aptX, LDAC, Opus, LHDC remain stubs.
+- **The client chooses AAC.** Floss announces AAC but negotiates only SBC with the highest priority (`btav_shim.cc`, `A2dpIntf::init`). The bridge therefore calls `SetAudioConfig(address, AAC, 44.1 kHz, 16 bit, stereo)` when connecting; Floss checks it against the headphones' capabilities and rejects it otherwise, then SBC stays. 44.1 kHz fixed, because the output delivers this PCM. `FLOSS_PIPEWIRE_CODEC=sbc` stays with SBC.
+- **btadapterd needs the group `mmc_service`:** The codec sockets are `mmc_service:mmc_service 0770`, and the btadapterd unit keeps only `CAP_NET_ADMIN`/`CAP_NET_BIND_SERVICE`; root without `CAP_DAC_OVERRIDE` got "Permission denied", AAC was negotiated and did not play. The module gives btadapterd@ `SupplementaryGroups=mmc_service` (as ChromeOS does). In gate1, MMC runs as root, the socket belongs to root.
+- **P40i (Dec 6):** plays AAC 44.1 kHz/16 bit/stereo, sound clear, no encoder errors in the log. In gate1, MMC runs as root, without permission problems.
+- **VM test:** The Bumble headset offers SBC and AAC; the test requires the stream to start as AAC.
+- **Warning "Invalid user-name bluetooth"** when loading the MMC policy: The policy allows `CodecInit` for a user `bluetooth`, which does not exist here; btadapterd runs as root, and the policy has its own section for root. Harmless.
 
-### Latenz für Video (6.12.2026)
+### Latency for video (2026-12-06)
 
-- **Feste, gemeldete Latenz:** Zwischen Ausgang und Ohr liegen Ring (PipeWire → Pumpe), Floss' Socket, Floss selbst und der Kopfhörer. Die Brücke regelt den Ring per `pw_stream_set_rate` (adaptiver Resampler, wie PipeWires pulse-tunnel) auf 25 ms, die Pumpe hält den Socket bei 50 ms, und die Summe geht als `ProcessLatency` an PipeWire, das sie Anwendungen als Latenz des Ausgangs meldet. Vorher lag im Ring je nach Taktdrift irgendetwas zwischen 0 und 200 ms.
-- **`SIOCOUTQ` zählt Kernel-Speicher, nicht Audio:** ein 10-ms-Block (1764 Byte) belegt 4352 Byte. Die Pumpe misst das beim Start auf einem eigenen Socket-Paar und rechnet es heraus.
-- **Delay Report:** Floss gibt ihn per `GetPresentationPosition` heraus (die Brücke fragt jede Sekunde); der P40i schickt keinen (0). Ohne Report nimmt die Brücke 150 ms für den Kopfhörer an (`FLOSS_PIPEWIRE_HEADSET_DELAY_MS`). Noch nicht gemessen.
-- **VM-Test:** Ring-Ziel dort 80 ms (`FLOSS_PIPEWIRE_RING_TARGET_MS`); der Test verlangt 30 s lang ±8 ms (mit falschem Vorzeichen liefe der Regler binnen Sekunden weg) und eine `ProcessLatency` von 260–330 ms. P40i: Ring bei 25 ms nach ~10 s, Socket 47 ms.
+- **Fixed, reported latency:** Between output and ear there are the ring (PipeWire → pump), Floss' socket, Floss itself and the headphones. The bridge controls the ring with `pw_stream_set_rate` (adaptive resampler, like PipeWire's pulse-tunnel) to 25 ms, the pump keeps the socket at 50 ms, and the sum goes to PipeWire as `ProcessLatency`, which reports it to applications as the output's latency. Before, the ring held anything between 0 and 200 ms depending on clock drift.
+- **`SIOCOUTQ` counts kernel memory, not audio:** a 10 ms block (1764 bytes) takes 4352 bytes. The pump measures this at startup on its own socket pair and factors it out.
+- **Delay Report:** Floss hands it out through `GetPresentationPosition` (the bridge asks every second); the P40i sends none (0). Without a report the bridge assumes 150 ms for the headphones (`FLOSS_PIPEWIRE_HEADSET_DELAY_MS`). Not measured yet.
+- **VM test:** Ring target there is 80 ms (`FLOSS_PIPEWIRE_RING_TARGET_MS`); the test requires ±8 ms for 30 s (with the wrong sign the controller would run away within seconds) and a `ProcessLatency` of 260–330 ms. P40i: ring at 25 ms after ~10 s, socket 47 ms.
 
-### Befunde am 6.12.2026 (behoben, soweit in der Brücke)
+### Findings on 2026-12-06 (fixed, as far as in the bridge)
 
-- **pavucontrol startete Calls:** Seine Pegelmesser („Peak detect“) sind hier keine passiven Links, sondern Streams mit `stream.monitor = true`. Die Brücke bindet jetzt auch aufnehmende Streams und zählt Links zu Monitor- oder passiven Streams nicht.
-- **Gescheiterter Call-Start blockierte Floss:** Kam SCO nicht hoch („hfp audio connecting“ ohne Ende), wollte die Brücke zurück zu A2DP; Floss' `SetActiveDevice` wartete auf den halben Call und blockierte die ganze Media-Schnittstelle bis zum Neustart von btadapterd. Die Brücke ruft jetzt `StopScoCall`, wenn ein Call nicht hochkommt.
-- **SCO auf dem MediaTek-Chip wacklig:** Einmal hing der Aufbau, einmal lief mSBC 19 s, dann `btusb: urb submission failed (90)` (EMSGSIZE) und ein Controller-Reset. Am 5.12. lief mSBC stabil. Offen; braucht einen btmon-Mitschnitt.
-- **Start während der Codec-Umschaltung ging verloren:** Spielt beim Verbinden schon etwas, kam `StartAudioRequest` während Floss nach `SetAudioConfig` den Stream umbaute; btif_av verwirft START im Zustand RECONFIGURING, Floss las nie. Die Brücke wartet nach `SetAudioConfig` 1 s; außerdem beendet sich die Pumpe, wenn Floss 3 s nichts liest, und die Brücke startet neu.
+- **pavucontrol started calls:** Its level meters ("Peak detect") are not passive links here, but streams with `stream.monitor = true`. The bridge now also binds recording streams and does not count links to monitor or passive streams.
+- **Failed call start blocked Floss:** If SCO did not come up ("hfp audio connecting" without end), the bridge wanted to go back to A2DP; Floss' `SetActiveDevice` waited for the half-finished call and blocked the whole media interface until btadapterd was restarted. The bridge now calls `StopScoCall` when a call does not come up.
+- **SCO flaky on the MediaTek chip:** Once the setup hung, once mSBC ran for 19 s, then `btusb: urb submission failed (90)` (EMSGSIZE) and a controller reset. On Dec 5 mSBC ran stably. Open; needs a btmon capture.
+- **Start lost during codec switch:** If something is already playing when connecting, `StartAudioRequest` arrived while Floss was rebuilding the stream after `SetAudioConfig`; btif_av drops START in the RECONFIGURING state, Floss never read. The bridge waits 1 s after `SetAudioConfig`; in addition the pump exits when Floss reads nothing for 3 s, and the bridge restarts.
 
-### Doppelte Tastenanschläge (6.12.2026, ungeklärt)
+### Duplicate keystrokes (2026-12-06, unresolved)
 
-- **Symptom:** Die Keychron K5 Pro (BR/EDR-HID) wiederholte Zeichen („Hallo Welttttttttt“), auch ohne Audio. Die automatische Tastenwiederholung des Kernels schlug zu, weil das Loslassen 0,5–1,4 s zu spät ankam.
-- **Messung ohne root:** Das uhid-Gerät der Tastatur (`/dev/hidrawN`) ist für alle lesbar; ein kleiner Logger mit Zeitstempeln je Report reicht. Ergänzend btmon (sudo).
-- **Befund:** Die Reports kamen schon am HCI gebündelt an, bis zu 12 mit 0 ms Abstand, und die Bündel lagen auf einem festen Raster von 1952,0 ms. Das ist kein Vielfaches des Sniff-Intervalls (7,5 ms). Floss schickte in den Pausen keinen Befehl; Controller oder Tastatur hielten die Pakete zurück.
-- **Ausgeschlossen:** der Kopfhörer (ohne P40i gleich), USB-Autosuspend (nie aktiv), die Rolle (`bluetooth.core.classic.preferred_role=peripheral` greift, aber die Tastatur verlangt selbst den Rollentausch), Sniff Subrating (mit `HidSSRMaxLatency = 0` schickt Floss keins, Raster blieb), Floss' uhid-Pfad, der AAC-Build. Der Floss-Start von altem und AAC-Build schickt Controller und Tastatur Befehl für Befehl dasselbe.
-- **Weg** nach einem vollständigen Neustart des Stacks (`gate1.sh _update`: btmanagerd, Shim, MMC, btadapterd) um 12:12; bleibt seitdem weg, auch mit AAC-Build und MMC an oder aus. Mehrere Neustarts nur von btadapterd vorher halfen nicht. Der Zustand entstand irgendwann nach 10:54 (Update auf den AAC-Build) und vor ~11:40; um 11:16 gab es einen Controller-Reset nach `urb submission failed (90)` beim SCO-Aufbau.
-- **Nebenbefund:** Floss liest seine Quirk-Datenbank unter Linux aus `/var/lib/bluetooth/interop_database.conf`; weder das Modul noch gate1 legen sie dorthin, die Quirks aus `system/conf/interop_database.conf` sind also nicht aktiv. Jetzt verlinken Modul (tmpfiles) und gate1 die Datei aus Floss' Quellen dorthin.
+- **Symptom:** The Keychron K5 Pro (BR/EDR HID) repeated characters ("Hallo Welttttttttt"), also without audio. The kernel's automatic key repeat kicked in, because the key release arrived 0.5–1.4 s too late.
+- **Measurement without root:** The keyboard's uhid device (`/dev/hidrawN`) is readable by everyone; a small logger with timestamps per report is enough. Complemented by btmon (sudo).
+- **Finding:** The reports already arrived batched at the HCI, up to 12 with 0 ms spacing, and the batches lay on a fixed grid of 1952.0 ms. This is not a multiple of the sniff interval (7.5 ms). Floss sent no command in the pauses; controller or keyboard held the packets back.
+- **Ruled out:** the headphones (same without the P40i), USB autosuspend (never active), the role (`bluetooth.core.classic.preferred_role=peripheral` takes effect, but the keyboard itself demands the role switch), sniff subrating (with `HidSSRMaxLatency = 0` Floss sends none, the grid stayed), Floss' uhid path, the AAC build. The Floss start of the old and the AAC build sends controller and keyboard the same commands one by one.
+- **Gone** after a full restart of the stack (`gate1.sh _update`: btmanagerd, shim, MMC, btadapterd) at 12:12; has stayed away since, also with the AAC build and MMC on or off. Several restarts of btadapterd alone before that did not help. The state arose some time after 10:54 (update to the AAC build) and before ~11:40; at 11:16 there was a controller reset after `urb submission failed (90)` during SCO setup.
+- **Side finding:** On Linux Floss reads its quirk database from `/var/lib/bluetooth/interop_database.conf`; neither the module nor gate1 put it there, so the quirks from `system/conf/interop_database.conf` were not active. Now the module (tmpfiles) and gate1 link the file from Floss' sources to that location.
 
-### Koppeln über „Verbinden“ (6.12.2026)
+### Pairing through "Connect" (2026-12-06)
 
-- **Pixel 9a ließ sich aus blueman nicht verbinden:** blueman rief `Device1.Connect` auf dem ungekoppelten Telefon; der Shim gab das als `ConnectAllEnabledProfiles` weiter, Floss versuchte ohne Bond die Profile (nur AvrcpController), es passierte nichts, und 30 s später verwarf Floss das Gerät. bluetoothd koppelt dabei, weil die Gegenstelle beim Profilaufbau Authentifizierung verlangt. Der Shim koppelt jetzt bei `Connect`/`ConnectProfile` auf ein ungekoppeltes BR/EDR-Gerät (hat eine Geräteklasse, kein Link) zuerst über den Agenten und verbindet dann.
+- **Pixel 9a could not be connected from blueman:** blueman called `Device1.Connect` on the unpaired phone; the shim passed it on as `ConnectAllEnabledProfiles`, Floss tried the profiles without a bond (only AvrcpController), nothing happened, and 30 s later Floss discarded the device. bluetoothd pairs in that case, because the remote device demands authentication when the profile is set up. The shim now, on `Connect`/`ConnectProfile` to an unpaired BR/EDR device (has a device class, no link), first pairs through the agent and then connects.
 
-### Dateiübertragung (OBEX OPP, 6.12.2026)
+### File transfer (OBEX OPP, 2026-12-06)
 
-- **Warum nicht obexd:** obexds Client öffnet RFCOMM über Kernel-Sockets, sein Server meldet sich über bluetoothds `ProfileManager1` an; unter Floss geht beides nicht (keine Kernel-Bluetooth-Sockets, der Host-Stack läuft im Userspace).
-- **Weg:** `floss-pipewire` (der Sitzungsteil des späteren `floss-desktop`) bietet `org.bluez.obex` mit obexds Objektaufbau an (ObjectManager `/`, Client1, Session1, ObjectPush1, Transfer1, AgentManager1). Die Verbindungen kommen aus Floss' SocketManager: `ListenUsingRfcommWithServiceRecord("OBEX Object Push", 0x1105)` mit einem `Accept` ohne Timeout für eingehende, `CreateRfcommSocketToServiceRecord` für ausgehende (Floss macht die SDP-Suche). OBEX selbst (CONNECT, PUT, DISCONNECT) ist eigener Rust-Code. gate1 maskiert obexds User-Unit bis `down`, weil sonst obexd den Namen hält.
-- **Stolperstein:** Im `BluetoothSocket`-Dict ist `fd` ein `Option<File>`, also noch einmal in `{"optional_value": h}` verpackt (wie jedes `Option` in Floss' D-Bus-Projektion).
-- **Policy:** btadapterd (root) ruft `SocketManagerCallback` in der Verbindung des Benutzers auf; das braucht wie der Media-Callback eine Freigabe in der System-Bus-Policy.
-- **Pixel 9a:** Laptop → Telefon (8 KB) und Telefon → Laptop (Foto, 3,8 MB) gingen; blueman fragte über seinen Agenten, nahm die Datei an und verschob sie in seinen Ordner (`org.blueman.transfer shared-path`). Eingehend nur **66 KB/s** (57 s). Floss' RFCOMM-Sockets haben MTU 1007; Android und obexd nehmen für OPP GOEP 2.0 über L2CAP (große Pakete, SRM), wenn der SDP-Eintrag eine L2CAP-PSM nennt. Floss kann einen solchen OPP-Eintrag anlegen (`CreateSdpRecord` mit `BtSdpOpsRecord`) und L2CAP-Sockets öffnen; das wäre der Weg zu mehr Tempo. Nebenbei lief A2DP zum Kopfhörer.
+- **Why not obexd:** obexd's client opens RFCOMM through kernel sockets, its server registers through bluetoothd's `ProfileManager1`; under Floss neither works (no kernel Bluetooth sockets, the host stack runs in userspace).
+- **Approach:** `floss-pipewire` (the session part of the later `floss-desktop`) offers `org.bluez.obex` with obexd's object layout (ObjectManager `/`, Client1, Session1, ObjectPush1, Transfer1, AgentManager1). The connections come from Floss' SocketManager: `ListenUsingRfcommWithServiceRecord("OBEX Object Push", 0x1105)` with an `Accept` without timeout for incoming ones, `CreateRfcommSocketToServiceRecord` for outgoing ones (Floss does the SDP search). OBEX itself (CONNECT, PUT, DISCONNECT) is our own Rust code. gate1 masks obexd's user unit until `down`, because otherwise obexd holds the name.
+- **Stumbling block:** In the `BluetoothSocket` dict, `fd` is an `Option<File>`, so wrapped once more in `{"optional_value": h}` (like every `Option` in Floss' D-Bus projection).
+- **Policy:** btadapterd (root) calls `SocketManagerCallback` in the user's connection; like the media callback, this needs an allowance in the system bus policy.
+- **Pixel 9a:** Laptop → phone (8 KB) and phone → laptop (photo, 3.8 MB) worked; blueman asked through its agent, accepted the file and moved it to its folder (`org.blueman.transfer shared-path`). Incoming only **66 KB/s** (57 s). Floss' RFCOMM sockets have MTU 1007; Android and obexd use GOEP 2.0 over L2CAP (large packets, SRM) for OPP when the SDP entry names an L2CAP PSM. Floss can create such an OPP entry (`CreateSdpRecord` with `BtSdpOpsRecord`) and open L2CAP sockets; that would be the way to more speed. Incidentally, A2DP to the headphones was running.
 
 ### File transfer over L2CAP (GOEP 2.0, 6.12.2026)
 

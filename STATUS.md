@@ -1,129 +1,129 @@
-# Stand
+# Status
 
-Branch `wip/nix-build`; nichts ist gepusht. Wie es dazu kam, mit allen
-Befunden: [docs/journal.md](docs/journal.md).
+Branch `wip/nix-build`; nothing is pushed. How it got here, with all
+findings: [docs/journal.md](docs/journal.md).
 
-## Bausteine
+## Components
 
-| Baustein | Stand | Geprüft durch |
+| Component | Status | Verified by |
 |---|---|---|
-| Quellen | Floss gepinnt auf `android-17.0.0_r2`, Hilfs-Repos auf die Revisionen aus `build.py` und den dpkg-Skripten ([nix/sources.nix](nix/sources.nix)) | `nix build` |
-| **Floss** (btmanagerd, btadapterd, btclient, MMC-Codec-Dienst) | baut in Nix: `nix build .#floss`, mit AAC (FFmpeg); etwa 20 Minuten, beim ersten Mal eine Stunde mehr für abseil/protobuf | VM-Tests, Hardware |
-| NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Quirk-Datenbank, einmalige Übernahme der BlueZ-Pairings, Shim, MMC, `floss-pipewire` als User-Dienst ([nix/module.nix](nix/module.nix)) | VM-Tests |
-| Shim `org.bluez` ([shim/](shim/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 Unit-Tests, VM-Test, Vergleich mit bluetoothd, Hardware |
-| `floss-pipewire` ([audio/](audio/)) | je Kopfhörer ein PipeWire-Ausgang (AAC, sonst SBC) mit fester, gemeldeter Latenz und Hardware-Lautstärke; je Headset mit HFP ein Mikrofon-Eingang (Call über SCO, mSBC/CVSD); Dateiübertragung (OBEX OPP, beide Richtungen, RFCOMM und L2CAP mit SRM) als `org.bluez.obex` | 30 Unit-Tests, VM-Test `audio`, Hardware |
-| Gate 1 ([scripts/gate1.sh](scripts/gate1.sh)) | Floss statt BlueZ auf einem normalen System, ohne Installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
+| Sources | Floss pinned to `android-17.0.0_r2`, helper repos pinned to the revisions from `build.py` and the dpkg scripts ([nix/sources.nix](nix/sources.nix)) | `nix build` |
+| **Floss** (btmanagerd, btadapterd, btclient, MMC codec service) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
+| NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-pipewire` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
+| Shim `org.bluez` ([shim/](shim/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 unit tests, VM test, comparison with bluetoothd, hardware |
+| `floss-pipewire` ([audio/](audio/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex` | 30 unit tests, VM test `audio`, hardware |
+| Gate 1 ([scripts/gate1.sh](scripts/gate1.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
 
-**Getestete Hardware:** MediaTek-Controller 0e8d:e616 (Kernel ≥ 6.16 für
-SCO), Keychron K5 Pro (Tippen über Bluetooth), soundcore P40i (AAC,
-Lautstärke, Mikrofon mit mSBC), Pixel 9a (Koppeln, Dateien in beide
-Richtungen).
+**Tested hardware:** MediaTek controller 0e8d:e616 (kernel ≥ 6.16 for
+SCO), Keychron K5 Pro (typing over Bluetooth), soundcore P40i (AAC,
+volume, microphone with mSBC), Pixel 9a (pairing, files in both
+directions).
 
 ## Tests
 
-- **Unit-Tests:** `cargo test` in `shim/` und `audio/`.
-- **VM-Tests** (`scripts/vm-test.sh [module|differential|audio]`, Log in
-  `vm-test-*.log`): Bumble emuliert Controller und Gegenstellen an
+- **Unit tests:** `cargo test` in `shim/` and `audio/`.
+- **VM tests** (`scripts/vm-test.sh [module|differential|audio]`, log in
+  `vm-test-*.log`): Bumble emulates controller and remote devices on
   `/dev/vhci`.
-  - `module`: Power, Adresse, Alias, LE-Discovery, LE-Pairing, Disconnect,
-    RemoveDevice mit unverändertem `bluetoothctl`.
-  - `differential`: dasselbe gegen bluetoothd, `GetManagedObjects` nach jedem
-    Schritt verglichen; keine Kernunterschiede (Bericht in
+  - `module`: power, address, alias, LE discovery, LE pairing, disconnect,
+    RemoveDevice with an unmodified `bluetoothctl`.
+  - `differential`: the same against bluetoothd, `GetManagedObjects`
+    compared after every step; no core differences (report in
     `differential-report.txt`).
-  - `audio`: Kopfhörer mit A2DP (SBC, AAC), AVRCP und HFP; Wiedergabe als
-    AAC, Latenzregelung, Pause, Lautstärke in beide Richtungen,
-    Pegelmesser starten keinen Call, Call mit Ton in beide Richtungen,
-    Neustart der Brücke, Trennen.
-- `nix build .#checks…` geht hier nicht (`nixos-test` fehlt in den
-  `system-features` der nix.conf); das Skript baut nur den Testtreiber und
-  startet die VM über `/dev/kvm`.
+  - `audio`: headset with A2DP (SBC, AAC), AVRCP and HFP; playback as
+    AAC, latency control, pause, volume in both directions,
+    level meters do not start a call, call with audio in both directions,
+    bridge restart, disconnect.
+- `nix build .#checks…` does not work here (`nixos-test` is missing from
+  the `system-features` in nix.conf); the script only builds the test
+  driver and starts the VM through `/dev/kvm`.
 
-## Bekannte Probleme
+## Known problems
 
-- **SCO auf dem MediaTek-Chip wacklig** (6.12.): einmal hing der Aufbau,
-  einmal lief mSBC 19 s, dann `btusb: urb submission failed (90)` und ein
-  Controller-Reset. Am 5.12. lief es stabil. Braucht einen btmon-Mitschnitt.
-- **Tastatur wiederholte Zeichen** (6.12.): Der Controller lieferte die
-  HID-Reports der Keychron nur alle 1,952 s gebündelt aus. Ursache
-  ungeklärt; ein vollständiger Neustart des Stacks (`gate1.sh update`, nicht
-  nur btadapterd) hat es behoben. Befunde im Journal.
-- **Kopfhörer-Latenz geschätzt:** Der P40i schickt keinen Delay Report; die
-  Brücke nimmt 150 ms an. Messen: Klick über Kopfhörer und
-  Laptop-Lautsprecher, mit einem Mikrofon aufnehmen.
-- **`gate1 down`/`up` verliert Pairings**, die nur unter Floss entstanden
-  sind (`down` spielt die BlueZ-Sicherung zurück). Gerät neu koppeln.
-- **Nur ein Adapter gleichzeitig:** Jeder btadapterd will
+- **SCO flaky on the MediaTek chip** (Dec 6): once the setup hung,
+  once mSBC ran for 19 s, then `btusb: urb submission failed (90)` and a
+  controller reset. On Dec 5 it ran stably. Needs a btmon capture.
+- **Keyboard repeated characters** (Dec 6): The controller delivered the
+  Keychron's HID reports only in batches every 1.952 s. Cause
+  unknown; a full restart of the stack (`gate1.sh update`, not
+  just btadapterd) fixed it. Findings in the journal.
+- **Headphone latency is estimated:** The P40i sends no Delay Report; the
+  bridge assumes 150 ms. To measure: click over headphones and
+  laptop speakers, record with a microphone.
+- **`gate1 down`/`up` loses pairings** that were made only under Floss
+  (`down` restores the BlueZ backup). Pair the device again.
+- **Only one adapter at a time:** Every btadapterd wants
   `org.chromium.bluetooth`.
-- **Mikrofon des P40i leise und dumpf** (−32 dBFS, kaum etwas über 5 kHz),
-  mit mSBC wie mit CVSD; vermutlich das Headset. Gegenprobe mit BlueZ steht
-  aus.
-- Harmlos: dbus warnt beim Laden der MMC-Policy über den Benutzer
-  `bluetooth`, den es hier nicht gibt.
+- **P40i microphone quiet and dull** (−32 dBFS, hardly anything above 5
+  kHz), with mSBC as with CVSD; probably the headset. A control test with
+  BlueZ is pending.
+- Harmless: dbus warns when loading the MMC policy about the user
+  `bluetooth`, which does not exist here.
 
-## Offen
+## Open
 
 - **File transfer:** about 100 KB/s with the Pixel 9a in both directions
   (L2CAP with SRM; was 66 KB/s over RFCOMM). The rest is the radio: the
   host waits for the controller to finish packets (likely Wi-Fi
   coexistence on the MediaTek combo chip, the keyboard's 7.5 ms sniff).
   No VM test yet.
-- **Shim:** GATT, Advertising, ProfileManager1; Pairing mit
-  Passkey/Bestätigung und eingehendes Pairing im Test (LE Just Works geht).
+- **Shim:** GATT, Advertising, ProfileManager1; pairing with
+  passkey/confirmation and incoming pairing in the test (LE Just Works
+  works).
 - **Audio:**
-  - Mikrofonpegel in Software (Floss bietet kein VGM); LC3-SWB testen.
-  - Titel und Wiedergabestatus über AVRCP aus MPRIS.
-  - SBC-XQ für Kopfhörer ohne AAC.
-  - Kopfhörer als PipeWire-Device mit Profilen (A2DP/AAC, A2DP/SBC, HFP),
-    damit pavucontrol sie unter „Konfiguration“ zeigt.
-  - LE Audio (LC3) über Floss' `.lea_data`; PC als Lautsprecher (A2DP-Sink,
-    im Standard-Build nicht vorhanden).
-- **Veröffentlichung:**
-  1. Erledigt: LICENSE (Apache-2.0), Home-Pfade und echte Geräteadressen
-     aus den Dateien. In der Git-Historie stehen sie noch; deshalb beim
-     Veröffentlichen squashen (Punkt 3).
-     Ein frischer Klon ergibt dieselben Derivationen (Floss, Shim, Brücke,
-     VM-Tests) wie dieser Arbeitsbaum: Alle Quellen kommen über gepinnte
-     Hashes, `upstream/` braucht nur, wer im Floss-Quelltext liest.
-  2. Erledigt: [README.md](README.md) auf Englisch (eine deutsche Fassung
-     gibt es nicht mehr). Offen: die URL des Repos im NixOS-Beispiel
-     eintragen.
-  3. `wip/nix-build` nach `main` bringen, als ein Commit (s. Punkt 1).
-  4. CI: `nix build`, Unit-Tests, VM-Tests mit KVM.
+  - Microphone level in software (Floss offers no VGM); test LC3-SWB.
+  - Track and playback status over AVRCP from MPRIS.
+  - SBC-XQ for headphones without AAC.
+  - Headphones as a PipeWire device with profiles (A2DP/AAC, A2DP/SBC, HFP),
+    so that pavucontrol shows them under "Configuration".
+  - LE Audio (LC3) over Floss' `.lea_data`; PC as a speaker (A2DP sink,
+    not present in the default build).
+- **Publication:**
+  1. Done: LICENSE (Apache-2.0), home paths and real device addresses
+     removed from the files. They are still in the Git history; so squash
+     when publishing (item 3).
+     A fresh clone yields the same derivations (Floss, shim, bridge,
+     VM tests) as this working tree: all sources come through pinned
+     hashes, `upstream/` is only needed to read the Floss source.
+  2. Done: [README.md](README.md) in English (there is no German version
+     any more). Open: enter the repo's URL in the NixOS example.
+  3. Bring `wip/nix-build` to `main`, as one commit (see item 1).
+  4. CI: `nix build`, unit tests, VM tests with KVM.
 
-## Entscheidungen
+## Decisions
 
-- **Eigenes `Cargo.lock` für Floss** ([nix/pkgs/floss-Cargo.lock](nix/pkgs/floss-Cargo.lock)):
-  ChromeOS baut gegen ein eigenes Crate-Repo. `grpcio` (unbenutzt) entfernt,
-  `cxx` auf die Version von nixpkgs' `cxxbridge` gepinnt, sonst passen die
-  Symbolnamen der C++-Bridges nicht.
-- **Anpassungen an Floss:** kleine in
-  [nix/pkgs/floss-fixups.sh](nix/pkgs/floss-fixups.sh) (Includes, C++23 für
-  mmc, libstdc++, bindgen), echte Patches in [nix/patches/](nix/patches/):
-  virtuelle Controller ohne Elterngerät (VM-Tests), SCO über HCI-Drv-Pakete
-  auf Mainline-Kerneln, Stubs für den Build mit AAC.
-- **abseil als C++17**, deshalb abseil 2025-08, protobuf 32 und re2 aus
-  eigenem Build.
-- **Shim und Floss laufen nebeneinander:** Der Shim besitzt `org.bluez`.
-  Trusted und Blocked speichert er selbst
-  (`/var/lib/floss-bluez-shim/devices`), Pairable nur im Speicher; die
-  SSP-Policy von Floss folgt Pairable.
-- **Audio als PipeWire-Client in Rust** (pipewire-rs) statt SPA-Plugin in C.
-  Floss codiert selbst und nimmt PCM; die Brücke wählt AAC per
-  `SetAudioConfig`, weil Floss sonst SBC nimmt.
-- **Bumble statt btvirt** für die VM-Tests; die Workarounds stehen begründet
-  in [nix/tests/bumble-vhci.py](nix/tests/bumble-vhci.py).
+- **Own `Cargo.lock` for Floss** ([nix/pkgs/floss-Cargo.lock](nix/pkgs/floss-Cargo.lock)):
+  ChromeOS builds against its own crate repo. `grpcio` (unused) removed,
+  `cxx` pinned to the version of nixpkgs' `cxxbridge`, otherwise the
+  symbol names of the C++ bridges do not match.
+- **Changes to Floss:** small ones in
+  [nix/pkgs/floss-fixups.sh](nix/pkgs/floss-fixups.sh) (includes, C++23 for
+  mmc, libstdc++, bindgen), real patches in [nix/patches/](nix/patches/):
+  virtual controllers without a parent device (VM tests), SCO over HCI-Drv
+  packets on mainline kernels, stubs for the build with AAC.
+- **abseil as C++17**, hence abseil 2025-08, protobuf 32 and re2 from
+  its own build.
+- **Shim and Floss run side by side:** The shim owns `org.bluez`.
+  It stores Trusted and Blocked itself
+  (`/var/lib/floss-bluez-shim/devices`), Pairable only in memory; Floss'
+  SSP policy follows Pairable.
+- **Audio as a PipeWire client in Rust** (pipewire-rs) instead of an SPA
+  plugin in C. Floss encodes itself and takes PCM; the bridge selects AAC
+  with `SetAudioConfig`, because Floss would otherwise take SBC.
+- **Bumble instead of btvirt** for the VM tests; the workarounds are
+  explained in [nix/tests/bumble-vhci.py](nix/tests/bumble-vhci.py).
 
-## Einstellungen von `floss-pipewire`
+## `floss-pipewire` settings
 
-| Variable | Wirkung |
+| Variable | Effect |
 |---|---|
-| `RUST_LOG=floss_pipewire=debug` | ausführliches Log (Lautstärke, Ringfüllstand, Links) |
-| `FLOSS_PIPEWIRE_CODEC=sbc` | bei SBC bleiben statt AAC zu verlangen |
-| `FLOSS_PIPEWIRE_HEADSET_DELAY_MS` | Kopfhörer-Latenz ohne Delay Report (Standard 150) |
-| `FLOSS_PIPEWIRE_RING_TARGET_MS` | Ziel-Füllstand des Rings (Standard 25), für große Quanten |
-| `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS` | Bitmaske abgeschalteter Call-Codecs (2 mSBC, 4 LC3) |
-| `FLOSS_PIPEWIRE_SCO_DUMP=<datei>` | Rohdaten vom SCO-Socket mitschreiben |
+| `RUST_LOG=floss_pipewire=debug` | verbose log (volume, ring fill level, links) |
+| `FLOSS_PIPEWIRE_CODEC=sbc` | stay with SBC instead of requesting AAC |
+| `FLOSS_PIPEWIRE_HEADSET_DELAY_MS` | headphone latency without Delay Report (default 150) |
+| `FLOSS_PIPEWIRE_RING_TARGET_MS` | target fill level of the ring (default 25), for large quanta |
+| `FLOSS_PIPEWIRE_SCO_DISABLED_CODECS` | bit mask of disabled call codecs (2 mSBC, 4 LC3) |
+| `FLOSS_PIPEWIRE_SCO_DUMP=<file>` | write raw data from the SCO socket to a file |
 
-Floss' eigenes Debug-Log: `busctl --system call org.chromium.bluetooth
+Floss' own debug log: `busctl --system call org.chromium.bluetooth
 /org/chromium/bluetooth/hci0/logging org.chromium.bluetooth.Logging
 SetDebugLogging b true`.

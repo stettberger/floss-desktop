@@ -1,196 +1,199 @@
-# BlueZ durch Floss ersetzen – Checkliste
+# Replacing BlueZ with Floss – checklist
 
-Stand: 4. Dez. 2026. Punkte mit *(prüfen)* sind aus dem Quellcode-Stand im Kopf
-und noch nicht am aktuellen Release verifiziert.
+Status: 2026-12-04. Items marked *(verify)* come from memory of the source
+code and are not yet verified against the current release.
 
-## Kurzfazit: Reicht ein Shim?
+## Summary: Is a shim enough?
 
-Für die Steuerebene ja, für Audio nein.
+For the control plane yes, for audio no.
 
-- **Steuerebene:** Ein Daemon, der `org.bluez` nachbildet und auf
-  `org.chromium.bluetooth` übersetzt, deckt Adapter, Geräte, Pairing, Akkustand
-  und GATT ab. GNOME, KDE, blueman und bluetoothctl laufen damit weitgehend
-  unverändert.
-- **Audio:** BlueZ reicht PipeWire einen Socket für selbst codierte Frames
-  (SBC, AAC, LDAC). Floss erwartet PCM und codiert im Stack. Das braucht ein
-  eigenes Floss-Backend für PipeWire.
-- Google hat in Chromium ebenfalls keinen Shim gebaut, sondern einen zweiten
-  Client (`device/bluetooth/floss`).
+- **Control plane:** A daemon that imitates `org.bluez` and translates to
+  `org.chromium.bluetooth` covers adapter, devices, pairing, battery level
+  and GATT. GNOME, KDE, blueman and bluetoothctl then work mostly
+  unchanged.
+- **Audio:** BlueZ hands PipeWire a socket for frames it has already encoded
+  (SBC, AAC, LDAC). Floss expects PCM and encodes inside the stack. This
+  needs a dedicated Floss backend for PipeWire.
+- Google did not build a shim in Chromium either, but a second client
+  (`device/bluetooth/floss`).
 
-Plan: **Shim für die Steuerebene + PipeWire-Plugin für Audio + Paketierung.**
+Plan: **shim for the control plane + PipeWire plugin for audio + packaging.**
 
-**Grundsatz:** Unsere eigenen Bausteine so weit wie möglich in Rust.
+**Principle:** Our own components in Rust as far as possible.
 - Shim: Rust + zbus.
-- Audio: Rust bevorzugt. Ein PipeWire-Client mit `pipewire-rs`, der die
-  Nodes selbst anlegt, statt eines SPA-Plugins in C. Zu prüfen ist, ob das
-  für Latenz und Profilwechsel reicht oder ob ein dünnes SPA-Plugin in C nötig
-  ist.
-- Hilfswerkzeuge (Migration der Pairings, Umschalter) ebenfalls in Rust.
+- Audio: Rust preferred. A PipeWire client with `pipewire-rs` that creates
+  the nodes itself, instead of an SPA plugin in C. To check: whether this
+  is enough for latency and profile switching, or whether a thin SPA plugin
+  in C is needed.
+- Helper tools (pairing migration, switcher) also in Rust.
 
-## Reihenfolge (Gates)
+## Order (gates)
 
-1. Floss bauen, mit `btclient` Adapter einschalten und Gerät koppeln.
-   **Gate:** Pairing und HID-Maus funktionieren.
-2. Audio-Prototyp: minimales PipeWire-Plugin, nur A2DP-Source mit SBC.
-   **Gate:** Musik auf Kopfhörern ohne Aussetzer.
-3. Shim für Adapter1, Device1, Agent1, Battery1.
-   **Gate:** Pairing über GNOME oder KDE.
-4. HFP mit Mikrofon, dann GATT und Advertising, dann Profile/Sockets für OBEX.
-5. Nix-Derivation und NixOS-Modul mit Umschalter zurück auf BlueZ.
+1. Build Floss, power on the adapter with `btclient` and pair a device.
+   **Gate:** pairing and HID mouse work.
+2. Audio prototype: minimal PipeWire plugin, A2DP source with SBC only.
+   **Gate:** music on headphones without dropouts.
+3. Shim for Adapter1, Device1, Agent1, Battery1.
+   **Gate:** pairing through GNOME or KDE.
+4. HFP with microphone, then GATT and advertising, then profiles/sockets
+   for OBEX.
+5. Nix derivation and NixOS module with a switch back to BlueZ.
 
-## 1. Basis: Stack zum Laufen bringen
+## 1. Base: get the stack running
 
-### Kernel und Controller
-- [x] HCI User Channel: Floss öffnet den Controller exklusiv über
-      `HCI_CHANNEL_USER`. `bluetoothd` muss gestoppt sein, der Adapter darf
-      nicht vom Kernel hochgefahren sein.
-- [ ] Kernel-Mgmt-Tools (`btmgmt`, `hciconfig`) greifen dann nicht mehr;
-      `btmon` sollte über den Monitor-Channel weiter mitlesen *(prüfen)*.
-- [x] SCO/Wideband Speech über den User Channel testen. ChromeOS hat dafür
-      btusb-Anpassungen *(prüfen, ob Mainline)*.
-      → Mainline-btusb schaltet die Alt-Einstellung nicht; Patch mit HCI-Drv-Paketen (Kernel ≥ 6.16), mSBC geht.
-- [x] Firmware-Laden bleibt im Kernel (btintel, btrtl, btmtk): Controller muss
-      vor Floss-Start initialisiert sein.
-      → geht mit btmtk.
-- [ ] Controller-Quirks: Sysprops-Overrides aus
-      `/var/lib/bluetooth/sysprops.conf.d/`; Override-Liste von ChromeOS Flex
-      übernehmen.
-- [ ] rfkill und Hotplug: btmanagerd bei rfkill-Block, Suspend/Resume,
-      USB-Abzug testen.
+### Kernel and controller
+- [x] HCI user channel: Floss opens the controller exclusively through
+      `HCI_CHANNEL_USER`. `bluetoothd` must be stopped, the adapter must
+      not be brought up by the kernel.
+- [ ] Kernel mgmt tools (`btmgmt`, `hciconfig`) then no longer work;
+      `btmon` should still be able to read along through the monitor
+      channel *(verify)*.
+- [x] Test SCO/wideband speech over the user channel. ChromeOS has btusb
+      changes for this *(verify whether mainline)*.
+      → Mainline btusb does not switch the alt setting; patch with HCI-Drv packets (kernel ≥ 6.16), mSBC works.
+- [x] Firmware loading stays in the kernel (btintel, btrtl, btmtk): the
+      controller must be initialized before Floss starts.
+      → works with btmtk.
+- [ ] Controller quirks: sysprops overrides from
+      `/var/lib/bluetooth/sysprops.conf.d/`; adopt the override list from
+      ChromeOS Flex.
+- [ ] rfkill and hotplug: test btmanagerd on rfkill block, suspend/resume,
+      USB unplug.
 
-### Build und Paketierung
-- [x] Auf Release-Stand pinnen: Einen Branch `android-latest-release` gibt es
-      upstream nicht; gepinnt ist das Tag `android-17.0.0_r2`.
-- [x] Fehlende Abhängigkeiten: libchrome, modp_b64, platform2/common-mk,
-      proto_logging, vendored Rust-Crates.
-      → alle in Nix gebaut, eigenes Cargo.lock.
-- [x] Googles `build/dpkg/floss` als Vorlage für Units und Dateilayout.
-- [x] Nix: Derivation für GN/Ninja/Cargo-Build plus NixOS-Modul, das
-      `hardware.bluetooth` ausschließt.
+### Build and packaging
+- [x] Pin to a release: There is no `android-latest-release` branch
+      upstream; the pin is the tag `android-17.0.0_r2`.
+- [x] Missing dependencies: libchrome, modp_b64, platform2/common-mk,
+      proto_logging, vendored Rust crates.
+      → all built in Nix, own Cargo.lock.
+- [x] Google's `build/dpkg/floss` as a template for units and file layout.
+- [x] Nix: derivation for the GN/Ninja/Cargo build plus a NixOS module that
+      excludes `hardware.bluetooth`.
 
-### Systemintegration
-- [x] systemd: `btmanagerd.service` (Type=dbus), `btadapterd@.service` pro HCI;
-      `Conflicts=bluetooth.service`.
-- [x] D-Bus-Policy für `org.chromium.bluetooth.*`: welche Nutzer/Gruppen
-      Adapter und Pairing steuern dürfen.
-- [x] Umschalter: btmanagerd liest `/var/lib/bluetooth/bluetooth-daemon.current`
-      → im Modul und in gate1.sh.
-      (`floss` oder `bluez`, fehlt die Datei: floss). `SetFlossEnabled` startet
-      und stoppt bluetoothd per `initctl` (Upstart) – unter systemd wirkungslos,
-      der Wechsel muss über systemd/NixOS laufen.
-- [ ] Suspend: btmanagerd koppelt sich an ChromeOS-powerd
-      (`powerd_suspend_manager.rs`). Auf dem Desktop braucht es stattdessen
-      logind-Inhibitor-Locks.
-- [x] Pairings migrieren: BlueZ `/var/lib/bluetooth/<Adapter>/<Gerät>/info` ↔
-      → BlueZ → Floss über btmanagerd (mit Fix für mehrere Adapter-Verzeichnisse); zurück nicht.
-      Floss `bt_config.conf`. Migrationscode in btmanagerd *(prüfen: beide
-      Richtungen? auf Linux gebaut?)*.
+### System integration
+- [x] systemd: `btmanagerd.service` (Type=dbus), `btadapterd@.service` per
+      HCI; `Conflicts=bluetooth.service`.
+- [x] D-Bus policy for `org.chromium.bluetooth.*`: which users/groups may
+      control adapter and pairing.
+- [x] Switcher: btmanagerd reads `/var/lib/bluetooth/bluetooth-daemon.current`
+      → in the module and in gate1.sh.
+      (`floss` or `bluez`, if the file is missing: floss). `SetFlossEnabled`
+      starts and stops bluetoothd through `initctl` (Upstart) – ineffective
+      under systemd, the switch must go through systemd/NixOS.
+- [ ] Suspend: btmanagerd hooks into ChromeOS powerd
+      (`powerd_suspend_manager.rs`). The desktop needs logind inhibitor
+      locks instead.
+- [x] Migrate pairings: BlueZ `/var/lib/bluetooth/<adapter>/<device>/info` ↔
+      → BlueZ → Floss through btmanagerd (with a fix for multiple adapter directories); not back.
+      Floss `bt_config.conf`. Migration code in btmanagerd *(verify: both
+      directions? built on Linux?)*.
 
-## 2. Shim: org.bluez auf Floss abbilden
+## 2. Shim: map org.bluez to Floss
 
-Der Shim übernimmt den Busnamen `org.bluez`. Hauptaufwand: BlueZ bietet einen
-Objektbaum mit Properties, Floss Methoden plus registrierte Callback-Objekte.
-Floss-Interface-Namen *(prüfen)*.
+The shim takes over the bus name `org.bluez`. Main effort: BlueZ offers an
+object tree with properties, Floss offers methods plus registered callback
+objects. Floss interface names *(verify)*.
 
-| BlueZ-Interface | Floss-Gegenstück | Aufwand | Anmerkung |
+| BlueZ interface | Floss counterpart | Effort | Note |
 |---|---|---|---|
-| Adapter1 | Manager + Bluetooth | mittel | Powered → Manager Start/Stop; Name, Discoverable, Discovery |
-| Device1 + ObjectManager | Bluetooth-Callbacks | mittel | Shim pflegt Objektbaum und PropertiesChanged selbst |
-| AgentManager1 / Agent1 | SSP-/PIN-Callbacks, SetPairingConfirmation, SetPin, SetPasskey | mittel | Richtung umdrehen: Floss ruft Shim, Shim ruft Agent |
-| Battery1 | BatteryManager | gering | Wird von UPower gelesen |
-| AdminPolicy1 | BluetoothAdmin | gering | Erlaubte UUIDs |
-| GattManager1, GattService1, GattCharacteristic1, GattDescriptor1 | BluetoothGatt (Client/Server) | hoch | Objektbaum aus Handles; AcquireWrite/AcquireNotify brauchen fd-Übergabe |
-| LEAdvertisingManager1 | Advertising-Sets in BluetoothGatt | mittel | |
-| ProfileManager1 / Profile1 | SocketManager (RFCOMM/L2CAP, liefert fd) | mittel–hoch | obexd, Serial, PipeWire-HFP-Backend |
-| MediaControl1, MediaPlayer1 | BluetoothMedia | mittel | Bridge zu MPRIS |
-| Input1 | im Stack über uhid | entfällt | |
-| Network1, NetworkServer1 | unklar *(prüfen)* | offen | NetworkManager-Tethering |
-| Media1, MediaEndpoint1, MediaTransport1 | BluetoothMedia | nicht shimbar | siehe Audio |
+| Adapter1 | Manager + Bluetooth | medium | Powered → Manager Start/Stop; name, discoverable, discovery |
+| Device1 + ObjectManager | Bluetooth callbacks | medium | The shim maintains the object tree and PropertiesChanged itself |
+| AgentManager1 / Agent1 | SSP/PIN callbacks, SetPairingConfirmation, SetPin, SetPasskey | medium | Reverse the direction: Floss calls the shim, the shim calls the agent |
+| Battery1 | BatteryManager | low | Read by UPower |
+| AdminPolicy1 | BluetoothAdmin | low | Allowed UUIDs |
+| GattManager1, GattService1, GattCharacteristic1, GattDescriptor1 | BluetoothGatt (client/server) | high | Object tree from handles; AcquireWrite/AcquireNotify need fd passing |
+| LEAdvertisingManager1 | Advertising sets in BluetoothGatt | medium | |
+| ProfileManager1 / Profile1 | SocketManager (RFCOMM/L2CAP, returns fd) | medium–high | obexd, serial, PipeWire HFP backend |
+| MediaControl1, MediaPlayer1 | BluetoothMedia | medium | Bridge to MPRIS |
+| Input1 | in the stack over uhid | not needed | |
+| Network1, NetworkServer1 | unclear *(verify)* | open | NetworkManager tethering |
+| Media1, MediaEndpoint1, MediaTransport1 | BluetoothMedia | cannot be shimmed | see audio |
 
-### Querschnitt
-- [x] Rust + zbus; D-Bus-Proxies aus `btclient` wiederverwenden.
-      → Rust + zbus, Proxies selbst geschrieben.
-- [x] Pfade: `/org/bluez/hciN` ↔ Floss-HCI-Index, Geräte als
+### Cross-cutting
+- [x] Rust + zbus; reuse D-Bus proxies from `btclient`.
+      → Rust + zbus, proxies written by hand.
+- [x] Paths: `/org/bluez/hciN` ↔ Floss HCI index, devices as
       `/org/bluez/hciN/dev_XX_XX_…`.
-- [x] Fehler: Floss-Statuscodes → `org.bluez.Error.*`.
-- [x] Zustandsmaschine pro Gerät (Callbacks können vor der Methodenantwort
-      kommen).
-- [ ] Tests gegen echte Clients: BlueZ `test/`-Skripte, bluetoothctl,
+- [x] Errors: Floss status codes → `org.bluez.Error.*`.
+- [x] State machine per device (callbacks can arrive before the method
+      reply).
+- [ ] Tests against real clients: BlueZ `test/` scripts, bluetoothctl,
       gnome-bluetooth, bluez-qt.
 
-## 3. Audio: PipeWire-Backend für Floss
+## 3. Audio: PipeWire backend for Floss
 
-Ursprünglich als SPA-Plugin `floss` neben `bluez5` gedacht; umgesetzt als
-PipeWire-Client in Rust ([audio/](audio/)).
+Originally planned as an SPA plugin `floss` next to `bluez5`; implemented as
+a PipeWire client in Rust ([audio/](audio/)).
 
-| Aufgabe | BlueZ + PipeWire | Floss (ChromeOS/CRAS) |
+| Task | BlueZ + PipeWire | Floss (ChromeOS/CRAS) |
 |---|---|---|
-| Geräte/Profile finden | PipeWire liest org.bluez-Objekte | BluetoothMedia-Callbacks |
-| Codec-Aushandlung | PipeWire registriert Endpoints | Floss im Stack |
-| Codieren | PipeWire | Floss |
-| Datenpfad | L2CAP-fd mit codierten Frames | PCM über Unix-Sockets unter `/run/bluetooth/audio/` *(prüfen)* |
-| HFP-AT-Kommandos | PipeWire native / oFono | Floss (BluetoothTelephony) |
-| SCO-Audio | PipeWire liest/schreibt SCO-Socket | PCM-Socket von Floss *(prüfen)* |
+| Find devices/profiles | PipeWire reads org.bluez objects | BluetoothMedia callbacks |
+| Codec negotiation | PipeWire registers endpoints | Floss in the stack |
+| Encoding | PipeWire | Floss |
+| Data path | L2CAP fd with encoded frames | PCM over Unix sockets under `/run/bluetooth/audio/` *(verify)* |
+| HFP AT commands | PipeWire native / oFono | Floss (BluetoothTelephony) |
+| SCO audio | PipeWire reads/writes SCO socket | PCM socket from Floss *(verify)* |
 
-### A2DP und AVRCP
-- [x] SPA-Plugin: Geräte über BluetoothMedia entdecken, Node pro Gerät, PCM in
-      Floss-Socket.
-      → als PipeWire-Client in Rust (`floss-pipewire`), kein SPA-Plugin.
-- [x] Codec-Umfang im Linux-Build (AAC/LDAC Lizenzen, aptX vermutlich nicht)
-      *(prüfen)*.
-      → SBC und AAC (MMC + FFmpeg); aptX, LDAC, Opus nur Stubs.
-- [ ] Codec-Wahl in der UI über Floss-API.
-- [ ] A2DP-Sink-Rolle testen *(prüfen)*.
-- [x] Absolute Lautstärke (AVRCP) ↔ PipeWire-Lautstärke.
-- [x] Latenz/Delay-Reporting an PipeWire.
-      → ProcessLatency mit geregeltem Puffer; Delay Report, wenn der Kopfhörer einen schickt.
+### A2DP and AVRCP
+- [x] SPA plugin: discover devices through BluetoothMedia, one node per
+      device, PCM into the Floss socket.
+      → as a PipeWire client in Rust (`floss-pipewire`), no SPA plugin.
+- [x] Codec coverage in the Linux build (AAC/LDAC licenses, aptX probably
+      not) *(verify)*.
+      → SBC and AAC (MMC + FFmpeg); aptX, LDAC, Opus only stubs.
+- [ ] Codec choice in the UI through the Floss API.
+- [ ] Test the A2DP sink role *(verify)*.
+- [x] Absolute volume (AVRCP) ↔ PipeWire volume.
+- [x] Latency/delay reporting to PipeWire.
+      → ProcessLatency with a controlled buffer; Delay Report if the headphones send one.
 
-### HFP und Headset-Mikrofon
-- [x] PipeWires natives HFP-Backend abschalten.
-      → entfällt: ohne BlueZ hat bluez5 nichts zu tun.
-- [x] SCO-PCM-Pfad, mSBC und LC3-SWB testen.
-      → CVSD und mSBC gehen; LC3-SWB ungetestet (kein Headset).
-- [x] Profilwechsel A2DP ↔ HFP beim Öffnen des Mikrofons.
+### HFP and headset microphone
+- [x] Disable PipeWire's native HFP backend.
+      → not needed: without BlueZ, bluez5 has nothing to do.
+- [x] Test the SCO PCM path, mSBC and LC3-SWB.
+      → CVSD and mSBC work; LC3-SWB untested (no headset).
+- [x] Profile switch A2DP ↔ HFP when the microphone is opened.
 
 ### LE Audio
-- [ ] Stand LC3/Auracast im Linux-Build prüfen.
+- [ ] Check the state of LC3/Auracast in the Linux build.
 
-## 4. Desktop-Integration und Tools
-- [ ] GNOME Settings / gnome-bluetooth: Pairing-Dialog, Agent, Akkustand.
-- [ ] KDE Plasma / bluez-qt (ObjectManager-intensiv).
+## 4. Desktop integration and tools
+- [ ] GNOME Settings / gnome-bluetooth: pairing dialog, agent, battery
+      level.
+- [ ] KDE Plasma / bluez-qt (heavy on ObjectManager).
 - [ ] blueman, bluetui, bluetuith, Overskride.
 - [ ] UPower (Battery1).
-- [ ] NetworkManager: PAN/DUN – entfällt, solange Floss das nicht bietet.
-- [x] OBEX-Dateitransfer (OPP) mit dem Telefon, in beide Richtungen, aus
-      blueman heraus (6.12., in `floss-pipewire`; siehe Journal).
+- [ ] NetworkManager: PAN/DUN – dropped as long as Floss does not offer it.
+- [x] OBEX file transfer (OPP) with the phone, in both directions, from
+      blueman (Dec 6, in `floss-pipewire`; see journal).
 - [x] Faster OPP: GOEP 2.0 over L2CAP with SRM and our own SDP record
-      (6.12.; 66 -> ~100 KB/s both ways, see journal).
+      (Dec 6; 66 -> ~100 KB/s both ways, see journal).
 - [ ] OPP throughput test without the keyboard connected / with Wi-Fi off,
       to confirm the radio is the limit.
-- [ ] VM-Test für OPP (emuliertes Telefon schickt und empfängt).
-- [ ] blueman-applet meldet seinen Agenten nach einem Neustart des Shims
-      nicht wieder an; Kopplungsanfragen landen dann bei einem anderen Agenten
-      oder nirgends (6.12.).
-- [ ] blueman: `org.bluez.Network1` fehlt, das Gerätemenü wirft für Telefone
-      mit NAP eine Exception.
-- [ ] fwupd / DFU über GATT.
-- [ ] CLI: bluetoothctl über Shim; btclient direkt; btmon.
-- [ ] Mesh (bluetooth-meshd) bewusst ausklammern.
+- [ ] VM test for OPP (emulated phone sends and receives).
+- [ ] blueman-applet does not re-register its agent after a restart of the
+      shim; pairing requests then go to another agent or nowhere (Dec 6).
+- [ ] blueman: `org.bluez.Network1` is missing, the device menu throws an
+      exception for phones with NAP.
+- [ ] fwupd / DFU over GATT.
+- [ ] CLI: bluetoothctl over the shim; btclient directly; btmon.
+- [ ] Deliberately leave out Mesh (bluetooth-meshd).
 
-## 5. Offene Fragen
-- [ ] PAN/Tethering in Floss auf Linux? (Wunsch: Internet übers Pixel,
-      `Network1` im Shim, NetworkManager)
-- [ ] Telefon-Audio auf dem Laptop: A2DP-Sink und HFP als Freisprecheinrichtung
-      (PC als Lautsprecher/Headset fürs Telefon); A2DP-Sink fehlt im
-      Standard-Build. HFP-HF brächte auch den Akkustand des Telefons
-      (unter BlueZ meldet ihn PipeWire über `BatteryProvider1`).
-- [ ] Akkustand der Keychron K5 Pro: Ihr HID-Deskriptor hat keine
-      Battery-Strength-Usage und sie bietet nur den HID-Dienst (0x1124), also
-      weder Kernel-`power_supply` noch Floss' BAS. Klären, ob BlueZ ihn je
-      zeigte (6.12.).
-- [ ] Telefonbuch/Nachrichten (PBAP/MAP) – nur bei Bedarf.
-- [x] Welche Codecs liefert der Linux-Build tatsächlich?
-      → SBC, mit Flag AAC.
-- [x] Braucht SCO über den User Channel Nicht-Mainline-Kernel-Patches?
-      → Nein, ab Kernel 6.16 reichen HCI-Drv-Pakete (Floss-Patch).
-- [ ] Wie stabil ist die Floss-D-Bus-API zwischen Releases (intern für Chrome)?
+## 5. Open questions
+- [ ] PAN/tethering in Floss on Linux? (Wish: internet over the Pixel,
+      `Network1` in the shim, NetworkManager)
+- [ ] Phone audio on the laptop: A2DP sink and HFP as a hands-free unit
+      (PC as speaker/headset for the phone); A2DP sink is missing from the
+      default build. HFP HF would also bring the phone's battery level
+      (under BlueZ, PipeWire reports it through `BatteryProvider1`).
+- [ ] Battery level of the Keychron K5 Pro: Its HID descriptor has no
+      Battery Strength usage and it offers only the HID service (0x1124), so
+      neither kernel `power_supply` nor Floss' BAS. Find out whether BlueZ
+      ever showed it (Dec 6).
+- [ ] Phone book/messages (PBAP/MAP) – only if needed.
+- [x] Which codecs does the Linux build actually provide?
+      → SBC, with a flag AAC.
+- [x] Does SCO over the user channel need non-mainline kernel patches?
+      → No, from kernel 6.16 HCI-Drv packets are enough (Floss patch).
+- [ ] How stable is the Floss D-Bus API between releases (internal for
+      Chrome)?
