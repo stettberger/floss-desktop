@@ -1,4 +1,4 @@
-# floss
+# floss-desktop
 
 **Android's Bluetooth stack on the Linux desktop.**
 
@@ -26,13 +26,19 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
   (else SBC), the headset's own volume (AVRCP absolute volume), and a steady,
   reported latency so video stays in sync. Recording from the headset's
   microphone starts a call (HFP, mSBC or CVSD) by itself.
+- 📱 **The laptop as your phone's speaker and hands-free set.** Music from
+  the phone plays as a PipeWire stream named after it. Calls routed to the
+  laptop play the caller on your speakers and send your microphone; an
+  incoming call shows a notification with Answer and Decline. The phone's
+  battery level shows in the panel. (Two small patches to Floss: its A2DP
+  sink and hands-free client exist in the C++ core but are off on Linux.)
 - ⌨️ **Keyboards, mice, phones:** discovery, pairing with your desktop's
   agent (passkey, confirmation), connecting, trusting, removing.
 - 📁 **File transfer with phones**, both ways, from blueman: it talks to us as
   if we were obexd. OBEX runs over L2CAP with Single Response Mode, as
   between Android phones (about 100 KB/s with a Pixel 9a), with RFCOMM as
   the fallback.
-- 🔋 **Battery levels** of headsets in your panel (UPower).
+- 🔋 **Battery levels** of headsets and phones in your panel (UPower).
 - 🔁 **Your pairings come along.** The first start imports BlueZ' pairings,
   so devices do not need to be paired again.
 - ❄️ **Reproducible:** Floss, its C++ and Rust dependencies and both
@@ -153,6 +159,9 @@ scripts/vm-test.sh differential
 ```bash
 scripts/vm-test.sh audio
 ```
+```bash
+scripts/vm-test.sh phone
+```
 
 The VM tests emulate the controller and the remote devices with
 [Bumble](https://github.com/google/bumble) on `/dev/vhci`:
@@ -165,6 +174,11 @@ The VM tests emulate the controller and the remote devices with
 - `audio`: an emulated headset is paired over BR/EDR. A PipeWire stream has
   to arrive as AAC, volume has to work both ways. Then a recording from its
   microphone starts a call, and sound has to flow both ways over SCO.
+- `phone`: an emulated phone plays music to us (it has to reach the default
+  output as the same tone), connects HFP, reports its battery (it has to
+  appear as `Battery1`), and gets a call that is answered over
+  `org.floss_desktop_user.Phone1`; the caller's voice has to reach the
+  speakers and a test microphone the phone, then the desktop hangs up.
 
 The script builds only the test driver and runs the VM as your user through
 `/dev/kvm`, so `nixos-test` is not needed in nix.conf's `system-features`.
@@ -192,7 +206,8 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
   (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
 - GATT and advertising in the shim, for BLE apps.
-- Phone audio on the laptop and tethering, if Floss' Linux build allows.
+- Tethering (PAN), if Floss' Linux build allows.
+- Try phone audio and calls with the Pixel 9a.
 
 ## License
 

@@ -71,6 +71,20 @@ in
       };
     };
 
+    phoneAudio = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.desktopUser.enable;
+      defaultText = lib.literalExpression "config.services.floss.desktopUser.enable";
+      description = ''
+        Let phones use this machine as speaker and hands-free set: music
+        from the phone (A2DP sink, beside the source role for headsets) and
+        calls (HFP hands-free, beside the audio gateway role). floss-desktop-user
+        plays the phone's music and the caller as PipeWire playback streams
+        named after the phone, sends the default microphone during calls,
+        reports the phone's battery level and shows incoming calls.
+      '';
+    };
+
     migrateBluezPairings = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -121,6 +135,11 @@ in
       # Floss creates the sockets but not the directory.
       "d /run/bluetooth/audio 2770 root bluetooth-audio -"
     ];
+
+    services.floss.sysprops = lib.mkIf cfg.phoneAudio {
+      "bluetooth.profile.a2dp.sink.enabled" = lib.mkDefault true;
+      "bluetooth.profile.hfp.hf.enabled" = lib.mkDefault true;
+    };
 
     # Floss only reads keys under a [Sysprops] section
     # (sysprop/src/system_properties_chromeos.cc).
@@ -181,6 +200,7 @@ in
             <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
             <allow send_interface="org.chromium.bluetooth.SocketManagerCallback"/>
             <allow send_interface="org.chromium.bluetooth.BluetoothCallback"/>
+            <allow send_interface="org.chromium.bluetooth.BatteryProviderCallback"/>
           </policy>
         </busconfig>
       '')

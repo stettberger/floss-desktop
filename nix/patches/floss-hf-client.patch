@@ -1,0 +1,642 @@
+--- a/system/bta/hf_client/bta_hf_client_sco.cc
++++ b/system/bta/hf_client/bta_hf_client_sco.cc
+@@ -34,6 +34,16 @@
+ #include "stack/include/btm_status.h"
+ #include "stack/include/hci_error_code.h"
+ 
++// Floss on Linux carries SCO over HCI (stack/btm/btm_sco_hci.cc), as the
++// audio gateway does with offload off; Android routes it to the PCM pins.
++static bool hf_client_sco_offload() {
++#ifdef TARGET_FLOSS
++  return false;
++#else
++  return true;
++#endif
++}
++
+ #define BTA_HF_CLIENT_NO_EDR_ESCO                                                               \
+   (ESCO_PKT_TYPES_MASK_NO_2_EV3 | ESCO_PKT_TYPES_MASK_NO_3_EV3 | ESCO_PKT_TYPES_MASK_NO_2_EV5 | \
+    ESCO_PKT_TYPES_MASK_NO_3_EV5)
+@@ -119,19 +129,19 @@
+   if (client_cb->sco_state == BTA_HF_CLIENT_SCO_LISTEN_ST) {
+     if (p_data->link_type == BTM_LINK_TYPE_SCO) {
+       // SCO
+-      resp = esco_parameters_for_codec(SCO_CODEC_CVSD_D1, true);
++      resp = esco_parameters_for_codec(SCO_CODEC_CVSD_D1, hf_client_sco_offload());
+     } else if (client_cb->negotiated_codec == BTM_SCO_CODEC_LC3) {
+       // eSCO LC3, HFP 1.9
+-      resp = esco_parameters_for_codec(ESCO_CODEC_LC3_T2, true);
++      resp = esco_parameters_for_codec(ESCO_CODEC_LC3_T2, hf_client_sco_offload());
+     } else if (client_cb->negotiated_codec == BTM_SCO_CODEC_MSBC) {
+       // eSCO mSBC
+-      resp = esco_parameters_for_codec(ESCO_CODEC_MSBC_T2, true);
++      resp = esco_parameters_for_codec(ESCO_CODEC_MSBC_T2, hf_client_sco_offload());
+     } else if (bta_hf_client_cb_arr.features & BTA_HF_CLIENT_FEAT_ESCO_S4) {
+       // eSCO CVSD, HFP 1.7 requires S4
+-      resp = esco_parameters_for_codec(ESCO_CODEC_CVSD_S4, true);
++      resp = esco_parameters_for_codec(ESCO_CODEC_CVSD_S4, hf_client_sco_offload());
+     } else {
+       // eSCO CVSD, S3 is preferred by default(before HFP 1.7)
+-      resp = esco_parameters_for_codec(ESCO_CODEC_CVSD_S3, true);
++      resp = esco_parameters_for_codec(ESCO_CODEC_CVSD_S3, hf_client_sco_offload());
+     }
+ 
+     /* tell sys to stop av if any */
+@@ -251,10 +261,10 @@
+   if ((bta_hf_client_cb_arr.features & BTA_HF_CLIENT_FEAT_ESCO_S4) &&
+       (client_cb->peer_features & BTA_HF_CLIENT_PEER_ESCO_S4)) {
+     // eSCO CVSD, HFP 1.7 requires S4
+-    params = esco_parameters_for_codec(ESCO_CODEC_CVSD_S4, true);
++    params = esco_parameters_for_codec(ESCO_CODEC_CVSD_S4, hf_client_sco_offload());
+   } else {
+     // eSCO CVSD, S3 is preferred by default(before HFP 1.7)
+-    params = esco_parameters_for_codec(ESCO_CODEC_CVSD_S3, true);
++    params = esco_parameters_for_codec(ESCO_CODEC_CVSD_S3, hf_client_sco_offload());
+   }
+ 
+   /* if initiating set current scb and peer bd addr */
+--- a/system/btif/src/btif_hf.cc
++++ b/system/btif/src/btif_hf.cc
+@@ -70,6 +70,11 @@
+                   (number.size() > 2) ? number.size() - 2 : 0, '*') \
+            .c_str())
+ 
++#ifdef TARGET_FLOSS
++void floss_hf_client_start();
++void floss_hf_client_stop();
++#endif
++
+ namespace {
+ constexpr char kBtmLogTag[] = "HFP";
+ }
+@@ -971,6 +976,10 @@
+   } else {
+     btif_enable_service(BTA_HSP_SERVICE_ID);
+   }
++#ifdef TARGET_FLOSS
++  // The hands-free role beside it, for phones (floss_hf_client.cc).
++  floss_hf_client_start();
++#endif
+ 
+   return BtifStatus();
+ }
+@@ -1564,6 +1573,9 @@
+ 
+ void HeadsetInterface::Cleanup() {
+   log::verbose("cleanup");
++#ifdef TARGET_FLOSS
++  floss_hf_client_stop();
++#endif
+ 
+   btif_queue_cleanup(UUID_SERVCLASS_AG_HANDSFREE);
+ 
+--- a/system/btif/BUILD.gn
++++ b/system/btif/BUILD.gn
+@@ -56,6 +56,7 @@
+     "src/btif_vap_server.cc",
+     "src/btif_hf.cc",
+     "src/btif_hf_client.cc",
++    "src/floss_hf_client.cc",
+     "src/btif_hh.cc",
+     "src/btif_iot_config.cc",
+     "src/btif_jni_task.cc",
+--- /dev/null
++++ b/system/btif/src/floss_hf_client.cc
+@@ -0,0 +1,537 @@
++/*
++ * Floss on the Linux desktop: the hands-free role (this machine as the
++ * phone's car kit), without Floss' Rust layer.
++ *
++ * With the sysprop bluetooth.profile.hfp.hf.enabled, this starts the HF
++ * client beside the audio gateway (from HeadsetInterface::Init) and serves
++ * it on the Unix socket FLOSS_HF_CLIENT_PATH, for any number of clients
++ * (floss-desktop-user). The protocol is lines of text, fields separated by
++ * single spaces, addresses as AA:BB:CC:DD:EE:FF.
++ *
++ * Stack -> client (a new client first gets "hello 1", then the current state
++ * of every connected phone as these same lines):
++ *   connection ADDR STATE PEER_FEAT CHLD_FEAT  bthf_client_connection_state_t
++ *   audio ADDR STATE                           bthf_client_audio_state_t
++ *   battery ADDR LEVEL                         0..5
++ *   signal ADDR LEVEL                          0..5
++ *   network ADDR 0|1
++ *   roaming ADDR 0|1
++ *   call ADDR 0|1                              a call is in progress
++ *   callsetup ADDR STATE                       bthf_client_callsetup_t
++ *   callheld ADDR STATE                        bthf_client_callheld_t
++ *   inband ADDR 0|1                            the phone sends its ring tone over SCO
++ *   volume ADDR speaker|mic LEVEL              0..15
++ *   ring ADDR
++ *   clip ADDR NUMBER                           caller of a ringing call
++ *   waiting ADDR NUMBER                        a second call is waiting
++ *   operator ADDR NAME...
++ *   current_call ADDR INDEX DIR STATE MPTY NUMBER   answer to query_calls
++ *   current_calls_end ADDR                     after the last current_call
++ *   result ADDR TYPE CME                       bthf_client_cmd_complete_t
++ *
++ * Client -> stack:
++ *   connect ADDR | disconnect ADDR
++ *   audio ADDR on|off
++ *   answer ADDR | hangup ADDR                  ATA, AT+CHUP (also rejects)
++ *   dial ADDR [NUMBER]                         without a number: redial
++ *   dtmf ADDR CODE
++ *   volume ADDR speaker|mic LEVEL
++ *   query_calls ADDR
++ *   chld ADDR ACTION [INDEX]                   bthf_client_call_action_t
++ *
++ * Call audio (SCO) uses the same in-band path as the audio gateway's: the
++ * stack creates /var/run/bluetooth/audio/.sco_data while the link is up
++ * (stack/btm/btm_sco_hci.cc).
++ */
++
++#include <bluetooth/log.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <grp.h>
++#include <hardware/bt_hf_client.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "btif/include/btif_common.h"
++#include "btif/include/btif_hf_client.h"
++#include "btif_status.h"
++#include <bluetooth/sysprop.h>
++
++using namespace bluetooth;
++
++namespace {
++
++constexpr char FLOSS_HF_CLIENT_PATH[] = "/var/run/bluetooth/audio/.hf_client";
++constexpr char FLOSS_HF_CLIENT_GROUP[] = "bluetooth-audio";
++
++struct Phone {
++  int connection = 0;
++  unsigned peer_feat = 0, chld_feat = 0;
++  int audio = 0;
++  int battery = -1, signal = -1, network = -1, roaming = -1;
++  int call = 0, callsetup = 0, callheld = 0, inband = -1;
++  int speaker = -1, mic = -1;
++  std::string op;
++};
++
++std::mutex g_lock;
++std::map<RawAddress, Phone> g_phones;
++std::vector<int> g_clients;
++int g_listen_fd = -1;
++int g_wake_fd = -1;
++std::thread g_thread;
++bool g_started = false;
++const bthf_client_interface_t* g_hf = nullptr;
++
++std::string addr_str(const RawAddress& a) {
++  char buf[18];
++  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", a.address[0], a.address[1],
++           a.address[2], a.address[3], a.address[4], a.address[5]);
++  return buf;
++}
++
++// Text fields from the phone: no line breaks.
++std::string clean(const char* s) {
++  std::string out = s ? s : "";
++  for (char& c : out) {
++    if (c == '\n' || c == '\r') {
++      c = ' ';
++    }
++  }
++  return out;
++}
++
++// A whole line or nothing: a client too slow to take it is dropped.
++void send_line(int fd, const std::string& line, std::vector<int>* dead) {
++  ssize_t n = send(fd, line.data(), line.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
++  if (n != static_cast<ssize_t>(line.size())) {
++    dead->push_back(fd);
++  }
++}
++
++void drop_clients(const std::vector<int>& dead) {
++  for (int fd : dead) {
++    for (auto it = g_clients.begin(); it != g_clients.end(); ++it) {
++      if (*it == fd) {
++        g_clients.erase(it);
++        close(fd);
++        break;
++      }
++    }
++  }
++}
++
++// Called with g_lock held.
++void broadcast_locked(const std::string& line) {
++  std::vector<int> dead;
++  for (int fd : g_clients) {
++    send_line(fd, line + "\n", &dead);
++  }
++  drop_clients(dead);
++}
++
++void broadcast(const std::string& line) {
++  log::info("HF client: {}", line);
++  std::lock_guard<std::mutex> lock(g_lock);
++  broadcast_locked(line);
++}
++
++std::string ev(const char* what, const RawAddress& a, const std::string& rest) {
++  return std::string(what) + " " + addr_str(a) + (rest.empty() ? "" : " " + rest);
++}
++
++std::vector<std::string> state_lines(const RawAddress& a, const Phone& p) {
++  std::vector<std::string> l;
++  l.push_back(ev("connection", a,
++                 std::to_string(p.connection) + " " + std::to_string(p.peer_feat) + " " +
++                         std::to_string(p.chld_feat)));
++  auto num = [&](const char* what, int v) {
++    if (v >= 0) {
++      l.push_back(ev(what, a, std::to_string(v)));
++    }
++  };
++  num("network", p.network);
++  num("roaming", p.roaming);
++  num("signal", p.signal);
++  num("battery", p.battery);
++  num("inband", p.inband);
++  num("call", p.call);
++  num("callsetup", p.callsetup);
++  num("callheld", p.callheld);
++  if (p.speaker >= 0) {
++    l.push_back(ev("volume", a, "speaker " + std::to_string(p.speaker)));
++  }
++  if (p.mic >= 0) {
++    l.push_back(ev("volume", a, "mic " + std::to_string(p.mic)));
++  }
++  if (!p.op.empty()) {
++    l.push_back(ev("operator", a, p.op));
++  }
++  l.push_back(ev("audio", a, std::to_string(p.audio)));
++  return l;
++}
++
++// Updates the cached state of one phone, then tells every client.
++template <typename F>
++void update(const RawAddress& a, const std::string& line, F f) {
++  log::info("HF client: {}", line);
++  std::lock_guard<std::mutex> lock(g_lock);
++  f(g_phones[a]);
++  broadcast_locked(line);
++}
++
++// ---- callbacks from the stack (JNI thread) ----
++
++void connection_state_cb(RawAddress a, bthf_client_connection_state_t state, unsigned int peer_feat,
++                         unsigned int chld_feat) {
++  std::string line = ev("connection", a,
++                        std::to_string(state) + " " + std::to_string(peer_feat) + " " +
++                                std::to_string(chld_feat));
++  log::info("HF client: {}", line);
++  std::lock_guard<std::mutex> lock(g_lock);
++  if (state == BTHF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
++    g_phones.erase(a);
++  } else {
++    Phone& p = g_phones[a];
++    p.connection = state;
++    if (peer_feat) {
++      p.peer_feat = peer_feat;
++    }
++    if (chld_feat) {
++      p.chld_feat = chld_feat;
++    }
++  }
++  broadcast_locked(line);
++}
++
++void audio_state_cb(RawAddress a, bthf_client_audio_state_t state) {
++  update(a, ev("audio", a, std::to_string(state)), [&](Phone& p) { p.audio = state; });
++}
++
++void vr_cmd_cb(RawAddress, bthf_client_vr_state_t) {}
++
++void network_state_cb(RawAddress a, bthf_client_network_state_t state) {
++  update(a, ev("network", a, std::to_string(state)), [&](Phone& p) { p.network = state; });
++}
++
++void network_roaming_cb(RawAddress a, bthf_client_service_type_t type) {
++  update(a, ev("roaming", a, std::to_string(type)), [&](Phone& p) { p.roaming = type; });
++}
++
++void network_signal_cb(RawAddress a, int level) {
++  update(a, ev("signal", a, std::to_string(level)), [&](Phone& p) { p.signal = level; });
++}
++
++void battery_level_cb(RawAddress a, int level) {
++  update(a, ev("battery", a, std::to_string(level)), [&](Phone& p) { p.battery = level; });
++}
++
++void current_operator_cb(RawAddress a, const char* name) {
++  std::string n = clean(name);
++  update(a, ev("operator", a, n), [&](Phone& p) { p.op = n; });
++}
++
++void call_cb(RawAddress a, bthf_client_call_t call) {
++  update(a, ev("call", a, std::to_string(call)), [&](Phone& p) { p.call = call; });
++}
++
++void callsetup_cb(RawAddress a, bthf_client_callsetup_t s) {
++  update(a, ev("callsetup", a, std::to_string(s)), [&](Phone& p) { p.callsetup = s; });
++}
++
++void callheld_cb(RawAddress a, bthf_client_callheld_t s) {
++  update(a, ev("callheld", a, std::to_string(s)), [&](Phone& p) { p.callheld = s; });
++}
++
++void resp_and_hold_cb(RawAddress, bthf_client_resp_and_hold_t) {}
++
++void clip_cb(RawAddress a, const char* number) { broadcast(ev("clip", a, clean(number))); }
++
++void call_waiting_cb(RawAddress a, const char* number) {
++  broadcast(ev("waiting", a, clean(number)));
++}
++
++void current_calls_cb(RawAddress a, int index, bthf_client_call_direction_t dir,
++                      bthf_client_call_state_t state, bthf_client_call_mpty_type_t mpty,
++                      const char* number) {
++  std::string n = clean(number);
++  broadcast(ev("current_call", a,
++               std::to_string(index) + " " + std::to_string(dir) + " " + std::to_string(state) +
++                       " " + std::to_string(mpty) + (n.empty() ? "" : " " + n)));
++}
++
++void volume_change_cb(RawAddress a, bthf_client_volume_type_t type, int volume) {
++  bool spk = type == BTHF_CLIENT_VOLUME_TYPE_SPK;
++  update(a, ev("volume", a, std::string(spk ? "speaker " : "mic ") + std::to_string(volume)),
++         [&](Phone& p) { (spk ? p.speaker : p.mic) = volume; });
++}
++
++void cmd_complete_cb(RawAddress a, bthf_client_cmd_complete_t type, int cme) {
++  broadcast(ev("result", a, std::to_string(type) + " " + std::to_string(cme)));
++}
++
++void subscriber_info_cb(RawAddress, const char*, bthf_client_subscriber_service_type_t) {}
++
++void in_band_ring_tone_cb(RawAddress a, bthf_client_in_band_ring_state_t state) {
++  update(a, ev("inband", a, std::to_string(state)), [&](Phone& p) { p.inband = state; });
++}
++
++void last_voice_tag_number_cb(RawAddress, const char*) {}
++
++void ring_indication_cb(RawAddress a) { broadcast(ev("ring", a, "")); }
++
++void unknown_event_cb(RawAddress a, const char* what) {
++  log::info("HF client: unknown event from {}: {}", a, clean(what));
++}
++
++bthf_client_callbacks_t g_callbacks = {
++        sizeof(bthf_client_callbacks_t),
++        connection_state_cb,
++        audio_state_cb,
++        vr_cmd_cb,
++        network_state_cb,
++        network_roaming_cb,
++        network_signal_cb,
++        battery_level_cb,
++        current_operator_cb,
++        call_cb,
++        callsetup_cb,
++        callheld_cb,
++        resp_and_hold_cb,
++        clip_cb,
++        call_waiting_cb,
++        current_calls_cb,
++        volume_change_cb,
++        cmd_complete_cb,
++        subscriber_info_cb,
++        in_band_ring_tone_cb,
++        last_voice_tag_number_cb,
++        ring_indication_cb,
++        unknown_event_cb,
++};
++
++// ---- commands from clients ----
++
++void run_command(const std::string& line) {
++  std::istringstream in(line);
++  std::string cmd, addr;
++  in >> cmd >> addr;
++  auto parsed = RawAddress::FromString(addr);
++  if (!parsed) {
++    log::warn("HF client: bad command '{}'", line);
++    return;
++  }
++  RawAddress a = *parsed;
++  std::string arg;
++  in >> arg;
++  std::string rest;
++  std::getline(in, rest);
++  if (!rest.empty() && rest[0] == ' ') {
++    rest.erase(0, 1);
++  }
++  log::info("HF client command: {}", line);
++  // The interface belongs to the JNI thread, as on Android.
++  do_in_jni_thread(base::BindOnce(
++          [](std::string cmd, RawAddress a, std::string arg, std::string rest) {
++            if (g_hf == nullptr) {
++              return;
++            }
++            BtStatus st = BtifStatus();
++            if (cmd == "connect") {
++              st = g_hf->connect(a);
++            } else if (cmd == "disconnect") {
++              st = g_hf->disconnect(a);
++            } else if (cmd == "audio") {
++              st = arg == "off" ? g_hf->disconnect_audio(a) : g_hf->connect_audio(a);
++            } else if (cmd == "answer") {
++              st = g_hf->handle_call_action(a, BTHF_CLIENT_CALL_ACTION_ATA, 0);
++            } else if (cmd == "hangup") {
++              st = g_hf->handle_call_action(a, BTHF_CLIENT_CALL_ACTION_CHUP, 0);
++            } else if (cmd == "dial") {
++              st = g_hf->dial(a, arg.empty() ? nullptr : arg.c_str());
++            } else if (cmd == "dtmf" && !arg.empty()) {
++              st = g_hf->send_dtmf(a, arg[0]);
++            } else if (cmd == "volume" && !rest.empty()) {
++              st = g_hf->volume_control(
++                      a, arg == "mic" ? BTHF_CLIENT_VOLUME_TYPE_MIC : BTHF_CLIENT_VOLUME_TYPE_SPK,
++                      atoi(rest.c_str()));
++            } else if (cmd == "query_calls") {
++              st = g_hf->query_current_calls(a);
++            } else if (cmd == "chld" && !arg.empty()) {
++              st = g_hf->handle_call_action(a, static_cast<bthf_client_call_action_t>(atoi(arg.c_str())),
++                                            rest.empty() ? 0 : atoi(rest.c_str()));
++            } else {
++              log::warn("HF client: unknown command {}", cmd);
++              return;
++            }
++            if (!st.isSuccess()) {
++              log::warn("HF client: {} {} failed", cmd, a);
++            }
++          },
++          cmd, a, arg, rest));
++}
++
++void open_listener() {
++  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++  if (fd < 0) {
++    log::error("HF client socket: {}", strerror(errno));
++    return;
++  }
++  struct sockaddr_un addr = {};
++  addr.sun_family = AF_UNIX;
++  strncpy(addr.sun_path, FLOSS_HF_CLIENT_PATH, sizeof(addr.sun_path) - 1);
++  unlink(FLOSS_HF_CLIENT_PATH);
++  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 4) < 0) {
++    log::error("HF client socket {}: {}", FLOSS_HF_CLIENT_PATH, strerror(errno));
++    close(fd);
++    return;
++  }
++  chmod(FLOSS_HF_CLIENT_PATH, 0770);
++  if (struct group* grp = getgrnam(FLOSS_HF_CLIENT_GROUP)) {
++    if (chown(FLOSS_HF_CLIENT_PATH, -1, grp->gr_gid) < 0) {
++      log::warn("chown {}: {}", FLOSS_HF_CLIENT_PATH, strerror(errno));
++    }
++  }
++  g_listen_fd = fd;
++}
++
++void serve() {
++  std::map<int, std::string> partial;
++  while (true) {
++    std::vector<struct pollfd> fds = {{g_wake_fd, POLLIN, 0}, {g_listen_fd, POLLIN, 0}};
++    {
++      std::lock_guard<std::mutex> lock(g_lock);
++      for (int c : g_clients) {
++        fds.push_back({c, POLLIN, 0});
++      }
++    }
++    if (poll(fds.data(), fds.size(), -1) < 0) {
++      if (errno == EINTR) {
++        continue;
++      }
++      log::error("HF client poll: {}", strerror(errno));
++      return;
++    }
++    if (fds[0].revents) {
++      return;  // stop
++    }
++    if (fds[1].revents & POLLIN) {
++      int c = accept4(g_listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
++      if (c >= 0) {
++        std::lock_guard<std::mutex> lock(g_lock);
++        std::vector<int> dead;
++        send_line(c, "hello 1\n", &dead);
++        for (auto& [a, p] : g_phones) {
++          for (auto& l : state_lines(a, p)) {
++            send_line(c, l + "\n", &dead);
++          }
++        }
++        if (dead.empty()) {
++          g_clients.push_back(c);
++        } else {
++          close(c);
++        }
++      }
++    }
++    for (size_t i = 2; i < fds.size(); i++) {
++      if (!fds[i].revents) {
++        continue;
++      }
++      int c = fds[i].fd;
++      char buf[512];
++      ssize_t n = recv(c, buf, sizeof(buf), MSG_DONTWAIT);
++      if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR))) {
++        partial.erase(c);
++        std::lock_guard<std::mutex> lock(g_lock);
++        drop_clients({c});
++        continue;
++      }
++      if (n <= 0) {
++        continue;
++      }
++      std::string& s = partial[c];
++      s.append(buf, n);
++      size_t nl;
++      while ((nl = s.find('\n')) != std::string::npos) {
++        std::string line = s.substr(0, nl);
++        s.erase(0, nl + 1);
++        if (!line.empty()) {
++          run_command(line);
++        }
++      }
++      if (s.size() > 4096) {
++        s.clear();
++      }
++    }
++  }
++}
++
++}  // namespace
++
++// From HeadsetInterface::Init, on the JNI thread.
++void floss_hf_client_start() {
++  if (g_started || !os::GetSystemPropertyBool("bluetooth.profile.hfp.hf.enabled", false)) {
++    return;
++  }
++  g_hf = btif_hf_client_get_interface();
++  if (!g_hf->init(&g_callbacks).isSuccess()) {
++    log::error("HF client: init failed");
++    g_hf = nullptr;
++    return;
++  }
++  open_listener();
++  g_wake_fd = eventfd(0, EFD_CLOEXEC);
++  if (g_listen_fd >= 0 && g_wake_fd >= 0) {
++    g_thread = std::thread(serve);
++  }
++  g_started = true;
++  log::info("HF client enabled beside the audio gateway, at {}", FLOSS_HF_CLIENT_PATH);
++}
++
++void floss_hf_client_stop() {
++  if (!g_started) {
++    return;
++  }
++  g_started = false;
++  if (g_thread.joinable()) {
++    uint64_t one = 1;
++    if (write(g_wake_fd, &one, sizeof(one)) < 0) {
++      log::warn("HF client: wake: {}", strerror(errno));
++    }
++    g_thread.join();
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_lock);
++    for (int c : g_clients) {
++      close(c);
++    }
++    g_clients.clear();
++    g_phones.clear();
++  }
++  if (g_listen_fd >= 0) {
++    close(g_listen_fd);
++    unlink(FLOSS_HF_CLIENT_PATH);
++    g_listen_fd = -1;
++  }
++  if (g_wake_fd >= 0) {
++    close(g_wake_fd);
++    g_wake_fd = -1;
++  }
++  if (g_hf) {
++    g_hf->cleanup();
++    g_hf = nullptr;
++  }
++}

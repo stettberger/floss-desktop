@@ -130,6 +130,7 @@ EOF
     <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
     <allow send_interface="org.chromium.bluetooth.SocketManagerCallback"/>
     <allow send_interface="org.chromium.bluetooth.BluetoothCallback"/>
+    <allow send_interface="org.chromium.bluetooth.BatteryProviderCallback"/>
   </policy>
 </busconfig>
 EOF
@@ -180,6 +181,12 @@ RuntimeDirectory=mmc/sockets
 Restart=on-failure
 EOF
     install -d -m 0700 "$STATE/system"
+    # The phone roles (our patches): music from the phone (A2DP sink) and
+    # calls through it (HFP hands-free). /var/lib/bluetooth comes back from
+    # the backup on "down", this file with it.
+    install -d -m 0755 /var/lib/bluetooth/sysprops.conf.d
+    printf '[Sysprops]\nbluetooth.profile.a2dp.sink.enabled=true\nbluetooth.profile.hfp.hf.enabled=true\n' \
+        > /var/lib/bluetooth/sysprops.conf.d/try-floss.conf
     install -d -m 0755 /run/bluetooth
     # Floss creates its PCM sockets here with mode 0770 and gives them to
     # group bluetooth-audio if that exists; otherwise the setgid directory

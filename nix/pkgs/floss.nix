@@ -49,6 +49,14 @@ clangStdenv.mkDerivation {
     # AAC (bt_nonstandard_codecs): Linux stubs for the vendor codecs Floss
     # references but only implements on Android (LHDC V5, getTrackBitRate).
     ../patches/floss-aac-build.patch
+    # A2DP sink (music from a phone) on Linux: lifts the __ANDROID__ gates
+    # in btif_av and writes the decoded PCM to a Unix socket that
+    # floss-desktop-user reads.
+    ../patches/floss-a2dp-sink.patch
+    # Hands-free role (calls through a phone): starts Floss' HF client
+    # beside the audio gateway, carries its SCO over HCI, and serves it on a
+    # Unix socket that floss-desktop-user uses (system/btif/src/floss_hf_client.cc).
+    ../patches/floss-hf-client.patch
   ];
 
   postPatch = ''

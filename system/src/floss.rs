@@ -49,6 +49,24 @@ fn uuids(list: Vec<Vec<u8>>) -> Vec<String> {
     list.iter().filter_map(|u| uuid_string(u)).collect()
 }
 
+/// HFP audio gateway: the device is a phone.
+const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
+/// Floss' HF client (our patch, nix/patches/floss-hf-client.patch).
+const HF_CLIENT_SOCKET: &str = "/var/run/bluetooth/audio/.hf_client";
+
+/// Floss' ConnectAllEnabledProfiles leaves out the hands-free role: tell
+/// its HF client directly ("connect ADDR" / "disconnect ADDR"). False if
+/// it is not there (a Floss without the patch, or the role off).
+async fn hf_client(cmd: &str, addr: Address) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let Ok(mut s) = tokio::net::UnixStream::connect(HF_CLIENT_SOCKET).await else { return false };
+    let ok = s.write_all(format!("{cmd} {addr}\n").as_bytes()).await.is_ok();
+    // Let the stack read the line before the connection goes away.
+    let _ = s.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    ok
+}
+
 fn floss_err(e: zbus::Error, what: &str) -> BluezError {
     BluezError::Failed(format!("{what}: {e}"))
 }
@@ -612,18 +630,27 @@ impl Backend for Floss {
 
     fn connect(&self, hci: i32, addr: Address) -> BoxFut<'_, ()> {
         Box::pin(async move {
-            let status = self
-                .adapter(hci)
-                .await?
+            let a = self.adapter(hci).await?;
+            let phone = uuids(a.get_remote_uuids(dev_dict(addr)).await.unwrap_or_default())
+                .iter()
+                .any(|u| u == HFP_AG_UUID);
+            let hf = phone && hf_client("connect", addr).await;
+            if hf {
+                info!("{addr}: hands-free connect");
+            }
+            let status = a
                 .connect_all_enabled_profiles(dev_dict(addr))
                 .await
                 .map_err(|e| floss_err(e, "ConnectAllEnabledProfiles"))?;
-            if status == 0 { Ok(()) } else { Err(from_bt_status(status, "connect")) }
+            // A phone has none of the profiles Floss connects itself.
+            if status == 0 || hf { Ok(()) } else { Err(from_bt_status(status, "connect")) }
         })
     }
 
     fn disconnect(&self, hci: i32, addr: Address) -> BoxFut<'_, ()> {
         Box::pin(async move {
+            // Harmless for a device that is no phone.
+            hf_client("disconnect", addr).await;
             let ok = self
                 .adapter(hci)
                 .await?

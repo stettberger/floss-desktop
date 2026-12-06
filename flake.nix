@@ -31,6 +31,12 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        # An emulated phone plays to Floss' A2DP sink -> floss-desktop-user
+        # -> PipeWire.
+        phone = import ./nix/tests/phone.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
       };
     };
 }

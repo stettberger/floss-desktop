@@ -142,7 +142,7 @@ a PipeWire client in Rust ([user/](user/)).
       not) *(verify)*.
       → SBC and AAC (MMC + FFmpeg); aptX, LDAC, Opus only stubs.
 - [ ] Codec choice in the UI through the Floss API.
-- [ ] Test the A2DP sink role *(verify)*.
+- [x] Test the A2DP sink role (VM test `phone`).
 - [x] Absolute volume (AVRCP) ↔ PipeWire volume.
 - [x] Latency/delay reporting to PipeWire.
       → ProcessLatency with a controlled buffer; Delay Report if the headphones send one.
@@ -182,10 +182,10 @@ a PipeWire client in Rust ([user/](user/)).
 ## 5. Open questions
 - [ ] PAN/tethering in Floss on Linux? (Wish: internet over the Pixel,
       `Network1` in the shim, NetworkManager)
-- [ ] Phone audio on the laptop: A2DP sink and HFP as a hands-free unit
-      (PC as speaker/headset for the phone); A2DP sink is missing from the
-      default build. HFP HF would also bring the phone's battery level
-      (under BlueZ, PipeWire reports it through `BatteryProvider1`).
+- [x] Phone audio on the laptop: A2DP sink and HFP as a hands-free unit,
+      with the phone's battery level (patches `floss-a2dp-sink`,
+      `floss-hf-client`; VM test `phone`, Dec 6). Open: real phone, echo
+      cancellation, AVRCP controller for the sink.
 - [ ] Battery level of the Keychron K5 Pro: Its HID descriptor has no
       Battery Strength usage and it offers only the HID service (0x1124), so
       neither kernel `power_supply` nor Floss' BAS. Find out whether BlueZ

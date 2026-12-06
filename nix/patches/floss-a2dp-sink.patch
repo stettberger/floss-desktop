@@ -1,0 +1,359 @@
+diff --git a/system/btif/src/btif_a2dp_sink.cc b/system/btif/src/btif_a2dp_sink.cc
+index f8629dc..e4f1131 100644
+--- a/system/btif/src/btif_a2dp_sink.cc
++++ b/system/btif/src/btif_a2dp_sink.cc
+@@ -217,7 +217,7 @@ static void btif_a2dp_sink_startup_delayed() {
+ 
+ static void btif_a2dp_sink_on_decode_complete([[maybe_unused]] uint8_t* data,
+                                               [[maybe_unused]] uint32_t len) {
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TARGET_FLOSS)  // Floss: PCM to a socket
+   BtifAvrcpAudioTrackWriteData(btif_a2dp_sink_cb.audio_track, reinterpret_cast<void*>(data), len);
+ #endif
+ }
+@@ -277,7 +277,7 @@ static bool btif_a2dp_sink_initialize_a2dp_control_block(const RawAddress& peer_
+   btif_a2dp_sink_cb.bits_per_sample = bits_per_sample;
+   btif_a2dp_sink_cb.channel_count = channel_count;
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TARGET_FLOSS)  // Floss: PCM to a socket
+   // Release a previous track if already present.
+   // The track cannot always be reused because the PCM configuration
+   // varies based on the AVDTP codec configuration.
+@@ -473,7 +473,7 @@ static void btif_a2dp_sink_audio_handle_stop_decoding() {
+ 
+   {
+     LockGuard lock(g_mutex);
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TARGET_FLOSS)  // Floss: PCM to a socket
+     BtifAvrcpAudioTrackPause(btif_a2dp_sink_cb.audio_track);
+ #endif
+   }
+@@ -486,7 +486,7 @@ static void btif_decode_alarm_cb(void* /* context */) {
+ static void btif_a2dp_sink_clear_track_event() {
+   log::info("");
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TARGET_FLOSS)  // Floss: PCM to a socket
+   void* audio_track = nullptr;
+ 
+   {
+@@ -509,7 +509,7 @@ static void btif_a2dp_sink_audio_handle_start_decoding() {
+     return;  // Already started decoding
+   }
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TARGET_FLOSS)  // Floss: PCM to a socket
+   BtifAvrcpAudioTrackStart(btif_a2dp_sink_cb.audio_track);
+ #endif
+ 
+@@ -688,7 +688,7 @@ void btif_a2dp_sink_set_audio_track_gain(float gain) {
+   log::debug("set gain to {:f}", gain);
+   LockGuard lock(g_mutex);
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TARGET_FLOSS)  // Floss: PCM to a socket
+   BtifAvrcpSetAudioTrackGain(btif_a2dp_sink_cb.audio_track, gain);
+ #endif
+ }
+diff --git a/system/btif/src/btif_av.cc b/system/btif/src/btif_av.cc
+index 3d2a723..f1639bb 100644
+--- a/system/btif/src/btif_av.cc
++++ b/system/btif/src/btif_av.cc
+@@ -1203,6 +1203,16 @@ bool BtifAvPeer::IsConnected() const {
+          (state == BtifAvStateMachine::kStateStarted);
+ }
+ 
++#ifndef __ANDROID__
++// Floss has no A2DP sink in its Rust layer. With the sysprop
++// bluetooth.profile.a2dp.sink.enabled, the sink role runs here on its own
++// beside the source role: phones connect to it, the decoded PCM goes to
++// /var/run/bluetooth/audio/.a2dp_sink_data (btif_avrcp_audio_track_linux.cc),
++// and audio focus is always granted.
++static void floss_sink_start();
++static void floss_sink_stop();
++#endif
++
+ BtifAvSource::~BtifAvSource() { CleanupAllPeers(); }
+ 
+ void BtifAvSource::Init(btav_source_callbacks_t* callbacks, int max_connected_audio_devices,
+@@ -1242,6 +1252,9 @@ void BtifAvSource::Init(btav_source_callbacks_t* callbacks, int max_connected_au
+ 
+   enabled_ = true;
+   btif_enable_service(BTA_A2DP_SOURCE_SERVICE_ID);
++#ifndef __ANDROID__
++  floss_sink_start();
++#endif
+   complete_promise.set_value(BtifStatus());
+ }
+ 
+@@ -1251,6 +1264,9 @@ void BtifAvSource::Cleanup() {
+     return;
+   }
+   enabled_ = false;
++#ifndef __ANDROID__
++  floss_sink_stop();
++#endif
+ 
+   btif_queue_cleanup(UUID_SERVCLASS_AUDIO_SOURCE);
+ 
+@@ -3538,7 +3554,8 @@ static bool is_a2dp_source_property_enabled(void) {
+ #ifdef __ANDROID__
+   return android::sysprop::BluetoothProperties::isProfileA2dpSourceEnabled().value_or(false);
+ #else
+-  return false;
++  // Floss: the source role is always on.
++  return true;
+ #endif
+ }
+ 
+@@ -3546,7 +3563,9 @@ static bool is_a2dp_sink_property_enabled(void) {
+ #ifdef __ANDROID__
+   return android::sysprop::BluetoothProperties::isProfileA2dpSinkEnabled().value_or(false);
+ #else
+-  return false;
++  // Floss: the sink role (a phone plays to this machine) beside the source
++  // role, if the sysprop asks for it.
++  return bluetooth::os::GetSystemPropertyBool("bluetooth.profile.a2dp.sink.enabled", false);
+ #endif
+ }
+ bool btif_av_src_sink_coexist_enabled(void) {
+@@ -4525,3 +4544,56 @@ std::string btav_a2dp_codec_info_t::ToString() const {
+ 
+   return result_string;
+ }
++
++#ifndef __ANDROID__
++static bool floss_sink_started = false;
++
++static void floss_sink_connection_state_cb(const RawAddress& bd_addr, btav_connection_state_t state,
++                                           const btav_error_t& /* error */) {
++  log::info("A2DP sink peer {}: connection state {}", bd_addr, static_cast<int>(state));
++}
++
++static void floss_sink_audio_state_cb(const RawAddress& bd_addr, btav_audio_state_t state) {
++  log::info("A2DP sink peer {}: audio state {}", bd_addr, static_cast<int>(state));
++}
++
++static void floss_sink_audio_config_cb(const RawAddress& bd_addr, uint32_t sample_rate,
++                                       uint8_t channel_count) {
++  log::info("A2DP sink peer {}: {} Hz, {} channels", bd_addr, sample_rate, channel_count);
++}
++
++static btav_sink_callbacks_t floss_sink_callbacks = {
++        sizeof(btav_sink_callbacks_t),
++        floss_sink_connection_state_cb,
++        floss_sink_audio_state_cb,
++        floss_sink_audio_config_cb,
++};
++
++// Runs on the main thread, from BtifAvSource::Init, so it calls
++// BtifAvSink::Init directly instead of btif_av_sink_init (which would wait
++// for the main thread).
++static void floss_sink_start() {
++  if (floss_sink_started || !is_a2dp_sink_property_enabled()) {
++    return;
++  }
++  std::promise<BtStatus> promise;
++  auto done = promise.get_future();
++  btif_av_sink.Init(&floss_sink_callbacks, 1, std::move(promise));
++  if (!done.get().isSuccess()) {
++    log::error("A2DP sink: init failed");
++    return;
++  }
++  floss_sink_started = true;
++  btif_a2dp_sink_set_focus_state_req(BTIF_A2DP_SINK_FOCUS_GRANTED);
++  log::info("A2DP sink enabled beside the source");
++}
++
++static void floss_sink_stop() {
++  if (!floss_sink_started) {
++    return;
++  }
++  floss_sink_started = false;
++  btif_av_sink.Cleanup();
++}
++#endif  // __ANDROID__
++
+diff --git a/system/btif/src/btif_avrcp_audio_track_linux.cc b/system/btif/src/btif_avrcp_audio_track_linux.cc
+index ef81dbe..5538558 100644
+--- a/system/btif/src/btif_avrcp_audio_track_linux.cc
++++ b/system/btif/src/btif_avrcp_audio_track_linux.cc
+@@ -14,23 +14,171 @@
+  * limitations under the License.
+  */
+ 
++// Floss: the A2DP sink's "audio track" is a Unix socket. The stack listens on
++// A2DP_SINK_DATA_PATH; one client at a time reads the decoded PCM. Each
++// connection starts with a 24-byte header: A2DP_SINK_HEADER_MAGIC, sample
++// rate, bits per sample and channel count (each a uint32 in host byte order),
++// then the phone's address (6 bytes, most significant first) and 2 bytes of
++// padding. Interleaved PCM follows. When the stream's format changes or the stream ends,
++// the stack closes the connection; the client connects again for the next
++// stream. Data the client does not take in time is dropped, never queued.
++
+ #include "btif_avrcp_audio_track.h"
+ 
+-void* BtifAvrcpAudioTrackCreate(int /* trackFreq */, int /* bits_per_sample */,
+-                                int /* channelType */) {
+-  return nullptr;
++#include <bluetooth/log.h>
++
++#include "btif/include/btif_av.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <grp.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <mutex>
++
++namespace {
++
++constexpr char A2DP_SINK_DATA_PATH[] = "/var/run/bluetooth/audio/.a2dp_sink_data";
++constexpr char A2DP_SINK_DATA_GROUP[] = "bluetooth-audio";
++constexpr uint32_t A2DP_SINK_HEADER_MAGIC = 0x4b4e5346;  // "FSNK"
++// How long a write may wait for the rest of a partly written buffer.
++constexpr int PARTIAL_WRITE_TIMEOUT_MS = 20;
++
++struct Track {
++  uint32_t rate;
++  uint32_t bits;
++  uint32_t channels;
++};
++
++std::mutex g_lock;
++int g_listen_fd = -1;
++int g_client_fd = -1;
++bool g_header_sent = false;
++
++void close_client() {
++  if (g_client_fd >= 0) {
++    close(g_client_fd);
++    g_client_fd = -1;
++  }
++  g_header_sent = false;
++}
++
++void open_listener() {
++  if (g_listen_fd >= 0) {
++    return;
++  }
++  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++  if (fd < 0) {
++    bluetooth::log::error("A2DP sink socket: {}", strerror(errno));
++    return;
++  }
++  struct sockaddr_un addr = {};
++  addr.sun_family = AF_UNIX;
++  strncpy(addr.sun_path, A2DP_SINK_DATA_PATH, sizeof(addr.sun_path) - 1);
++  unlink(A2DP_SINK_DATA_PATH);
++  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 1) < 0) {
++    bluetooth::log::error("A2DP sink socket {}: {}", A2DP_SINK_DATA_PATH, strerror(errno));
++    close(fd);
++    return;
++  }
++  chmod(A2DP_SINK_DATA_PATH, 0770);
++  if (struct group* grp = getgrnam(A2DP_SINK_DATA_GROUP)) {
++    if (chown(A2DP_SINK_DATA_PATH, -1, grp->gr_gid) < 0) {
++      bluetooth::log::warn("chown {}: {}", A2DP_SINK_DATA_PATH, strerror(errno));
++    }
++  }
++  g_listen_fd = fd;
++  bluetooth::log::info("A2DP sink PCM at {}", A2DP_SINK_DATA_PATH);
++}
++
++// Writes all of buf, waiting briefly for the client; false if the client is
++// too slow or gone.
++bool write_all(const uint8_t* buf, size_t len, bool drop_if_full) {
++  size_t done = 0;
++  while (done < len) {
++    ssize_t n = send(g_client_fd, buf + done, len - done, MSG_DONTWAIT | MSG_NOSIGNAL);
++    if (n > 0) {
++      done += n;
++      continue;
++    }
++    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++      // Nothing written yet: dropping the whole buffer keeps frames aligned.
++      if (done == 0 && drop_if_full) {
++        return true;
++      }
++      struct pollfd p = {g_client_fd, POLLOUT, 0};
++      if (poll(&p, 1, PARTIAL_WRITE_TIMEOUT_MS) > 0) {
++        continue;
++      }
++    }
++    return false;
++  }
++  return true;
++}
++
++}  // namespace
++
++void* BtifAvrcpAudioTrackCreate(int trackFreq, int bitsPerSample, int channelCount) {
++  std::lock_guard<std::mutex> lock(g_lock);
++  open_listener();
++  // A new stream: the client starts over and gets the new format.
++  close_client();
++  bluetooth::log::info("A2DP sink track: {} Hz, {} bit, {} channels", trackFreq, bitsPerSample,
++                       channelCount);
++  return new Track{static_cast<uint32_t>(trackFreq), static_cast<uint32_t>(bitsPerSample),
++                   static_cast<uint32_t>(channelCount)};
+ }
+ 
+ void BtifAvrcpAudioTrackStart(void* /* handle */) {}
+ 
+ void BtifAvrcpAudioTrackStop(void* /* handle */) {}
+ 
+-void BtifAvrcpAudioTrackDelete(void* /* handle */) {}
++void BtifAvrcpAudioTrackDelete(void* handle) {
++  if (handle == nullptr) {
++    return;
++  }
++  std::lock_guard<std::mutex> lock(g_lock);
++  close_client();
++  delete static_cast<Track*>(handle);
++}
+ 
+ void BtifAvrcpAudioTrackPause(void* /* handle */) {}
+ 
+ void BtifAvrcpSetAudioTrackGain(void* /* handle */, float /* gain */) {}
+ 
+-int BtifAvrcpAudioTrackWriteData(void* /* handle */, void* /* audioBuffer */, int /* bufferlen */) {
+-  return 0;
++int BtifAvrcpAudioTrackWriteData(void* handle, void* audioBuffer, int bufferLength) {
++  if (handle == nullptr || bufferLength <= 0) {
++    return 0;
++  }
++  std::lock_guard<std::mutex> lock(g_lock);
++  if (g_client_fd < 0 && g_listen_fd >= 0) {
++    g_client_fd = accept4(g_listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
++    g_header_sent = false;
++  }
++  if (g_client_fd < 0) {
++    return bufferLength;  // nobody listens
++  }
++  if (!g_header_sent) {
++    auto* t = static_cast<Track*>(handle);
++    uint8_t header[24] = {};
++    uint32_t fields[4] = {A2DP_SINK_HEADER_MAGIC, t->rate, t->bits, t->channels};
++    memcpy(header, fields, sizeof(fields));
++    RawAddress peer = btif_av_sink_active_peer();
++    memcpy(header + sizeof(fields), peer.address.data(), 6);
++    if (!write_all(header, sizeof(header), false)) {
++      close_client();
++      return bufferLength;
++    }
++    g_header_sent = true;
++  }
++  if (!write_all(static_cast<uint8_t*>(audioBuffer), bufferLength, true)) {
++    bluetooth::log::info("A2DP sink: client gone or too slow");
++    close_client();
++  }
++  return bufferLength;
+ }

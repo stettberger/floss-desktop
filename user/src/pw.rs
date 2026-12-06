@@ -1,5 +1,6 @@
 //! The PipeWire half: per headset one `Audio/Sink` node, and with HFP one
-//! `Audio/Source` node for its microphone.
+//! `Audio/Source` node for its microphone; a playback stream while a phone
+//! plays to us.
 
 use crate::latency::{self, Flow, RateControl};
 use crate::volume;
@@ -123,6 +124,9 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
         .register();
 
     let nodes: Rc<RefCell<HashMap<String, Node>>> = Rc::default();
+    let phone: Rc<RefCell<Option<Stream>>> = Rc::default();
+    // A call through a phone: playback (the caller) and capture (us).
+    let calls: Rc<RefCell<HashMap<String, (Stream, Stream)>>> = Rc::default();
     let _rx = cmds.attach(mainloop.loop_(), {
         let nodes = nodes.clone();
         let core = core.clone();
@@ -189,6 +193,42 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
                 for (addr, n) in nodes.borrow_mut().drain() {
                     log::info!("removing nodes for {addr}");
                     n.disconnect();
+                }
+            }
+            Cmd::PhoneStart { addr, name, rate, channels, ring } => {
+                if let Some(old) = phone.borrow_mut().take() {
+                    let _ = old.stream.disconnect();
+                }
+                let kind = Playback::Music;
+                match make_playback(&core, kind, &addr, &name, rate, channels, ring) {
+                    Ok(s) => *phone.borrow_mut() = Some(s),
+                    Err(e) => log::error!("phone stream for {addr}: {e}"),
+                }
+            }
+            Cmd::PhoneStop => {
+                if let Some(old) = phone.borrow_mut().take() {
+                    let _ = old.stream.disconnect();
+                }
+            }
+            Cmd::CallStart { addr, name, down, up } => {
+                if let Some((a, b)) = calls.borrow_mut().remove(&addr) {
+                    let _ = a.stream.disconnect();
+                    let _ = b.stream.disconnect();
+                }
+                let made = make_playback(&core, Playback::Call, &addr, &name, MIC_RATE, 1, down)
+                    .and_then(|p| Ok((p, make_capture(&core, &addr, &name, up)?)));
+                match made {
+                    Ok(pair) => {
+                        calls.borrow_mut().insert(addr, pair);
+                    }
+                    Err(e) => log::error!("call streams for {addr}: {e}"),
+                }
+            }
+            Cmd::CallStop { addr } => {
+                if let Some((a, b)) = calls.borrow_mut().remove(&addr) {
+                    let _ = a.stream.disconnect();
+                    let _ = b.stream.disconnect();
+                    log::info!("call streams for {addr} gone");
                 }
             }
         }
@@ -542,6 +582,170 @@ fn make_sink(
     )?;
     latency::set_process_latency(&stream, flow.total(headset_default));
     Ok((Stream { _listener: listener, stream }, ring, flow))
+}
+
+/// What a phone sends us, as a playback stream like any app's: WirePlumber
+/// links it to the default output and the mixer shows it with the phone's
+/// name.
+#[derive(Clone, Copy, PartialEq)]
+enum Playback {
+    /// Music (A2DP sink).
+    Music,
+    /// The caller's voice (HF client, SCO).
+    Call,
+}
+
+impl Playback {
+    /// The stream starts handing out samples once this much is there (in
+    /// ms), and drops the oldest beyond twice that. The phone sends music
+    /// in bursts of a few packets; SCO comes steadily every 7.5 ms.
+    fn prefill_ms(self) -> usize {
+        match self {
+            Playback::Music => 80,
+            Playback::Call => 40,
+        }
+    }
+}
+
+fn make_playback(
+    core: &pw::core::CoreRc,
+    kind: Playback,
+    addr: &str,
+    name: &str,
+    rate: u32,
+    channels: u32,
+    mut cons: ringbuf::HeapCons<u8>,
+) -> Result<Stream, pw::Error> {
+    let (prefix, role, media_name, profile) = match kind {
+        Playback::Music => ("floss_phone", "Music", "Bluetooth audio", "a2dp-sink"),
+        Playback::Call => ("floss_call", "Communication", "Call", "hfp-hf"),
+    };
+    let node_name = format!("{prefix}.{}", addr.replace(':', "_"));
+    let mut props = PropertiesBox::new();
+    for (k, v) in [
+        (*pw::keys::MEDIA_TYPE, "Audio"),
+        (*pw::keys::MEDIA_CATEGORY, "Playback"),
+        (*pw::keys::MEDIA_ROLE, role),
+        (*pw::keys::NODE_NAME, &node_name),
+        (*pw::keys::NODE_DESCRIPTION, name),
+        (*pw::keys::APP_NAME, name),
+        ("application.icon_name", "phone"),
+        ("media.name", media_name),
+        ("api.floss.address", addr),
+        ("api.floss.profile", profile),
+        (*pw::keys::NODE_AUTOCONNECT, "true"),
+    ] {
+        props.insert(k, v);
+    }
+    let frame = 2 * channels as usize;
+    let prefill = rate as usize * frame * kind.prefill_ms() / 1000 / frame * frame;
+    let stream = StreamRc::new(core.clone(), "floss-phone", props)?;
+    let mut primed = false;
+    let a = addr.to_string();
+    let listener = stream
+        .add_local_listener_with_user_data(())
+        .state_changed(move |_, _, old, new| log::debug!("{a} phone stream: {old:?} -> {new:?}"))
+        .process(move |stream, _| {
+            let Some(mut buf) = stream.dequeue_buffer() else { return };
+            let requested = buf.requested() as usize;
+            let Some(d) = buf.datas_mut().first_mut() else { return };
+            let Some(data) = d.data() else { return };
+            let mut n = data.len() / frame * frame;
+            if requested > 0 {
+                n = n.min(requested * frame);
+            }
+            // Clocks drift: keep the ring near the prefill.
+            let queued = cons.occupied_len();
+            if queued > 2 * prefill {
+                cons.skip((queued - prefill) / frame * frame);
+            }
+            if !primed && cons.occupied_len() >= prefill {
+                primed = true;
+            }
+            let got = if primed { cons.pop_slice(&mut data[..n]) / frame * frame } else { 0 };
+            if got < n {
+                data[got..n].fill(0);
+                primed = false;
+            }
+            let chunk = d.chunk_mut();
+            *chunk.offset_mut() = 0;
+            *chunk.stride_mut() = frame as i32;
+            *chunk.size_mut() = n as u32;
+        })
+        .register()?;
+    let positions: &[u32] = if channels == 1 {
+        &[spa::sys::SPA_AUDIO_CHANNEL_MONO]
+    } else {
+        &[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR]
+    };
+    let bytes = format_param(rate, positions)?;
+    let mut params = [spa::pod::Pod::from_bytes(&bytes).ok_or(pw::Error::CreationFailed)?];
+    stream.connect(
+        spa::utils::Direction::Output,
+        None,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
+    log::info!("{node_name} ({name}) in PipeWire");
+    Ok(Stream { _listener: listener, stream })
+}
+
+/// Our side of a call through a phone: the default microphone, like a
+/// softphone's capture stream. PipeWire converts to S16LE RATE stereo,
+/// which the SCO thread takes.
+fn make_capture(
+    core: &pw::core::CoreRc,
+    addr: &str,
+    name: &str,
+    mut prod: ringbuf::HeapProd<u8>,
+) -> Result<Stream, pw::Error> {
+    let node_name = format!("floss_call_mic.{}", addr.replace(':', "_"));
+    let mut props = PropertiesBox::new();
+    for (k, v) in [
+        (*pw::keys::MEDIA_TYPE, "Audio"),
+        (*pw::keys::MEDIA_CATEGORY, "Capture"),
+        (*pw::keys::MEDIA_ROLE, "Communication"),
+        (*pw::keys::NODE_NAME, &node_name),
+        (*pw::keys::NODE_DESCRIPTION, name),
+        (*pw::keys::APP_NAME, name),
+        ("application.icon_name", "phone"),
+        ("media.name", "Call"),
+        ("api.floss.address", addr),
+        ("api.floss.profile", "hfp-hf"),
+        (*pw::keys::NODE_AUTOCONNECT, "true"),
+    ] {
+        props.insert(k, v);
+    }
+    let stream = StreamRc::new(core.clone(), "floss-call-mic", props)?;
+    let a = addr.to_string();
+    let listener = stream
+        .add_local_listener_with_user_data(())
+        .state_changed(move |_, _, old, new| log::debug!("{a} call mic: {old:?} -> {new:?}"))
+        .process(move |stream, _| {
+            let Some(mut buf) = stream.dequeue_buffer() else { return };
+            let Some(d) = buf.datas_mut().first_mut() else { return };
+            let size = d.chunk().size() as usize;
+            let offset = d.chunk().offset() as usize;
+            let Some(data) = d.data() else { return };
+            let end = (offset + size).min(data.len());
+            let bytes = &data[offset.min(end)..end];
+            // A full ring means the phone is not taking it: drop the newest.
+            let whole = bytes.len() / FRAME * FRAME;
+            if prod.vacant_len() >= whole {
+                prod.push_slice(&bytes[..whole]);
+            }
+        })
+        .register()?;
+    let bytes = format_param(RATE, &[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR])?;
+    let mut params = [spa::pod::Pod::from_bytes(&bytes).ok_or(pw::Error::CreationFailed)?];
+    stream.connect(
+        spa::utils::Direction::Input,
+        None,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
+    log::info!("{node_name} ({name}) in PipeWire");
+    Ok(Stream { _listener: listener, stream })
 }
 
 /// The headset microphone. Recording from it is what starts a call.

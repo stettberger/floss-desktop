@@ -481,6 +481,307 @@ async def a2dp_headset(shared, with_hfp=False, with_aac=False):
     return dev
 
 
+PHONE_ADDRESS = "F0:F0:F0:F0:F0:03"
+PHONE_NAME = "bumble-phone"
+FLOSS_ADDRESS = "F0:F0:F0:F0:F0:00"
+PHONE_PLAY = "/run/bumble-phone-play"
+PHONE_SENT = "/run/bumble-phone-sent"
+
+
+async def a2dp_phone(shared):
+    """A BR/EDR phone with an A2DP source. Once Floss has bonded with it, a
+    path to a raw SBC file (44.1 kHz, joint stereo, 16 blocks, 8 subbands,
+    loudness) written to PHONE_PLAY makes it open AVDTP to Floss' sink and
+    stream that file in real time; the number of media packets sent goes to
+    PHONE_SENT, and the stream is closed at the end of the file."""
+    from bumble import a2dp, avdtp, smp
+    from bumble.device import DeviceConfiguration
+
+    ctrl = controller.Controller("phone", link=shared, public_address=PHONE_ADDRESS)
+    ctrl.lmp_features = (
+        F.EXTENDED_FEATURES
+        | F.ENCRYPTION
+        | F.EXTENDED_INQUIRY_RESPONSE
+        | F.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT
+        | F.SECURE_SIMPLE_PAIRING_HOST_SUPPORT
+        | SCO_FEATURES
+    )
+    config = DeviceConfiguration(
+        name=PHONE_NAME,
+        address=hci.Address(PHONE_ADDRESS),
+        classic_enabled=True,
+        classic_sc_enabled=False,  # see a2dp_headset
+        class_of_device=0x5A020C,  # phone, smartphone
+    )
+    dev = Device.from_config_with_hci(config, ctrl, ctrl)
+    dev.sdp_service_records = {0x00010001: a2dp.make_audio_source_service_sdp_records(0x00010001)}
+    phone_extra_services(dev)
+    await dev.power_on()
+    dev.l2cap_channel_manager.deregister_fixed_channel(smp.SMP_BR_CID)
+    await dev.set_discoverable(True)
+    await dev.set_connectable(True)
+    with open(PHONE_SENT, "w") as f:
+        f.write("0\n")
+
+    sbc = a2dp.SbcMediaCodecInformation
+    caps = avdtp.MediaCodecCapabilities(
+        media_type=avdtp.AVDTP_AUDIO_MEDIA_TYPE,
+        media_codec_type=a2dp.CodecType.SBC,
+        media_codec_information=sbc(
+            sampling_frequency=sbc.SamplingFrequency.SF_44100,
+            channel_mode=sbc.ChannelMode.JOINT_STEREO,
+            block_length=sbc.BlockLength.BL_16,
+            subbands=sbc.Subbands.S_8,
+            allocation_method=sbc.AllocationMethod.LOUDNESS,
+            minimum_bitpool_value=2,
+            maximum_bitpool_value=53,
+        ),
+    )
+
+    # Like a real phone, the AVDTP stream stays configured between songs:
+    # suspend at the end of a file, start again for the next.
+    av = {"stream": None, "source": None, "protocol": None}
+
+    def pump_for(path):
+        f = open(path, "rb")
+
+        async def read(n):
+            return f.read(n)
+
+        sent = 0
+        packets = a2dp.SbcPacketSource(read, av["protocol"].l2cap_channel.peer_mtu).packets
+
+        async def counted():
+            nonlocal sent
+            async for packet in packets:
+                sent += 1
+                if sent % 50 == 1:
+                    with open(PHONE_SENT, "w") as out:
+                        out.write(f"{sent}\n")
+                yield packet
+            with open(PHONE_SENT, "w") as out:
+                out.write(f"{sent}\n")
+            logger.info("phone: file done after %d packets", sent)
+
+        return avdtp.MediaPacketPump(counted())
+
+    async def play(path):
+        if av["stream"] is None:
+            conn = dev.find_connection_by_bd_addr(hci.Address(FLOSS_ADDRESS), transport=PhysicalTransport.BR_EDR)
+            if conn is None:
+                logger.info("phone: connecting to %s", FLOSS_ADDRESS)
+                conn = await dev.connect(FLOSS_ADDRESS, transport=PhysicalTransport.BR_EDR)
+                await conn.authenticate()
+                await conn.encrypt()
+            protocol = await avdtp.Protocol.connect(conn)
+            av["protocol"] = protocol
+            await protocol.discover_remote_endpoints()
+            sink = protocol.find_remote_sink_by_codec(avdtp.AVDTP_AUDIO_MEDIA_TYPE, a2dp.CodecType.SBC)
+            if sink is None:
+                logger.error("phone: Floss has no SBC sink")
+                return
+            pump = pump_for(path)
+            source = protocol.add_source(caps, pump)
+            stream = await protocol.create_stream(source, sink)
+            await stream.open()
+            av["stream"], av["source"] = stream, source
+        else:
+            pump = pump_for(path)
+            av["source"].packet_pump = pump
+        logger.info("phone: stream open, starting")
+        await av["stream"].start()
+        await pump.completed.wait()
+        await av["stream"].stop()
+        logger.info("phone: stream suspended")
+
+    async def watch():
+        while True:
+            await asyncio.sleep(0.5)
+            try:
+                path = open(PHONE_PLAY).read().strip()
+                os.unlink(PHONE_PLAY)
+            except FileNotFoundError:
+                continue
+            try:
+                await play(path)
+            except Exception:
+                logger.exception("phone: playing failed")
+
+    asyncio.create_task(watch())
+    logger.info("phone %s (%s): A2DP source ready", PHONE_ADDRESS, PHONE_NAME)
+    return dev
+
+
+PHONE_CMD = "/run/bumble-phone-cmd"
+PHONE_HFP = "/run/bumble-phone-hfp"
+PHONE_SCO_RX = "/run/bumble-phone-sco-rx"
+
+
+def phone_extra_services(dev):
+    """The phone's HFP audio gateway (CVSD). Commands, one line written to
+    PHONE_CMD at a time:
+      hfp               connect HFP to Floss (the phone starts it, as phones do)
+      battery N         battery indicator, 0..5
+      incoming NUMBER   a call comes in: ring with caller ID every 2 s
+      hangup            the far end hangs up
+    Events go to PHONE_HFP, one word per line: slc, answered, hung_up. When
+    the call is answered the phone opens SCO and sends a 600 Hz tone as the
+    caller's voice; what it receives goes to PHONE_SCO_RX as in hands_free."""
+    import math
+    import struct
+    from bumble import hfp, rfcomm
+
+    config = hfp.AgConfiguration(
+        supported_ag_features=[
+            hfp.AgFeature.REJECT_CALL,
+            hfp.AgFeature.ENHANCED_CALL_STATUS,
+            hfp.AgFeature.EXTENDED_ERROR_RESULT_CODES,
+        ],
+        supported_ag_indicators=[
+            hfp.AgIndicatorState.service(),
+            hfp.AgIndicatorState.call(),
+            hfp.AgIndicatorState.callsetup(),
+            hfp.AgIndicatorState.callheld(),
+            hfp.AgIndicatorState.signal(),
+            hfp.AgIndicatorState.roam(),
+            hfp.AgIndicatorState.battchg(),
+        ],
+        supported_hf_indicators=[],
+        supported_ag_call_hold_operations=[],
+        supported_audio_codecs=[hfp.AudioCodec.CVSD],
+    )
+    # The phone's own record; Floss does not need it to accept the phone.
+    dev.sdp_service_records[0x00010003] = hfp.make_ag_sdp_records(0x00010003, 1, config)
+    state = {"ag": None, "conn": None, "ringing": False, "sco": None}
+    for path, text in ((PHONE_HFP, ""), (PHONE_SCO_RX, "0 0\n")):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def event(word):
+        logger.info("phone: hfp %s", word)
+        with open(PHONE_HFP, "a") as f:
+            f.write(word + "\n")
+
+    async def connect_hfp():
+        conn = dev.find_connection_by_bd_addr(hci.Address(FLOSS_ADDRESS), transport=PhysicalTransport.BR_EDR)
+        if conn is None:
+            conn = await dev.connect(FLOSS_ADDRESS, transport=PhysicalTransport.BR_EDR)
+            await conn.authenticate()
+            await conn.encrypt()
+        state["conn"] = conn
+        record = await hfp.find_hf_sdp_record(conn)
+        if record is None:
+            logger.error("phone: Floss offers no hands-free service")
+            return
+        channel = record[0]
+        logger.info("phone: Floss hands-free on RFCOMM channel %d", channel)
+        mux = await rfcomm.Client(conn).start()
+        dlc = await mux.open_dlc(channel)
+        ag = hfp.AgProtocol(dlc, config)
+        state["ag"] = ag
+        ag.on("slc_complete", lambda: event("slc"))
+        ag.on("answer", lambda: asyncio.create_task(answered()))
+        ag.on("hang_up", lambda: asyncio.create_task(ended("hung_up")))
+
+    async def ring(number):
+        ag = state["ag"]
+        state["ringing"] = True
+        ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 1)
+        while state["ringing"]:
+            ag.send_ring()
+            if ag.cli_notification_enabled:
+                # Bumble's send_cli_notification leaves the number unquoted,
+                # which Floss (rightly, 27.007 7.6) does not parse.
+                ag.send_response(f'+CLIP: "{number}",145')
+            await asyncio.sleep(2)
+
+    async def answered():
+        ag = state["ag"]
+        state["ringing"] = False
+        ag.update_ag_indicator(hfp.AgIndicator.CALL, 1)
+        ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 0)
+        event("answered")
+        params = hfp.ESCO_PARAMETERS[hfp.DefaultCodecParameters.ESCO_CVSD_S3].asdict()
+        cls = hci.HCI_Enhanced_Setup_Synchronous_Connection_Command
+        names = {f.name for f in dataclasses.fields(cls)}
+        await dev.send_command(
+            cls(connection_handle=state["conn"].handle, **{k: v for k, v in params.items() if k in names})
+        )
+
+    async def ended(word):
+        ag = state["ag"]
+        was_ringing = state["ringing"]
+        state["ringing"] = False
+        if state["sco"] is not None:
+            await dev.send_command(
+                hci.HCI_Disconnect_Command(connection_handle=state["sco"], reason=hci.HCI_REMOTE_USER_TERMINATED_CONNECTION_ERROR)
+            )
+            state["sco"] = None
+        if was_ringing:
+            ag.update_ag_indicator(hfp.AgIndicator.CALL_SETUP, 0)
+        else:
+            ag.update_ag_indicator(hfp.AgIndicator.CALL, 0)
+        event(word)
+
+    rx = {"bytes": 0, "loud": 0}
+
+    def on_sco_connection(link):
+        logger.info("phone: SCO up (handle 0x%04x)", link.handle)
+        state["sco"] = link.handle
+
+        def on_packet(packet):
+            data = packet.data
+            rx["bytes"] += len(data)
+            samples = struct.unpack(f"<{len(data) // 2}h", data[: len(data) // 2 * 2])
+            rx["loud"] += 2 * sum(1 for x in samples if abs(x) > 300)
+            if rx["bytes"] % 8000 < len(data):
+                with open(PHONE_SCO_RX, "w") as f:
+                    f.write(f"{rx['bytes']} {rx['loud']}\n")
+
+        link.sink = on_packet
+
+        async def voice():
+            loop = asyncio.get_running_loop()
+            start, n, phase = loop.time(), 0, 0
+            while link.handle in dev.sco_links:
+                pcm = b""
+                for _ in range(60):
+                    pcm += struct.pack("<h", int(8000 * math.sin(phase)))
+                    phase += 2 * math.pi * 600 / 8000
+                dev.host.send_sco_sdu(link.handle, pcm)
+                n += 1
+                await asyncio.sleep(max(0, start + n * 0.0075 - loop.time()))
+            logger.info("phone: SCO gone after %d packets", n)
+
+        asyncio.create_task(voice())
+
+    dev.on("sco_connection", on_sco_connection)
+
+    async def commands():
+        while True:
+            await asyncio.sleep(0.3)
+            try:
+                line = open(PHONE_CMD).read().strip()
+                os.unlink(PHONE_CMD)
+            except FileNotFoundError:
+                continue
+            logger.info("phone: command %r", line)
+            what, _, arg = line.partition(" ")
+            try:
+                if what == "hfp":
+                    await connect_hfp()
+                elif what == "battery":
+                    state["ag"].update_ag_indicator(hfp.AgIndicator.BATTERY_CHARGE, int(arg))
+                elif what == "incoming":
+                    asyncio.create_task(ring(arg))
+                elif what == "hangup":
+                    await ended("hung_up")
+            except Exception:
+                logger.exception("phone: %s failed", what)
+
+    asyncio.get_event_loop().create_task(commands())
+
+
 AVRCP_VOLUME = "/run/bumble-avrcp-volume"
 AVRCP_PRESS = "/run/bumble-avrcp-press"
 
@@ -632,6 +933,9 @@ async def main():
 
     if "a2dp" in sys.argv[1:]:
         headset = await a2dp_headset(shared, with_hfp="hfp" in sys.argv[1:], with_aac="aac" in sys.argv[1:])  # noqa: F841 (keeps it alive)
+
+    if "phone" in sys.argv[1:]:
+        phone = await a2dp_phone(shared)  # noqa: F841 (keeps it alive)
 
     await asyncio.get_running_loop().create_future()
 

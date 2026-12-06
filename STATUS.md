@@ -11,7 +11,7 @@ findings: [docs/journal.md](docs/journal.md).
 | **Floss** (btmanagerd, btadapterd, btclient, MMC codec service) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
 | NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-desktop-user` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
 | Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 unit tests, VM test, comparison with bluetoothd, hardware |
-| `floss-desktop-user` ([user/](user/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex` | 30 unit tests, VM test `audio`, hardware |
+| `floss-desktop-user` ([user/](user/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex`; from a phone: music as a playback stream, calls (caller to the default output, default microphone to the phone), battery level to Floss' BatteryProviderManager, incoming-call notification, `org.floss_desktop_user.Phone1` (Answer, HangUp, Dial, SendDtmf, SetAudio, Status) on the session bus | 33 unit tests, VM tests `audio`, `phone`, hardware (headsets) |
 | try-floss ([scripts/try-floss.sh](scripts/try-floss.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
 
 **Tested hardware:** MediaTek controller 0e8d:e616 (kernel ≥ 6.16 for
@@ -34,6 +34,12 @@ directions).
     AAC, latency control, pause, volume in both directions,
     level meters do not start a call, call with audio in both directions,
     bridge restart, disconnect.
+  - `phone`: emulated phone with A2DP source and HFP audio gateway:
+    music reaches the default output (440 Hz measured), the stream goes
+    and comes back with pause/play, HFP connects, battery 3/5 appears as
+    `Battery1` 60 %, an incoming call with caller ID is answered over
+    `Phone1.Answer`, caller (600 Hz) reaches the output, a test microphone
+    (1 kHz) reaches the phone, `Phone1.HangUp` ends the call audio.
 - `nix build .#checks…` does not work here (`nixos-test` is missing from
   the `system-features` in nix.conf); the script only builds the test
   driver and starts the VM through `/dev/kvm`.
@@ -76,8 +82,13 @@ directions).
   - SBC-XQ for headphones without AAC.
   - Headphones as a PipeWire device with profiles (A2DP/AAC, A2DP/SBC, HFP),
     so that pavucontrol shows them under "Configuration".
-  - LE Audio (LC3) over Floss' `.lea_data`; PC as a speaker (A2DP sink,
-    not present in the default build).
+  - LE Audio (LC3) over Floss' `.lea_data`.
+  - Phone audio: not yet tried with a real phone (Pixel 9a). No echo
+    cancellation for calls over the laptop's own speakers and microphone
+    (PipeWire's echo-cancel module would do; not wired up). Only one SCO
+    link at a time: a phone call and a headset call (`.sco_data`) at once
+    are not handled. A2DP sink has no AVRCP controller yet (play/pause and
+    track info from the laptop).
 - **Publication:**
   1. Done: LICENSE (Apache-2.0), home paths and real device addresses
      removed from the files. They are still in the Git history; so squash
@@ -100,7 +111,9 @@ directions).
   [nix/pkgs/floss-fixups.sh](nix/pkgs/floss-fixups.sh) (includes, C++23 for
   mmc, libstdc++, bindgen), real patches in [nix/patches/](nix/patches/):
   virtual controllers without a parent device (VM tests), SCO over HCI-Drv
-  packets on mainline kernels, stubs for the build with AAC.
+  packets on mainline kernels, stubs for the build with AAC, A2DP sink and
+  HF client (both narrow C++ patches with a Unix socket each; the logic is
+  in `floss-desktop-user`, not in Floss' Rust layer).
 - **abseil as C++17**, hence abseil 2025-08, protobuf 32 and re2 from
   its own build.
 - **Shim and Floss run side by side:** The shim owns `org.bluez`.

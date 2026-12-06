@@ -1,0 +1,281 @@
+# The laptop as the phone's speaker and hands-free set, with an emulated phone
+# (bumble-vhci.py phone):
+# - music: SBC to Floss' A2DP sink -> socket -> floss-desktop-user -> a
+#   PipeWire playback stream named after the phone -> a null sink, whose
+#   monitor we record;
+# - calls: HFP (Floss' HF client, our patch) -> floss-desktop-user: battery
+#   level as org.bluez.Battery1, an incoming call answered over
+#   org.floss_desktop_user.Phone1, the caller's voice (SCO) to the null sink,
+#   a virtual microphone to the phone, hang up.
+{ pkgs, module }:
+
+let
+  phone = "F0:F0:F0:F0:F0:03";
+  phonePath = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_03";
+  node = "floss_phone.F0_F0_F0_F0_F0_03";
+in
+pkgs.testers.runNixOSTest {
+  name = "floss-phone";
+
+  nodes.machine = { pkgs, ... }: {
+    imports = [ module ];
+    services.floss.enable = true;
+    boot.kernelModules = [ "hci_vhci" ];
+
+    systemd.services.bumble-vhci.serviceConfig.ExecStart =
+      "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} phone";
+
+    services.pipewire = {
+      enable = true;
+      pulse.enable = false;
+      wireplumber.enable = true;
+      # No sound card in the VM: a null sink as the default output.
+      extraConfig.pipewire."10-null-sink" = {
+        "context.objects" = [{
+          factory = "adapter";
+          args = {
+            "factory.name" = "support.null-audio-sink";
+            "node.name" = "testsink";
+            "node.description" = "Test sink";
+            "media.class" = "Audio/Sink";
+            "audio.position" = "FL,FR";
+            "object.linger" = true;
+            "priority.session" = 2000;
+          };
+        } {
+          # What plays here comes out of "testmic" (below).
+          factory = "adapter";
+          args = {
+            "factory.name" = "support.null-audio-sink";
+            "node.name" = "micfeed";
+            "node.description" = "Test microphone feed";
+            "media.class" = "Audio/Sink";
+            "audio.position" = "FL,FR";
+            "object.linger" = true;
+            "priority.session" = 100;
+          };
+        }];
+        # A microphone as the default source: micfeed's monitor, looped back.
+        "context.modules" = [{
+          name = "libpipewire-module-loopback";
+          args = {
+            "node.description" = "Test microphone";
+            "capture.props" = {
+              "node.name" = "testmic.capture";
+              "target.object" = "micfeed";
+              "stream.capture.sink" = true;
+              "node.passive" = true;
+            };
+            "playback.props" = {
+              "node.name" = "testmic";
+              "media.class" = "Audio/Source";
+              "priority.session" = 2000;
+            };
+          };
+        }];
+      };
+    };
+    users.users.alice = {
+      isNormalUser = true;
+      uid = 1000;
+      linger = true;
+      extraGroups = [ "bluetooth-audio" ];
+    };
+    systemd.user.services.floss-desktop-user.environment.RUST_LOG = "floss_desktop_user=debug";
+
+    environment.systemPackages = [ pkgs.bluez pkgs.sox pkgs.pipewire pkgs.ffmpeg-headless ];
+    virtualisation.memorySize = 2048;
+  };
+
+  testScript = ''
+    def phone_api(method, sig, *args):
+        return user(
+            "busctl --user call org.floss_desktop_user /org/floss_desktop_user/phone"
+            f" org.floss_desktop_user.Phone1 {method} {sig} " + " ".join(args)
+        )
+
+    def tone_freq(wav):
+        stat = machine.succeed(f"sox {wav} -n remix 1 stat 2>&1")
+        print(stat)
+        values = {
+            k.strip(): v.strip()
+            for k, v in (line.split(":", 1) for line in stat.splitlines() if ":" in line)
+        }
+        return float(values["RMS     amplitude"]), float(values["Rough   frequency"])
+
+    def user(cmd):
+        return machine.succeed(
+            "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 "
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus sh -c " + repr(cmd)
+        )
+
+    def logs():
+        print(machine.execute(
+            "journalctl -u btmanagerd -u 'btadapterd@*' --no-pager | grep -v -i -e 'sysprop'"
+            " | grep -i -e a2dp -e sink -e avdt -e bta_av -e btif_av -e error | tail -150;"
+            " journalctl -u 'btadapterd@*' --no-pager | grep -e 'HF client' -e hf_client -e sco | tail -80;"
+            " journalctl -u bumble-vhci --no-pager | grep -e phone -e Error -e error -e Traceback -A3 | tail -60;"
+            " cat /run/bumble-phone-sco-rx;"
+            " runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 wpctl status;"
+            " runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-link -l;"
+            " journalctl _UID=1000 --no-pager | grep -e floss -e wireplumber | tail -60;"
+            " ls -l /run/bluetooth/audio"
+        )[1])
+
+    machine.wait_for_unit("multi-user.target")
+    machine.systemctl("start bumble-vhci.service")
+    machine.wait_until_succeeds("test -e /sys/class/bluetooth/hci0", timeout=30)
+    machine.systemctl("start btmanagerd.service")
+    machine.wait_for_unit("floss-desktop-system.service")
+
+    try:
+        with subtest("adapter on, A2DP sink enabled"):
+            machine.wait_until_succeeds(
+                "busctl --system call org.bluez / org.freedesktop.DBus.ObjectManager GetManagedObjects"
+                " | grep -q /org/bluez/hci0",
+                timeout=60,
+            )
+            machine.succeed("bluetoothctl power on")
+            machine.wait_until_succeeds("bluetoothctl show | grep -q 'Powered: yes'", timeout=120)
+            machine.wait_until_succeeds(
+                "journalctl -u 'btadapterd@*' | grep -q 'A2DP sink enabled beside the source'", timeout=60
+            )
+
+        with subtest("floss-desktop-user runs"):
+            machine.wait_for_unit("user@1000.service")
+            user("systemctl --user start wireplumber.service")
+            machine.wait_for_unit("floss-desktop-user.service", "alice")
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'registered with Floss media on hci0'", timeout=60
+            )
+            machine.wait_until_succeeds(
+                "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 wpctl status | grep -q 'Test sink'",
+                timeout=30,
+            )
+
+        with subtest("bond with the phone"):
+            machine.succeed(
+                "busctl --system call org.chromium.bluetooth /org/chromium/bluetooth/hci0/adapter"
+                " org.chromium.bluetooth.Bluetooth CreateBond 'a{sv}u' 2"
+                " address s ${phone} name s bumble-phone 1"
+            )
+            machine.wait_until_succeeds(
+                "busctl --system get-property org.bluez ${phonePath} org.bluez.Device1 Paired | grep -q true",
+                timeout=60,
+            )
+
+        with subtest("the phone plays: a playback stream named after it"):
+            machine.succeed(
+                "ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=12:sample_rate=44100"
+                " -ac 2 -c:a sbc -b:a 328k -f sbc /tmp/tone.sbc"
+            )
+            machine.succeed("echo /tmp/tone.sbc > /run/bumble-phone-play")
+            machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'phone: stream open'", timeout=60)
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'phone audio from ${phone} (bumble-phone): 44100 Hz, 2 channels'",
+                timeout=30,
+            )
+            machine.wait_until_succeeds(
+                "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${node}",
+                timeout=30,
+            )
+            print(user("wpctl status"))
+
+        with subtest("the phone's tone reaches the default output"):
+            user("timeout 4 pw-record --target testsink -P '{ stream.capture.sink = true }' /tmp/out.wav || true")
+            stat = machine.succeed("sox /tmp/out.wav -n remix 1 stat 2>&1")
+            print(stat)
+            values = {
+                k.strip(): v.strip()
+                for k, v in (line.split(":", 1) for line in stat.splitlines() if ":" in line)
+            }
+            rms = float(values["RMS     amplitude"])
+            freq = float(values["Rough   frequency"])
+            assert rms > 0.05, f"output is (nearly) silent: RMS {rms}"
+            assert 400 < freq < 480, f"output is not the 440 Hz tone: {freq} Hz"
+
+        with subtest("the stream goes away when the phone stops"):
+            machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'phone: file done'", timeout=30)
+            machine.wait_until_succeeds(
+                "! runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${node}",
+                timeout=30,
+            )
+
+        with subtest("and comes back when it plays again"):
+            machine.succeed("echo /tmp/tone.sbc > /run/bumble-phone-play")
+            machine.wait_until_succeeds(
+                "test $(journalctl -u bumble-vhci | grep -c 'phone: stream open') -ge 2", timeout=60
+            )
+            machine.wait_until_succeeds(
+                "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node | grep -q ${node}",
+                timeout=30,
+            )
+
+        with subtest("hands-free: the phone connects HFP"):
+            machine.wait_until_succeeds(
+                "journalctl -u 'btadapterd@*' | grep -q 'HF client enabled beside the audio gateway'", timeout=10
+            )
+            machine.succeed("echo hfp > /run/bumble-phone-cmd")
+            machine.wait_until_succeeds("grep -qx slc /run/bumble-phone-hfp", timeout=60)
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'hands-free: ${phone} connected (service level)'", timeout=30
+            )
+
+        with subtest("the phone's battery level shows as Battery1"):
+            machine.succeed("echo 'battery 3' > /run/bumble-phone-cmd")
+            machine.wait_until_succeeds(
+                "busctl --system get-property org.bluez ${phonePath} org.bluez.Battery1 Percentage | grep -qx 'y 60'",
+                timeout=30,
+            )
+
+        with subtest("an incoming call, answered from the desktop"):
+            machine.succeed("echo 'incoming +4953112345' > /run/bumble-phone-cmd")
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'hands-free: ${phone} call from \"+4953112345\"'", timeout=30
+            )
+            status = phone_api("Status", "")
+            print(status)
+            assert '"+4953112345"' in status, status
+            phone_api("Answer", "s", "${phone}")
+            machine.wait_until_succeeds("grep -qx answered /run/bumble-phone-hfp", timeout=30)
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'hands-free: ${phone}: call audio up (CVSD)'", timeout=30
+            )
+            machine.wait_until_succeeds(
+                "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node"
+                " | grep -q floss_call.F0_F0_F0_F0_F0_03",
+                timeout=30,
+            )
+            print(user("wpctl status"))
+
+        with subtest("the caller's voice reaches the default output"):
+            user("timeout 4 pw-record --target testsink -P '{ stream.capture.sink = true }' /tmp/call.wav || true")
+            rms, freq = tone_freq("/tmp/call.wav")
+            assert rms > 0.05, f"call output is (nearly) silent: RMS {rms}"
+            assert 550 < freq < 650, f"call output is not the caller's 600 Hz: {freq} Hz"
+
+        with subtest("the default microphone reaches the phone"):
+            user("sox -n -r 48000 -c 2 /tmp/mic.wav synth 30 sine 1000 gain -6")
+            before = int(machine.succeed("cut -d' ' -f2 /run/bumble-phone-sco-rx"))
+            user("systemd-run --user --unit=mic pw-play --target micfeed /tmp/mic.wav")
+            machine.wait_until_succeeds(
+                f"test $(cut -d' ' -f2 /run/bumble-phone-sco-rx) -ge {before + 16000}", timeout=30
+            )
+            print(machine.succeed("cat /run/bumble-phone-sco-rx"))
+            user("systemctl --user stop mic.service || true")
+
+        with subtest("hanging up from the desktop ends the call audio"):
+            phone_api("HangUp", "s", "${phone}")
+            machine.wait_until_succeeds("grep -qx hung_up /run/bumble-phone-hfp", timeout=30)
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q 'hands-free: ${phone}: call audio ended'", timeout=30
+            )
+            machine.wait_until_succeeds(
+                "! runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-cli ls Node"
+                " | grep -q floss_call.F0_F0_F0_F0_F0_03",
+                timeout=30,
+            )
+    finally:
+        logs()
+  '';
+}

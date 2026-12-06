@@ -27,12 +27,21 @@
 //!   obexd's `org.bluez.obex` on the session bus, over Floss' RFCOMM
 //!   sockets; independent of the audio parts.
 //!
+//! - `phone`: music from a phone (A2DP sink in Floss, our patch) as a
+//!   PipeWire playback stream.
+//!
+//! - `hf`: calls through a phone (HF client in Floss, our patch): the
+//!   caller as a playback stream, the default microphone to the phone, the
+//!   phone's battery level, notifications for incoming calls.
+//!
 //! The two halves talk through channels: `Cmd` to the PipeWire loop, `Up`
 //! back to the Floss side.
 
 mod floss;
+mod hf;
 mod latency;
 mod obex;
+mod phone;
 mod pump;
 mod pw;
 mod resample;
@@ -55,7 +64,6 @@ pub const MIC_RATE: u32 = 16_000;
 pub type MicRing = Arc<Mutex<ringbuf::HeapProd<u8>>>;
 
 /// Floss side -> PipeWire loop.
-#[derive(Debug)]
 pub enum Cmd {
     /// A headset is ready for audio: create its sink, and with HFP its
     /// microphone.
@@ -68,6 +76,16 @@ pub enum Cmd {
     Volume { addr: String, linear: f32 },
     /// btadapterd went away: drop all sinks.
     Clear,
+    /// A phone plays to us (A2DP sink): a playback stream fed from `ring`
+    /// (S16LE, interleaved).
+    PhoneStart { addr: String, name: String, rate: u32, channels: u32, ring: phone::PhoneRing },
+    /// The phone's stream paused or ended.
+    PhoneStop,
+    /// A phone routes a call to us: the caller plays from `down` (S16LE
+    /// MIC_RATE mono), the default microphone records into `up` (S16LE
+    /// RATE stereo).
+    CallStart { addr: String, name: String, down: ringbuf::HeapCons<u8>, up: ringbuf::HeapProd<u8> },
+    CallStop { addr: String },
 }
 
 /// PipeWire loop -> Floss side.
@@ -111,6 +129,8 @@ fn main() {
                     log::warn!("file transfer (OBEX) off: {e}");
                 }
             });
+            rt.spawn(phone::run(cmd_tx.clone()));
+            rt.spawn(hf::run(cmd_tx.clone()));
             if let Err(e) = rt.block_on(floss::run(cmd_tx, up_rx)) {
                 log::error!("Floss side: {e}");
             }

@@ -762,7 +762,7 @@ fn clone(d: &Dict) -> Dict {
 
 /// The data socket appears with StartAudioRequest; Floss creates it on its
 /// own thread, so it may take a moment.
-async fn connect_retry(path: &str) -> Res<UnixStream> {
+pub(crate) async fn connect_retry(path: &str) -> Res<UnixStream> {
     let mut last = None;
     for _ in 0..50 {
         match UnixStream::connect(path) {
