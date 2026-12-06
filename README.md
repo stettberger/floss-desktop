@@ -10,10 +10,9 @@ turns headsets into ordinary audio devices.
 > It runs daily on one laptop, but expect rough edges, and keep a way back
 > to BlueZ (see [Trying it on other distributions](#trying-it-on-other-distributions)).
 
-[README.de.md](README.de.md) is the German version. The detailed state
-([STATUS.md](STATUS.md)), the plan ([PLAN.md](PLAN.md)) and the log of all
-findings ([docs/journal.md](docs/journal.md)) are in German; the reference
-notes on Floss in [docs/](docs/) are in English.
+The detailed state ([STATUS.md](STATUS.md)), the plan ([PLAN.md](PLAN.md))
+and the log of all findings ([docs/journal.md](docs/journal.md)) are in
+German; the reference notes on Floss in [docs/](docs/) are in English.
 
 ## Why Floss?
 

@@ -78,9 +78,9 @@ Lautstärke, Mikrofon mit mSBC).
      Ein frischer Klon ergibt dieselben Derivationen (Floss, Shim, Brücke,
      VM-Tests) wie dieser Arbeitsbaum: Alle Quellen kommen über gepinnte
      Hashes, `upstream/` braucht nur, wer im Floss-Quelltext liest.
-  2. Erledigt: englisches [README.md](README.md), die deutsche Fassung ist
-     [README.de.md](README.de.md). Offen: die URL des Repos im
-     NixOS-Beispiel eintragen.
+  2. Erledigt: [README.md](README.md) auf Englisch (eine deutsche Fassung
+     gibt es nicht mehr). Offen: die URL des Repos im NixOS-Beispiel
+     eintragen.
   3. `wip/nix-build` nach `main` bringen, als ein Commit (s. Punkt 1).
   4. CI: `nix build`, Unit-Tests, VM-Tests mit KVM.
 
