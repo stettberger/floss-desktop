@@ -1,6 +1,6 @@
 # Status
 
-Branch `wip/nix-build`; nothing is pushed. How it got here, with all
+Branch `main` (until 2026-12-06 `wip/nix-build`); nothing is pushed. How it got here, with all
 findings: [docs/journal.md](docs/journal.md).
 
 ## Components
@@ -87,7 +87,7 @@ directions).
      hashes, `upstream/` is only needed to read the Floss source.
   2. Done: [README.md](README.md) in English (there is no German version
      any more). Open: enter the repo's URL in the NixOS example.
-  3. Bring `wip/nix-build` to `main`, as one commit (see item 1).
+  3. Squash `main`'s history into one commit before publishing (see item 1).
   4. CI: `nix build`, unit tests, VM tests with KVM.
 
 ## Decisions
