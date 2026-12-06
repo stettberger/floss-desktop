@@ -163,9 +163,10 @@ PipeWire-Client in Rust ([audio/](audio/)).
 - [ ] NetworkManager: PAN/DUN – entfällt, solange Floss das nicht bietet.
 - [x] OBEX-Dateitransfer (OPP) mit dem Telefon, in beide Richtungen, aus
       blueman heraus (6.12., in `floss-pipewire`; siehe Journal).
-- [ ] OPP schneller: GOEP 2.0 über L2CAP mit eigenem SDP-Eintrag
-      (`CreateSdpRecord`/`BtSdpOpsRecord`) statt RFCOMM mit MTU 1007;
-      eingehend bisher 66 KB/s.
+- [x] Faster OPP: GOEP 2.0 over L2CAP with SRM and our own SDP record
+      (6.12.; 66 -> ~100 KB/s both ways, see journal).
+- [ ] OPP throughput test without the keyboard connected / with Wi-Fi off,
+      to confirm the radio is the limit.
 - [ ] VM-Test für OPP (emuliertes Telefon schickt und empfängt).
 - [ ] blueman-applet meldet seinen Agenten nach einem Neustart des Shims
       nicht wieder an; Kopplungsanfragen landen dann bei einem anderen Agenten

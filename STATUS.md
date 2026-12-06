@@ -11,7 +11,7 @@ Befunden: [docs/journal.md](docs/journal.md).
 | **Floss** (btmanagerd, btadapterd, btclient, MMC-Codec-Dienst) | baut in Nix: `nix build .#floss`, mit AAC (FFmpeg); etwa 20 Minuten, beim ersten Mal eine Stunde mehr für abseil/protobuf | VM-Tests, Hardware |
 | NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Quirk-Datenbank, einmalige Übernahme der BlueZ-Pairings, Shim, MMC, `floss-pipewire` als User-Dienst ([nix/module.nix](nix/module.nix)) | VM-Tests |
 | Shim `org.bluez` ([shim/](shim/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 Unit-Tests, VM-Test, Vergleich mit bluetoothd, Hardware |
-| `floss-pipewire` ([audio/](audio/)) | je Kopfhörer ein PipeWire-Ausgang (AAC, sonst SBC) mit fester, gemeldeter Latenz und Hardware-Lautstärke; je Headset mit HFP ein Mikrofon-Eingang (Call über SCO, mSBC/CVSD); Dateiübertragung (OBEX OPP, beide Richtungen) als `org.bluez.obex` | 24 Unit-Tests, VM-Test `audio`, Hardware |
+| `floss-pipewire` ([audio/](audio/)) | je Kopfhörer ein PipeWire-Ausgang (AAC, sonst SBC) mit fester, gemeldeter Latenz und Hardware-Lautstärke; je Headset mit HFP ein Mikrofon-Eingang (Call über SCO, mSBC/CVSD); Dateiübertragung (OBEX OPP, beide Richtungen, RFCOMM und L2CAP mit SRM) als `org.bluez.obex` | 30 Unit-Tests, VM-Test `audio`, Hardware |
 | Gate 1 ([scripts/gate1.sh](scripts/gate1.sh)) | Floss statt BlueZ auf einem normalen System, ohne Installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
 
 **Getestete Hardware:** MediaTek-Controller 0e8d:e616 (Kernel ≥ 6.16 für
@@ -62,8 +62,11 @@ Richtungen).
 
 ## Offen
 
-- **Dateiübertragung:** langsam (66 KB/s eingehend, RFCOMM); GOEP über
-  L2CAP fehlt; VM-Test fehlt.
+- **File transfer:** about 100 KB/s with the Pixel 9a in both directions
+  (L2CAP with SRM; was 66 KB/s over RFCOMM). The rest is the radio: the
+  host waits for the controller to finish packets (likely Wi-Fi
+  coexistence on the MediaTek combo chip, the keyboard's 7.5 ms sniff).
+  No VM test yet.
 - **Shim:** GATT, Advertising, ProfileManager1; Pairing mit
   Passkey/Bestätigung und eingehendes Pairing im Test (LE Just Works geht).
 - **Audio:**

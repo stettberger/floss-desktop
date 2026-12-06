@@ -49,8 +49,10 @@ as_root() {
     floss=$(nix build --no-link --print-out-paths "$here#floss")
     shim=$(nix build --no-link --print-out-paths "$here#floss-bluez-shim")
     audio=$(nix build --no-link --print-out-paths "$here#floss-pipewire")
-    [ "$cmd" != up ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
     src=$(nix build --no-link --print-out-paths "$here#floss.src")
+    # Ask for the password first: floss-pipewire stays up until sudo works.
+    sudo -v
+    [ "$cmd" != up ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
     sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)" "$src"
     if [ "$cmd" = down ]; then
         systemctl --user unmask --runtime obex.service 2>/dev/null || true
@@ -106,6 +108,7 @@ EOF
   <policy user="root">
     <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
     <allow send_interface="org.chromium.bluetooth.SocketManagerCallback"/>
+    <allow send_interface="org.chromium.bluetooth.BluetoothCallback"/>
   </policy>
 </busconfig>
 EOF

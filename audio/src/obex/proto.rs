@@ -1,7 +1,13 @@
 //! OBEX (IrOBEX 1.5) over a byte stream, as used by the Bluetooth Object
 //! Push Profile: packet codec, a push server and a push client.
 //!
-//! Not supported: GET, SETPATH, SRM, authentication.
+//! Over L2CAP (GOEP 2.0) both sides may use Single Response Mode (SRM): the
+//! client asks with an SRM header in its first PUT, the server confirms it
+//! in its first response and from then on answers only the final PUT (or
+//! an error). A server may hold the client back with SRMP "wait" in a
+//! response; the client then waits for the next response, too.
+//!
+//! Not supported: GET, SETPATH, authentication.
 
 use std::fmt;
 use std::future::Future;
@@ -12,8 +18,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Object Push Profile service class (16-bit UUID).
 pub const OPP_UUID16: u16 = 0x1105;
 
-/// Largest packet we accept, and the maximum we advertise.
-pub const MAX_PACKET: u16 = 0x7FFF;
+/// Largest packet we accept, and the maximum we advertise. The transport is
+/// a stream in both cases (Floss hands out RFCOMM and L2CAP as stream
+/// sockets and cuts SDUs itself), so this is not bound to an MTU.
+pub const MAX_PACKET: u16 = 0xFFFF;
 
 const OBEX_VERSION: u8 = 0x10;
 
@@ -51,6 +59,20 @@ mod hid {
     pub const END_OF_BODY: u8 = 0x49;
     pub const WHO: u8 = 0x4A;
     pub const CONNECTION_ID: u8 = 0xCB;
+    pub const SRM: u8 = 0x97;
+    pub const SRMP: u8 = 0x98;
+}
+
+/// SRM header value "enable"; SRMP value "wait".
+const SRM_ENABLE: u8 = 0x01;
+const SRMP_WAIT: u8 = 0x01;
+
+fn srm_header() -> Header {
+    Header::Other(hid::SRM, vec![SRM_ENABLE])
+}
+
+fn has_one_byte(headers: &[Header], id: u8, value: u8) -> bool {
+    headers.iter().any(|h| matches!(h, Header::Other(i, d) if *i == id && d.first() == Some(&value)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,6 +304,30 @@ pub async fn read_response<R: AsyncRead + Unpin>(
     .await
 }
 
+/// The first byte of a packet if one is waiting, without blocking.
+async fn try_read_byte<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    std::future::poll_fn(|cx| {
+        let mut rb = tokio::io::ReadBuf::new(&mut b);
+        match std::pin::Pin::new(&mut *r).poll_read(cx, &mut rb) {
+            std::task::Poll::Pending => std::task::Poll::Ready(Ok(None)),
+            std::task::Poll::Ready(Ok(())) if rb.filled().is_empty() => {
+                std::task::Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+            }
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(Some(rb.filled()[0]))),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+        }
+    })
+    .await
+}
+
+/// Reads the rest of a response whose code byte was already read.
+async fn read_response_after<R: AsyncRead + Unpin>(r: &mut R, code: u8) -> io::Result<Packet> {
+    let mut l = [0u8; 2];
+    r.read_exact(&mut l).await?;
+    read_rest(r, code, u16::from_be_bytes(l) as usize, false).await
+}
+
 pub async fn write_packet<W: AsyncWrite + Unpin>(w: &mut W, p: &Packet) -> io::Result<()> {
     w.write_all(&p.encode()).await?;
     w.flush().await
@@ -420,7 +466,12 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin, H: PushHandler>(
     stream: &mut S,
     handler: &mut H,
     obj: &mut Obj<H::Out>,
+    allow_srm: bool,
 ) -> io::Result<()> {
+    // Inside a PUT sequence (between its first and its final packet), and
+    // whether that sequence runs in SRM; `silent` once an error was sent
+    // under SRM, so the client gets exactly one response.
+    let (mut in_put, mut srm, mut silent) = (false, false, false);
     loop {
         let req = match read_request(stream).await {
             Ok(Some(p)) => p,
@@ -451,8 +502,34 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin, H: PushHandler>(
                 respond(stream, rsp::SUCCESS).await?;
             }
             op::PUT | op::PUT_FINAL => {
+                let first = !in_put;
+                let fin = req.code == op::PUT_FINAL;
+                in_put = !fin;
+                if first {
+                    let asked = has_one_byte(&req.headers, hid::SRM, SRM_ENABLE);
+                    srm = allow_srm && asked;
+                    silent = false;
+                    log::debug!("PUT: peer asks for SRM: {asked}, granted: {srm}");
+                }
                 let code = handle_put(handler, obj, &req).await;
-                respond(stream, code).await?;
+                let answer = if first {
+                    // Confirms SRM in the first response, whatever it is.
+                    true
+                } else if srm {
+                    !silent && (fin || code != rsp::CONTINUE)
+                } else {
+                    true
+                };
+                if answer {
+                    let headers = if first && srm { vec![srm_header()] } else { vec![] };
+                    write_packet(stream, &Packet { code, connect: None, headers }).await?;
+                    if srm && code != rsp::CONTINUE && code != rsp::SUCCESS {
+                        silent = true;
+                    }
+                }
+                if fin {
+                    srm = false;
+                }
             }
             _ => respond(stream, rsp::NOT_IMPLEMENTED).await?,
         }
@@ -460,13 +537,15 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin, H: PushHandler>(
 }
 
 /// Serves one OBEX connection until DISCONNECT or EOF. Several PUTs in
-/// sequence (several files) are allowed.
+/// sequence (several files) are allowed. `allow_srm`: accept Single
+/// Response Mode (only over L2CAP, GOEP 2.0).
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin, H: PushHandler>(
     mut stream: S,
     handler: &mut H,
+    allow_srm: bool,
 ) -> io::Result<()> {
     let mut obj = Obj::Idle;
-    let res = serve_inner(&mut stream, handler, &mut obj).await;
+    let res = serve_inner(&mut stream, handler, &mut obj, allow_srm).await;
     // Link dropped or protocol error mid-object.
     abort_obj(handler, &mut obj).await;
     res
@@ -507,11 +586,14 @@ impl From<io::Error> for PushError {
 pub struct Client<S> {
     stream: S,
     peer_max: usize,
+    /// Ask for SRM (L2CAP only).
+    srm: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
-    /// CONNECT; expects Success.
-    pub async fn connect(mut stream: S) -> Result<Self, PushError> {
+    /// CONNECT; expects Success. `srm`: ask for Single Response Mode in
+    /// each PUT (only over L2CAP, GOEP 2.0).
+    pub async fn connect(mut stream: S, srm: bool) -> Result<Self, PushError> {
         write_packet(
             &mut stream,
             &Packet {
@@ -526,7 +608,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             return Err(PushError::Refused(resp.code));
         }
         let peer_max = match resp.connect {
-            Some((_, _, m)) => m.min(MAX_PACKET) as usize,
+            Some((_, _, m)) => m as usize,
             None => return Err(PushError::Protocol("CONNECT response without fields".into())),
         };
         if peer_max < 255 {
@@ -534,7 +616,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 "peer max packet length too small ({peer_max})"
             )));
         }
-        Ok(Client { stream, peer_max })
+        Ok(Client { stream, peer_max, srm })
     }
 
     /// Pushes one object. `progress` gets the bytes sent so far after each
@@ -550,9 +632,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     ) -> Result<(), PushError> {
         let mut buf = Vec::new();
         let (mut eof, mut first, mut sent) = (false, true, 0u64);
+        // SRM confirmed by the server, and whether it asked us to wait for
+        // its next response.
+        let (mut srm, mut wait) = (false, false);
         loop {
             let mut headers = Vec::new();
             if first {
+                if self.srm {
+                    headers.push(srm_header());
+                }
                 headers.push(Header::Name(name.to_string()));
                 if let Some(m) = mime {
                     headers.push(Header::Type(m.to_string()));
@@ -599,10 +687,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 },
             )
             .await?;
-            let resp = read_response(&mut self.stream, false).await?;
-            let want = if fin { rsp::SUCCESS } else { rsp::CONTINUE };
-            if resp.code != want {
-                return Err(PushError::Refused(resp.code));
+            let resp = if first || fin || !srm || wait {
+                Some(read_response(&mut self.stream, false).await?)
+            } else {
+                // Under SRM the server answers only to refuse; look without
+                // blocking.
+                match try_read_byte(&mut self.stream).await? {
+                    Some(code) => Some(read_response_after(&mut self.stream, code).await?),
+                    None => None,
+                }
+            };
+            if let Some(resp) = resp {
+                let want = if fin { rsp::SUCCESS } else { rsp::CONTINUE };
+                if resp.code != want {
+                    return Err(PushError::Refused(resp.code));
+                }
+                if first && self.srm {
+                    srm = has_one_byte(&resp.headers, hid::SRM, SRM_ENABLE);
+                    log::debug!("PUT: peer grants SRM: {srm}");
+                }
+                wait = srm && has_one_byte(&resp.headers, hid::SRMP, SRMP_WAIT);
             }
             sent += filled as u64;
             progress(sent);
@@ -639,7 +743,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    let mut c = Client::connect(stream).await?;
+    let mut c = Client::connect(stream, false).await?;
     c.put(name, mime, length, data, progress).await?;
     c.disconnect().await;
     Ok(())
@@ -747,7 +851,7 @@ mod tests {
     fn exact_bytes() {
         assert_eq!(
             connect_req().encode(),
-            [0x80, 0x00, 0x07, 0x10, 0x00, 0x7F, 0xFF]
+            [0x80, 0x00, 0x07, 0x10, 0x00, 0xFF, 0xFF]
         );
         assert_eq!(
             pkt(op::PUT, vec![Header::Name("a".into())]).encode()[3..],
@@ -762,7 +866,7 @@ mod tests {
         let mut h = Test::default();
         let mut prog = Vec::new();
         let (srv, cli) = tokio::join!(
-            serve(b, &mut h),
+            serve(b, &mut h, false),
             push(a, "f.bin", Some("image/jpeg"), data.len() as u64, &data[..], |n| prog
                 .push(n))
         );
@@ -789,7 +893,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(4096);
         let mut h = Test::default();
         let (srv, cli) = tokio::join!(
-            serve(b, &mut h),
+            serve(b, &mut h, false),
             push(a, "empty", None, 0, &b""[..], |_| {})
         );
         srv.unwrap();
@@ -808,7 +912,7 @@ mod tests {
             ..Default::default()
         };
         let (srv, cli) = tokio::join!(
-            serve(b, &mut h),
+            serve(b, &mut h, false),
             push(a, "x", None, 3, &b"abc"[..], |_| {})
         );
         assert!(srv.is_ok());
@@ -831,7 +935,7 @@ mod tests {
             write_packet(&mut a, &p).await.unwrap();
             assert_eq!(read_response(&mut a, false).await.unwrap().code, rsp::CONTINUE);
         };
-        let (srv, ()) = tokio::join!(serve(b, &mut h), cli);
+        let (srv, ()) = tokio::join!(serve(b, &mut h, false), cli);
         srv.unwrap();
         assert_eq!(h.finished, [false]);
         assert_eq!(h.progress, [10]);
@@ -855,7 +959,7 @@ mod tests {
             write_packet(&mut a, &pkt(op::DISCONNECT, vec![])).await.unwrap();
             assert_eq!(read_response(&mut a, false).await.unwrap().code, rsp::SUCCESS);
         };
-        let (srv, ()) = tokio::join!(serve(b, &mut h), cli);
+        let (srv, ()) = tokio::join!(serve(b, &mut h, false), cli);
         srv.unwrap();
         assert_eq!(h.offers.len(), 2);
         assert_eq!(*h.outs[0].0.lock().unwrap(), b"111");
@@ -869,14 +973,14 @@ mod tests {
         let mut h = Test::default();
         let big = vec![9u8; 20_000];
         let cli = async {
-            let mut c = Client::connect(a).await.unwrap();
+            let mut c = Client::connect(a, false).await.unwrap();
             c.put("a", None, 3, &b"abc"[..], |_| {}).await.unwrap();
             c.put("b", Some("text/plain"), 20_000, &big[..], |_| {})
                 .await
                 .unwrap();
             c.disconnect().await;
         };
-        let (srv, ()) = tokio::join!(serve(b, &mut h), cli);
+        let (srv, ()) = tokio::join!(serve(b, &mut h, false), cli);
         srv.unwrap();
         assert_eq!(h.offers.len(), 2);
         assert_eq!(*h.outs[0].0.lock().unwrap(), b"abc");
@@ -893,5 +997,130 @@ mod tests {
         let mut cur = &[0x82u8, 0x00, 0x06, 0x01, 0x00, 0x20][..];
         let e = read_request(&mut cur).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Fails writes after `limit` bytes.
+    struct Failing {
+        limit: usize,
+        written: usize,
+    }
+    impl AsyncWrite for Failing {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+            if self.written + b.len() > self.limit {
+                return Poll::Ready(Err(io::Error::other("disk full")));
+            }
+            self.written += b.len();
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    struct FailingHandler {
+        finished: Vec<bool>,
+    }
+    impl PushHandler for FailingHandler {
+        type Out = Failing;
+        async fn offer(&mut self, _: &Offer) -> Option<Failing> {
+            Some(Failing { limit: 50_000, written: 0 })
+        }
+        fn progress(&mut self, _: u64) {}
+        async fn finished(&mut self, ok: bool) {
+            self.finished.push(ok);
+        }
+    }
+
+    fn srm_of(p: &Packet) -> bool {
+        has_one_byte(&p.headers, hid::SRM, SRM_ENABLE)
+    }
+
+    #[tokio::test]
+    async fn srm_server_answers_only_first_and_final() {
+        let (mut a, b) = tokio::io::duplex(1 << 20);
+        let mut h = Test::default();
+        let cli = async move {
+            write_packet(&mut a, &connect_req()).await.unwrap();
+            let r = read_response(&mut a, true).await.unwrap();
+            assert_eq!(r.code, rsp::SUCCESS);
+            let first = pkt(op::PUT, vec![srm_header(), Header::Name("x".into()), Header::Body(vec![1; 100])]);
+            write_packet(&mut a, &first).await.unwrap();
+            let r = read_response(&mut a, false).await.unwrap();
+            assert_eq!(r.code, rsp::CONTINUE);
+            assert!(srm_of(&r), "server confirms SRM");
+            // No responses for these until the final one.
+            for _ in 0..3 {
+                write_packet(&mut a, &pkt(op::PUT, vec![Header::Body(vec![2; 100])])).await.unwrap();
+            }
+            write_packet(&mut a, &pkt(op::PUT_FINAL, vec![Header::EndOfBody(vec![3; 10])])).await.unwrap();
+            let r = read_response(&mut a, false).await.unwrap();
+            assert_eq!(r.code, rsp::SUCCESS);
+            // The next object without SRM: answered packet by packet.
+            write_packet(&mut a, &pkt(op::PUT, vec![Header::Name("y".into()), Header::Body(vec![4; 10])])).await.unwrap();
+            let r = read_response(&mut a, false).await.unwrap();
+            assert_eq!((r.code, srm_of(&r)), (rsp::CONTINUE, false));
+            write_packet(&mut a, &pkt(op::PUT, vec![Header::Body(vec![5; 10])])).await.unwrap();
+            assert_eq!(read_response(&mut a, false).await.unwrap().code, rsp::CONTINUE);
+            write_packet(&mut a, &pkt(op::PUT_FINAL, vec![Header::EndOfBody(vec![])])).await.unwrap();
+            assert_eq!(read_response(&mut a, false).await.unwrap().code, rsp::SUCCESS);
+            write_packet(&mut a, &pkt(op::DISCONNECT, vec![])).await.unwrap();
+            assert_eq!(read_response(&mut a, false).await.unwrap().code, rsp::SUCCESS);
+        };
+        let (srv, ()) = tokio::join!(serve(b, &mut h, true), cli);
+        srv.unwrap();
+        assert_eq!(h.finished, [true, true]);
+        assert_eq!(h.outs[0].0.lock().unwrap().len(), 410);
+    }
+
+    #[tokio::test]
+    async fn srm_push_roundtrip() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        let (a, b) = tokio::io::duplex(4096);
+        let mut h = Test::default();
+        let d = data.clone();
+        let cli = async move {
+            let mut c = Client::connect(a, true).await.unwrap();
+            let mut last = 0;
+            c.put("big.bin", None, d.len() as u64, &d[..], |n| last = n).await.unwrap();
+            assert_eq!(last, d.len() as u64);
+            c.disconnect().await;
+        };
+        let (srv, ()) = tokio::join!(serve(b, &mut h, true), cli);
+        srv.unwrap();
+        assert_eq!(*h.outs[0].0.lock().unwrap(), data);
+        assert_eq!(h.finished, [true]);
+    }
+
+    #[tokio::test]
+    async fn srm_refused_by_server_falls_back() {
+        let data = vec![9u8; 200_000];
+        let (a, b) = tokio::io::duplex(4096);
+        let mut h = Test::default();
+        let d = data.clone();
+        let cli = async move {
+            let mut c = Client::connect(a, true).await.unwrap();
+            c.put("f", None, d.len() as u64, &d[..], |_| {}).await.unwrap();
+            c.disconnect().await;
+        };
+        let (srv, ()) = tokio::join!(serve(b, &mut h, false), cli);
+        srv.unwrap();
+        assert_eq!(h.outs[0].0.lock().unwrap().len(), data.len());
+    }
+
+    #[tokio::test]
+    async fn srm_error_mid_transfer_reaches_client() {
+        let data = vec![7u8; 1_000_000];
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut h = FailingHandler { finished: vec![] };
+        let cli = async move {
+            let mut c = Client::connect(a, true).await.unwrap();
+            let r = c.put("f", None, data.len() as u64, &data[..], |_| {}).await;
+            assert!(matches!(r, Err(PushError::Refused(rsp::INTERNAL_SERVER_ERROR))), "{r:?}");
+        };
+        let (srv, ()) = tokio::join!(serve(b, &mut h, true), cli);
+        srv.unwrap();
+        assert_eq!(h.finished, [false]);
     }
 }

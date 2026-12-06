@@ -18,7 +18,10 @@
 //!   session's Root, `$XDG_CACHE_HOME/obexd` as with obexd). Without an
 //!   agent, pushes are refused.
 //!
-//! Connections go through Floss' SocketManager (`sockets`).
+//! Connections go through Floss' SocketManager (`sockets`). Object Push
+//! is offered over RFCOMM and, for GOEP 2.0, over L2CAP with Single
+//! Response Mode, which is several times faster: one SDP record names
+//! both. Sending uses L2CAP when the peer's record has a PSM.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,12 +37,13 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, proxy, Connection};
 
 use super::proto::{self, Offer, PushHandler};
-use super::sockets::{uuid16, Socket, Sockets};
+use super::sockets::{uuid16, Sdp, Socket, Sockets};
 use super::Res;
 
 const NAME: &str = "org.bluez.obex";
 const ROOT_PATH: &str = "/org/bluez/obex";
 const FLOSS: &str = "org.chromium.bluetooth";
+const SERVICE_NAME: &str = "OBEX Object Push";
 const OPP_TARGET_UUID: &str = "00001105-0000-1000-8000-00805f9b34fb";
 /// How long the agent may take to answer AuthorizePush (blueman shows a
 /// notification for 30 s).
@@ -68,6 +72,10 @@ trait Agent {
 struct Shared {
     bus: Connection,
     sockets: RwLock<Option<Arc<Sockets>>>,
+    /// For the peer's L2CAP PSM; `None` without GOEP.
+    sdp: RwLock<Option<Arc<Sdp>>>,
+    /// The btadapterd (unique name) we are registered with.
+    owner: Mutex<Option<String>>,
     agent: Mutex<Option<(OwnedUniqueName, OwnedObjectPath)>>,
     sessions: AtomicU32,
     transfers: AtomicU32,
@@ -333,13 +341,32 @@ impl ClientIface {
         let sockets = self.sh.sockets.read().await.clone().ok_or(Error::Failed("Bluetooth is not available".into()))?;
         let addr = destination.to_uppercase();
         log::info!("connecting to {addr} for Object Push");
-        let sock = sockets
-            .connect(&addr, uuid16(proto::OPP_UUID16))
-            .await
-            .map_err(|e| Error::Failed(format!("Unable to connect: {e}")))?;
-        let channel = sock.channel;
+        let sdp = self.sh.sdp.read().await.clone();
+        let psm = match &sdp {
+            Some(sdp) => sdp.opp_psm(&addr).await,
+            None => None,
+        };
+        let l2cap = match psm {
+            Some(psm) => match sockets.connect_l2cap(&addr, psm).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    log::info!("{addr}: L2CAP to PSM {psm} failed ({e}); trying RFCOMM");
+                    None
+                }
+            },
+            None => None,
+        };
+        let sock = match l2cap {
+            Some(s) => s,
+            None => sockets
+                .connect(&addr, uuid16(proto::OPP_UUID16))
+                .await
+                .map_err(|e| Error::Failed(format!("Unable to connect: {e}")))?,
+        };
+        let (channel, srm) = (sock.channel, sock.l2cap);
+        log::info!("{addr}: Object Push over {}", if srm { "L2CAP with SRM" } else { "RFCOMM" });
         let stream = sock.into_stream().map_err(|e| Error::Failed(e.to_string()))?;
-        let client = proto::Client::connect(stream).await.map_err(|e| Error::Failed(format!("OBEX connect: {e}")))?;
+        let client = proto::Client::connect(stream, srm).await.map_err(|e| Error::Failed(format!("OBEX connect: {e}")))?;
 
         let path = self.sh.next_session("client");
         self.sh.clients.lock().unwrap().insert(path.clone(), Arc::new(tokio::sync::Mutex::new(Some(client))));
@@ -518,6 +545,7 @@ async fn serve_incoming(sh: Arc<Shared>, sock: Socket) {
     let path = sh.next_session("server");
     let Ok(session) = OwnedObjectPath::try_from(path.clone()) else { return };
     let addr = sock.addr.clone();
+    let srm = sock.l2cap;
     let stream = match sock.into_stream() {
         Ok(s) => s,
         Err(e) => {
@@ -536,7 +564,7 @@ async fn serve_incoming(sh: Arc<Shared>, sock: Socket) {
     let task = tokio::spawn(async move {
         let Ok(abort) = abort_rx.await else { return };
         let mut h = Incoming { sh: sh2, session, root, abort, current: None };
-        if let Err(e) = proto::serve(stream, &mut h).await {
+        if let Err(e) = proto::serve(stream, &mut h, srm).await {
             log::info!("OBEX connection from {addr}: {e}");
         }
         // An aborted object that never reached finished().
@@ -545,6 +573,64 @@ async fn serve_incoming(sh: Arc<Shared>, sock: Socket) {
     let _ = abort_tx.send(task.abort_handle());
     let _ = task.await;
     let _ = srv.remove::<Session, _>(path.as_str()).await;
+}
+
+// --- SDP record for GOEP 2.0 ------------------------------------------
+
+/// Where the handle of our SDP record is kept, with the btadapterd it
+/// belongs to: Floss keeps the records of clients that went away.
+fn record_file() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("floss-pipewire-opp-sdp"))
+}
+
+/// Opens RFCOMM and L2CAP listeners and publishes one Object Push record
+/// naming both. The `Sdp` is for searches, if its callbacks reach us.
+async fn goep(system: &Connection, hci: i32, sockets: &Sockets, owner: &str) -> Res<Option<Sdp>> {
+    let sdp = Sdp::register(system, hci).await?;
+    if let Some(f) = record_file() {
+        if let Ok(old) = std::fs::read_to_string(&f) {
+            if let Some((o, h)) = old.trim().split_once(' ') {
+                if o == owner {
+                    if let Ok(h) = h.parse() {
+                        let removed = sdp.remove_record(h).await;
+                        log::info!("stale Object Push record {h:#x}: removed {removed}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    let (rid, channel) = sockets.listen_rfcomm_bare().await?;
+    let (lid, psm) = match sockets.listen_l2cap().await {
+        Ok(l) => l,
+        Err(e) => {
+            sockets.close(rid).await;
+            return Err(e);
+        }
+    };
+    match sdp.create_opp_record(SERVICE_NAME, channel, psm).await {
+        Ok(Some(handle)) => {
+            if let Some(f) = record_file() {
+                let _ = std::fs::write(f, format!("{owner} {handle}\n"));
+            }
+            log::info!("Object Push listening on hci{hci}: RFCOMM {channel}, L2CAP PSM {psm:#x} (record {handle:#x})");
+            Ok(Some(sdp))
+        }
+        Ok(None) => {
+            // The record is there, so keep the listeners; but no callbacks
+            // means no SDP searches either.
+            log::warn!(
+                "Object Push listening on hci{hci}: RFCOMM {channel}, L2CAP PSM {psm:#x}; Floss' BluetoothCallback \
+                 does not reach us (system bus policy?): sending stays on RFCOMM, the record stays after we exit"
+            );
+            Ok(None)
+        }
+        Err(e) => {
+            sockets.close(rid).await;
+            sockets.close(lid).await;
+            Err(e)
+        }
+    }
 }
 
 // --- Main loop ---------------------------------------------------------
@@ -556,6 +642,8 @@ pub async fn run() -> Res {
     let sh = Arc::new(Shared {
         bus: bus.clone(),
         sockets: RwLock::new(None),
+        sdp: RwLock::new(None),
+        owner: Mutex::new(None),
         agent: Mutex::new(None),
         sessions: AtomicU32::new(0),
         transfers: AtomicU32::new(0),
@@ -577,18 +665,21 @@ pub async fn run() -> Res {
     let mut owners = dbus.receive_name_owner_changed_with_args(&[(0, FLOSS)]).await?;
     let (in_tx, mut incoming) = mpsc::unbounded_channel();
     if dbus.name_has_owner(BusName::try_from(FLOSS)?).await? {
-        attach(&sh, &system, &in_tx).await;
+        attach(&sh, &system, &dbus, &in_tx).await;
     }
     loop {
         tokio::select! {
             Some(sig) = owners.next() => {
                 let args = sig.args()?;
-                if args.old_owner().is_none() && args.new_owner().is_some() && sh.sockets.read().await.is_some() {
+                // The owner we are attached to, announced once more.
+                let new = args.new_owner().as_ref().map(|n| n.to_string());
+                if new.is_some() && new == *sh.owner.lock().unwrap() && sh.sockets.read().await.is_some() {
                     continue;
                 }
                 *sh.sockets.write().await = None;
+                *sh.sdp.write().await = None;
                 if args.new_owner().is_some() {
-                    attach(&sh, &system, &in_tx).await;
+                    attach(&sh, &system, &dbus, &in_tx).await;
                 }
             }
             Some(sock) = incoming.recv() => {
@@ -601,7 +692,7 @@ pub async fn run() -> Res {
 
 /// Registers with btadapterd and publishes the OPP service. btadapterd
 /// takes its name before all its objects exist, hence the retries.
-async fn attach(sh: &Shared, system: &Connection, incoming: &mpsc::UnboundedSender<Socket>) {
+async fn attach(sh: &Shared, system: &Connection, dbus: &DBusProxy<'_>, incoming: &mpsc::UnboundedSender<Socket>) {
     for attempt in 0..20 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -609,9 +700,19 @@ async fn attach(sh: &Shared, system: &Connection, incoming: &mpsc::UnboundedSend
         let r: Res = async {
             let hci = crate::floss::enabled_hci(system).await?;
             let sockets = Sockets::register(system, hci, incoming.clone()).await?;
-            sockets.listen("OBEX Object Push", uuid16(proto::OPP_UUID16)).await?;
-            log::info!("Object Push listening on hci{hci}");
+            let owner = dbus.get_name_owner(BusName::try_from(FLOSS)?).await?.to_string();
+            match goep(system, hci, &sockets, &owner).await {
+                Ok(sdp) => {
+                    *sh.sdp.write().await = sdp.map(Arc::new);
+                }
+                Err(e) => {
+                    log::warn!("Object Push over L2CAP unavailable ({e}); RFCOMM only");
+                    sockets.listen(SERVICE_NAME, uuid16(proto::OPP_UUID16)).await?;
+                    log::info!("Object Push listening on hci{hci} (RFCOMM)");
+                }
+            }
             *sh.sockets.write().await = Some(Arc::new(sockets));
+            *sh.owner.lock().unwrap() = Some(owner);
             Ok(())
         }
         .await;
