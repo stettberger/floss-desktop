@@ -1,6 +1,7 @@
 //! The PipeWire half: per headset one `Audio/Sink` node, and with HFP one
 //! `Audio/Source` node for its microphone.
 
+use crate::latency::{self, Flow, RateControl};
 use crate::volume;
 use crate::{Cmd, MicRing, Ring, Up, BYTES_PER_SEC, CHANNELS, FRAME, MIC_RATE, RATE};
 use pipewire as pw;
@@ -15,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Ring buffer between the PipeWire process callback and the pump: 200 ms.
-/// It only fills up while Floss is still starting the stream, or when the
-/// two clocks drift apart; then the newest samples are dropped.
+/// While the pump runs, latency::RateControl holds it at RING_TARGET; it
+/// fills up only while Floss is still starting the stream, and then the
+/// newest samples are dropped.
 const RING_BYTES: usize = BYTES_PER_SEC / 5 / FRAME * FRAME;
 
 /// Microphone samples, S16LE mono.
@@ -131,7 +133,7 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
                 }
                 let vol = Rc::new(SinkVolume::default());
                 vol.hw.set(hw_volume);
-                let (sink, speaker) = match make_sink(&core, &addr, &name, up.clone(), vol.clone()) {
+                let (sink, speaker, flow) = match make_sink(&core, &addr, &name, up.clone(), vol.clone()) {
                     Ok(s) => s,
                     Err(e) => return log::error!("sink for {addr}: {e}"),
                 };
@@ -150,7 +152,7 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
                 } else {
                     (None, None)
                 };
-                let _ = up.send(Up::Nodes { addr: addr.clone(), speaker, mic: mic_ring });
+                let _ = up.send(Up::Nodes { addr: addr.clone(), speaker, mic: mic_ring, flow });
                 if hw_volume {
                     vol.start_hw(&sink.stream, &addr, &up);
                 }
@@ -211,24 +213,40 @@ fn mic_node_addr(name: &str) -> Option<String> {
 }
 
 /// Counts links out of our microphone nodes and reports MicOn on the first,
-/// MicOff when the last is gone. Passive links do not count: level meters
-/// (pavucontrol, desktop settings) record from every source that way, and
-/// must not start a call. Whether a link is passive is only in its info,
-/// so each is bound.
+/// MicOff when the last is gone. Level meters (pavucontrol, desktop
+/// settings) record from every source and must not start a call: links
+/// marked passive do not count, nor links into capture streams that are
+/// monitors (`stream.monitor`, pavucontrol's "Peak detect") or passive.
+/// Both are only in the objects' info, so links out of our microphones and
+/// all capture streams are bound.
 #[derive(Default)]
 struct MicLinks {
     /// Node id -> headset address.
     nodes: HashMap<u32, String>,
     links: HashMap<u32, MicLink>,
+    /// Capture streams, which may record from our microphones.
+    streams: HashMap<u32, CaptureStream>,
     users: HashMap<String, usize>,
 }
 
 struct MicLink {
     addr: String,
-    /// Counted as a user (not passive).
+    /// The node that records.
+    input: u32,
+    /// From the link's info, once it came.
+    passive: Option<bool>,
+    /// Counted as a user.
     counted: bool,
     _proxy: pw::link::Link,
     _listener: Option<pw::link::LinkListener>,
+}
+
+struct CaptureStream {
+    /// A level meter: `stream.monitor` or `node.passive`. None until its
+    /// info came.
+    meter: Option<bool>,
+    _proxy: pw::node::Node,
+    _listener: pw::node::NodeListener,
 }
 
 impl MicLinks {
@@ -243,11 +261,35 @@ impl MicLinks {
             pw::types::ObjectType::Node => {
                 if let Some(addr) = props.get(*pw::keys::NODE_NAME).and_then(mic_node_addr) {
                     this.borrow_mut().nodes.insert(g.id, addr);
+                } else if props.get(*pw::keys::MEDIA_CLASS).is_some_and(|c| c.starts_with("Stream/Input")) {
+                    let proxy: pw::node::Node = match registry.bind(g) {
+                        Ok(p) => p,
+                        Err(e) => return log::debug!("binding capture stream {}: {e}", g.id),
+                    };
+                    let id = g.id;
+                    let listener = proxy
+                        .add_listener_local()
+                        .info({
+                            let (this, up) = (Rc::downgrade(this), up.clone());
+                            move |info| {
+                                if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
+                                    return;
+                                }
+                                let Some(props) = info.props() else { return };
+                                let meter = props.get("stream.monitor") == Some("true") || props.get("node.passive") == Some("true");
+                                if let Some(this) = this.upgrade() {
+                                    this.borrow_mut().stream_info(id, meter, &up);
+                                }
+                            }
+                        })
+                        .register();
+                    this.borrow_mut().streams.insert(id, CaptureStream { meter: None, _proxy: proxy, _listener: listener });
                 }
             }
             pw::types::ObjectType::Link => {
                 let out = props.get(*pw::keys::LINK_OUTPUT_NODE).and_then(|n| n.parse::<u32>().ok());
                 let Some(addr) = out.and_then(|n| this.borrow().nodes.get(&n).cloned()) else { return };
+                let input = props.get(*pw::keys::LINK_INPUT_NODE).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
                 let proxy: pw::link::Link = match registry.bind(g) {
                     Ok(p) => p,
                     Err(e) => return log::warn!("{addr} mic: binding link {}: {e}", g.id),
@@ -272,7 +314,7 @@ impl MicLinks {
                     .register();
                 this.borrow_mut()
                     .links
-                    .insert(id, MicLink { addr, counted: false, _proxy: proxy, _listener: Some(listener) });
+                    .insert(id, MicLink { addr, input, passive: None, counted: false, _proxy: proxy, _listener: Some(listener) });
             }
             _ => {}
         }
@@ -280,12 +322,36 @@ impl MicLinks {
 
     fn link_info(&mut self, id: u32, passive: bool, up: &UnboundedSender<Up>) {
         let Some(link) = self.links.get_mut(&id) else { return };
-        if link.counted || passive {
-            if passive {
-                log::debug!("{} mic: link {id} is passive (a level meter?)", link.addr);
-            }
+        link.passive = Some(passive);
+        self.decide(id, up);
+    }
+
+    fn stream_info(&mut self, node: u32, meter: bool, up: &UnboundedSender<Up>) {
+        let Some(s) = self.streams.get_mut(&node) else { return };
+        s.meter = Some(meter);
+        let waiting: Vec<u32> = self.links.iter().filter(|(_, l)| l.input == node).map(|(id, _)| *id).collect();
+        for id in waiting {
+            self.decide(id, up);
+        }
+    }
+
+    /// Counts a link once its info and, if it goes into a capture stream,
+    /// the stream's info are known.
+    fn decide(&mut self, id: u32, up: &UnboundedSender<Up>) {
+        let Some(link) = self.links.get(&id) else { return };
+        if link.counted {
             return;
         }
+        let Some(passive) = link.passive else { return };
+        if passive {
+            return log::debug!("{} mic: link {id} is passive (a level meter?)", link.addr);
+        }
+        match self.streams.get(&link.input).map(|s| s.meter) {
+            Some(None) => return,
+            Some(Some(true)) => return log::debug!("{} mic: link {id} goes to a level meter", link.addr),
+            _ => {}
+        }
+        let Some(link) = self.links.get_mut(&id) else { return };
         link.counted = true;
         let users = self.users.entry(link.addr.clone()).or_default();
         *users += 1;
@@ -308,6 +374,8 @@ impl MicLinks {
             }
         } else if let Some(addr) = self.nodes.remove(&id) {
             self.users.remove(&addr);
+        } else {
+            self.streams.remove(&id);
         }
     }
 }
@@ -341,7 +409,7 @@ fn make_sink(
     name: &str,
     up: UnboundedSender<Up>,
     vol: Rc<SinkVolume>,
-) -> Result<(Stream, Ring), pw::Error> {
+) -> Result<(Stream, Ring, Arc<Flow>), pw::Error> {
     let mut props = PropertiesBox::new();
     for (k, v) in [
         (*pw::keys::MEDIA_TYPE, "Audio"),
@@ -364,6 +432,16 @@ fn make_sink(
 
     let (mut prod, cons) = ringbuf::HeapRb::<u8>::new(RING_BYTES).split();
     let ring: Ring = Arc::new(Mutex::new(cons));
+    let flow = Arc::new(Flow::new(latency::ring_target()));
+    let headset_default = latency::headset_default();
+    let mut latency_shown = flow.total(headset_default);
+    let mut rate = RateControl::new(flow.ring_target);
+    let mut last_report = std::time::Instant::now();
+    let mut rate_on = false;
+    let mut last_cycle: Option<std::time::Instant> = None;
+    let mut last_check = std::time::Instant::now();
+    let f = flow.clone();
+    let a3 = addr.to_string();
 
     let stream = StreamRc::new(core.clone(), &node_name(addr), props)?;
     let a = addr.to_string();
@@ -405,6 +483,50 @@ fn make_sink(
             // Whole frames only, so the pump never splits one.
             let n = pcm.len().min(prod.vacant_len()) / FRAME * FRAME;
             prod.push_slice(&pcm[..n]);
+            drop(buf);
+
+            // Hold the ring's fill while the pump drains it.
+            let now = std::time::Instant::now();
+            let dt = last_cycle.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+            last_cycle = Some(now);
+            if f.pumping.load(std::sync::atomic::Ordering::Relaxed) {
+                // Mean over the cycle: the quantum arrives at once.
+                let fill = latency::duration(prod.occupied_len().saturating_sub(n / 2)).as_secs_f64();
+                let r = rate.update(fill, dt);
+                if latency::set_rate(stream, r) {
+                    rate_on = true;
+                }
+                if now.duration_since(last_report) >= std::time::Duration::from_secs(5) {
+                    last_report = now;
+                    log::debug!(
+                        "{a3}: ring {:.1} ms (target {} ms), socket {:.1} ms, rate {:.5}",
+                        rate.mean().unwrap_or(0.0) * 1e3,
+                        f.ring_target.as_millis(),
+                        latency::duration(f.sock_bytes.load(std::sync::atomic::Ordering::Relaxed) as usize).as_secs_f64() * 1e3,
+                        r
+                    );
+                }
+            } else if rate_on || rate.mean().is_some() {
+                rate.reset();
+                latency::set_rate(stream, 1.0);
+                rate_on = false;
+            }
+
+            // Tell PipeWire when the latency behind the sink moved.
+            if now.duration_since(last_check) >= std::time::Duration::from_secs(1) {
+                last_check = now;
+                let total = f.total(headset_default);
+                if total.abs_diff(latency_shown) >= std::time::Duration::from_millis(4) {
+                    log::debug!(
+                        "{a3}: latency {} ms (ring {:.1} ms, socket {:.1} ms)",
+                        total.as_millis(),
+                        rate.mean().unwrap_or(0.0) * 1e3,
+                        latency::duration(f.sock_bytes.load(std::sync::atomic::Ordering::Relaxed) as usize).as_secs_f64() * 1e3
+                    );
+                    latency_shown = total;
+                    latency::set_process_latency(stream, total);
+                }
+            }
         })
         .register()?;
 
@@ -418,7 +540,8 @@ fn make_sink(
         StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
-    Ok((Stream { _listener: listener, stream }, ring))
+    latency::set_process_latency(&stream, flow.total(headset_default));
+    Ok((Stream { _listener: listener, stream }, ring, flow))
 }
 
 /// The headset microphone. Recording from it is what starts a call.

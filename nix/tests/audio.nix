@@ -35,7 +35,11 @@ pkgs.testers.runNixOSTest {
       linger = true;
       extraGroups = [ "bluetooth-audio" ];
     };
-    systemd.user.services.floss-pipewire.environment.RUST_LOG = "floss_pipewire=debug";
+    systemd.user.services.floss-pipewire.environment = {
+      RUST_LOG = "floss_pipewire=debug";
+      # Far from where the ring would sit on its own (see the latency subtest).
+      FLOSS_PIPEWIRE_RING_TARGET_MS = "80";
+    };
 
     environment.systemPackages = [ pkgs.bluez pkgs.sox pkgs.pipewire ];
     virtualisation.memorySize = 2048;
@@ -124,12 +128,44 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds("test $(cat /run/bumble-a2dp-packets) -ge 300", timeout=60)
             print(machine.succeed("cat /run/bumble-a2dp-packets"))
 
+        with subtest("the sink holds a steady latency and announces it"):
+            # The controller keeps the ring at its target by nudging the
+            # resampler. Were it the wrong way round, any offset would double
+            # every few seconds and the ring run empty or full.
+            def ring_reports():
+                out = machine.succeed("journalctl _UID=1000 -o cat | grep '${headset}: ring ' || true")
+                return [
+                    (float(l.split("ring ")[1].split(" ms")[0]), float(l.split("rate ")[1]))
+                    for l in out.splitlines()
+                ]
+
+            retry(lambda _: len(ring_reports()) >= 8, timeout_seconds=90)
+            reports = ring_reports()
+            print(reports)
+            for ms, rate in reports[2:]:
+                assert abs(ms - 80) < 8, f"ring at {ms} ms, not near its 80 ms target: {reports}"
+                assert abs(rate - 1) < 0.004, f"rate {rate} near its limit: {reports}"
+            # PipeWire knows what lies behind the sink: ring (80 ms), Floss'
+            # socket (~40 ms), Floss (20 ms), the headset (150 ms, as it sends
+            # no delay report).
+            sink_id = user("pw-cli info ${node} | sed -n 's/^[* \t]*id: //p'").strip()
+            out = user(f"pw-cli enum-params {sink_id} ProcessLatency")
+            print(out)
+            print(user(f"pw-cli enum-params {sink_id} Latency || true"))
+            ns = int(out.split("Long ")[-1].split()[0])
+            print(f"ProcessLatency {ns / 1e6:.1f} ms")
+            assert 260e6 <= ns <= 330e6, f"ProcessLatency {ns / 1e6} ms"
+
         with subtest("idle sink lets the headset rest"):
             user("systemctl --user stop play.service || true")
             # WirePlumber suspends idle nodes after 5 s.
             machine.wait_until_succeeds("journalctl _UID=1000 | grep -q '${headset}: idle'", timeout=60)
             machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'a2dp: stream suspended'", timeout=30)
-            print(machine.succeed("journalctl _UID=1000 | grep 'pump stopped'"))
+            stopped = machine.succeed("journalctl _UID=1000 | grep 'pump stopped'")
+            print(stopped)
+            # The jitter buffer held: hardly any silence had to be filled in.
+            padded = float(stopped.splitlines()[-1].split("audio, ")[1].split(" s silence")[0])
+            assert padded < 0.1, f"{padded} s of silence filled in"
 
         with subtest("playing again after the pause"):
             before = int(machine.succeed("cat /run/bumble-a2dp-packets"))
@@ -180,8 +216,11 @@ pkgs.testers.runNixOSTest {
             )
 
         with subtest("a level meter on the microphone does not start a call"):
-            # pavucontrol and desktop settings record passively for their meters.
+            # Desktop settings record passively for their meters; pavucontrol
+            # (through pipewire-pulse) as a monitor stream, "Peak detect".
             user("timeout 4 pw-record -P '{ node.passive = true }' --target ${mic} /dev/null || true")
+            user("timeout 4 pw-record -P '{ stream.monitor = true }' --target ${mic} /dev/null || true")
+            machine.succeed("journalctl _UID=1000 | grep -q 'mic: link .* goes to a level meter'")
             machine.fail("journalctl _UID=1000 | grep -q 'call audio up'")
 
         with subtest("recording from it starts a call and hears the headset"):

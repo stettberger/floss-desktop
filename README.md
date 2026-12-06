@@ -59,7 +59,7 @@ Checkliste stehen in [PLAN.md](PLAN.md).
 | Vergleich mit echtem bluetoothd | keine Kernunterschiede (GATT als bekannte Lücke) |
 | VM-Test Audio | grün: emulierter Kopfhörer mit A2DP und HFP, `pw-play` → AAC kommt an, Pause, Lautstärke über AVRCP in beide Richtungen, Pegelanzeige startet keinen Call, Aufnahme vom Mikrofon startet einen Call (CVSD), Ton in beide Richtungen, zurück zu A2DP, Trennen |
 | Echte Hardware (Gate 1) | MediaTek-Chip: Pairings übernommen, Tastatur gekoppelt und Tippen geht, soundcore P40i spielen Musik über PipeWire, ihr Mikrofon geht mit mSBC |
-| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, AAC (sonst SBC) über Floss; je Kopfhörer mit HFP ein PipeWire-Eingang fürs Mikrofon (Call über SCO, mSBC/CVSD); Lautstärke im Kopfhörer (AVRCP Absolute Volume, HFP) |
+| PipeWire-Backend `floss-pipewire` (`nix build .#floss-pipewire`) | A2DP-Wiedergabe: ein PipeWire-Ausgang je Kopfhörer, AAC (sonst SBC) über Floss, mit fester, an PipeWire gemeldeter Latenz (für Lippensynchronität); je Kopfhörer mit HFP ein PipeWire-Eingang fürs Mikrofon (Call über SCO, mSBC/CVSD); Lautstärke im Kopfhörer (AVRCP Absolute Volume, HFP) |
 
 ## Aufbau
 

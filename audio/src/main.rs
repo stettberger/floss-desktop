@@ -11,8 +11,10 @@
 //!   headset, S16LE 44.1 kHz stereo (what Floss' SBC path takes; PipeWire
 //!   converts everything else). Samples go into a ring buffer.
 //! - `pump`: one thread while a headset plays. Moves the ring buffer into
-//!   Floss' data socket, paced by the socket, and fills underruns with
-//!   silence, because Floss does not.
+//!   Floss' data socket, keeping a fixed amount there, and fills underruns
+//!   with silence, because Floss does not.
+//! - `latency`: holds the ring at a fixed fill (adaptive resampling) and
+//!   tells PipeWire the latency behind the sink, for lip sync.
 //! - `sco`: one thread during a call (HFP). Recording from the headset's
 //!   microphone node starts it: mic samples go to the source node, and what
 //!   plays to the headset's sink goes to the headset, downmixed and
@@ -24,6 +26,7 @@
 //! back to the Floss side.
 
 mod floss;
+mod latency;
 mod pump;
 mod pw;
 mod resample;
@@ -66,7 +69,8 @@ pub enum Up {
     /// The nodes for a headset exist; these are their sample buffers: what
     /// plays to the sink (S16LE 44.1 kHz stereo) and what the microphone
     /// node delivers (S16LE 16 kHz mono).
-    Nodes { addr: String, speaker: Ring, mic: Option<MicRing> },
+    /// `flow`: shared with the pump and the sink's process callback.
+    Nodes { addr: String, speaker: Ring, mic: Option<MicRing>, flow: Arc<latency::Flow> },
     /// Something plays to the sink.
     Play { addr: String },
     /// Playback stopped or the node went idle (WirePlumber suspends idle

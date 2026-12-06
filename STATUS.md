@@ -89,11 +89,25 @@ Gefunden:
 - **VM-Test:** Der Bumble-Kopfhörer bietet SBC und AAC; der Test verlangt, dass der Stream als AAC startet.
 - **Warnung „Invalid user-name bluetooth“** beim Laden der MMC-Policy: Die Policy erlaubt `CodecInit` einem Benutzer `bluetooth`, den es hier nicht gibt; btadapterd läuft als root, und für root hat die Policy einen eigenen Abschnitt. Harmlos.
 
+### Latenz für Video (6.12.2026)
+
+- **Feste, gemeldete Latenz:** Zwischen Ausgang und Ohr liegen Ring (PipeWire → Pumpe), Floss' Socket, Floss selbst und der Kopfhörer. Die Brücke regelt den Ring per `pw_stream_set_rate` (adaptiver Resampler, wie PipeWires pulse-tunnel) auf 25 ms, die Pumpe hält den Socket bei 50 ms, und die Summe geht als `ProcessLatency` an PipeWire, das sie Anwendungen als Latenz des Ausgangs meldet. Vorher lag im Ring je nach Taktdrift irgendetwas zwischen 0 und 200 ms.
+- **`SIOCOUTQ` zählt Kernel-Speicher, nicht Audio:** ein 10-ms-Block (1764 Byte) belegt 4352 Byte. Die Pumpe misst das beim Start auf einem eigenen Socket-Paar und rechnet es heraus.
+- **Delay Report:** Floss gibt ihn per `GetPresentationPosition` heraus (die Brücke fragt jede Sekunde); der P40i schickt keinen (0). Ohne Report nimmt die Brücke 150 ms für den Kopfhörer an (`FLOSS_PIPEWIRE_HEADSET_DELAY_MS`). Noch nicht gemessen.
+- **VM-Test:** Ring-Ziel dort 80 ms (`FLOSS_PIPEWIRE_RING_TARGET_MS`); der Test verlangt 30 s lang ±8 ms (mit falschem Vorzeichen liefe der Regler binnen Sekunden weg) und eine `ProcessLatency` von 260–330 ms. P40i: Ring bei 25 ms nach ~10 s, Socket 47 ms.
+
+### Befunde am 6.12.2026 (behoben, soweit in der Brücke)
+
+- **pavucontrol startete Calls:** Seine Pegelmesser („Peak detect“) sind hier keine passiven Links, sondern Streams mit `stream.monitor = true`. Die Brücke bindet jetzt auch aufnehmende Streams und zählt Links zu Monitor- oder passiven Streams nicht.
+- **Gescheiterter Call-Start blockierte Floss:** Kam SCO nicht hoch („hfp audio connecting“ ohne Ende), wollte die Brücke zurück zu A2DP; Floss' `SetActiveDevice` wartete auf den halben Call und blockierte die ganze Media-Schnittstelle bis zum Neustart von btadapterd. Die Brücke ruft jetzt `StopScoCall`, wenn ein Call nicht hochkommt.
+- **SCO auf dem MediaTek-Chip wacklig:** Einmal hing der Aufbau, einmal lief mSBC 19 s, dann `btusb: urb submission failed (90)` (EMSGSIZE) und ein Controller-Reset. Am 5.12. lief mSBC stabil. Offen; braucht einen btmon-Mitschnitt.
+- **Start während der Codec-Umschaltung ging verloren:** Spielt beim Verbinden schon etwas, kam `StartAudioRequest` während Floss nach `SetAudioConfig` den Stream umbaute; btif_av verwirft START im Zustand RECONFIGURING, Floss las nie. Die Brücke wartet nach `SetAudioConfig` 1 s; außerdem beendet sich die Pumpe, wenn Floss 3 s nichts liest, und die Brücke startet neu.
+
 ### Fahrplan Audio „in alle Richtungen“
 
 1. **Mikrofon (HFP):** erledigt (s. o.). Offen: Mikrofonpegel/Gain, LC3-SWB testen (braucht ein Headset damit).
 2. **AVRCP-Lautstärke:** erledigt (s. o.). Offen: Mikrofon-Gain (Floss bietet kein VGM, also in Software).
-3. **Taktanpassung:** Den Füllstand regeln, indem `floss-pipewire` PipeWire die Rate leicht anpassen lässt (adaptive resampling), statt aufzufüllen oder zu verwerfen.
+3. **Taktanpassung:** erledigt (s. Latenz). Offen: Kopfhörer-Latenz messen (Klick über Kopfhörer und Laptop-Lautsprecher, USB-Mikrofon).
 4. **AAC:** erledigt (s. o.), auf dem P40i gehört (6.12.2026): klar.
 5. **LE Audio (LC3):** Floss' Host-Datenpfad `.lea_data` anbinden.
 6. **PC als Lautsprecher (A2DP-Sink):** Im Standard-Build nicht vorhanden, am aufwendigsten.
@@ -131,9 +145,19 @@ Gefunden:
 - **Audio, weitere Richtungen** (Fahrplan unten).
 - **GATT, Advertising, Profile** im Shim fehlen noch.
 
+## Fahrplan Veröffentlichung auf GitHub
+
+1. **LICENSE:** Apache-2.0-Text ins Repo-Root (die Crates sagen es schon, Floss ist Apache-2.0, die Patches unter `nix/patches/` sind abgeleiteter Floss-Code).
+2. **Persönliches raus:** Home-Pfade in `docs/floss-audio.md` und `docs/floss-dbus-api.md` relativ machen (`upstream/bt`, Tag android-17.0.0_r2); die echte P40i-Adresse im Test in `audio/src/volume.rs` durch eine erfundene ersetzen. Die Autoren-Mail in der Historie bleibt sichtbar.
+3. **Doku:** `STATUS.md` (internes Protokoll) nach `docs/` oder in Roadmap/Changelog umbauen; englisches README mit Zweck, Status „experimentell“, getesteter Hardware, Schnellstart (`nix build`, NixOS-Modul) und Warnung, dass es BlueZ ersetzt und `gate1.sh` ins System greift.
+4. **Nachbaubar aus frischem Klon:** prüfen, ob der Flake Floss selbst holt (fetchgit mit Hash) oder das ignorierte lokale `upstream/` braucht; sonst umstellen. `nix build` und `nix flake check` in einem frischen Klon.
+5. **Branch:** `wip/nix-build` nach `main` bringen (mergen oder squashen).
+6. **CI:** GitHub Action mit `nix build` und den Unit-Tests; VM-Tests mit KVM auf Linux-Runnern.
+
+Danach: **Kopfhörer als PipeWire-Device** mit Profilen (A2DP/AAC, A2DP/SBC, HFP) und Routen (Lautstärke, Latenz-Korrektur), damit pavucontrol ihn unter „Konfiguration“ zeigt.
+
 ## Was du entscheiden oder tun musst
 
 1. **Gate 1 auf echter Hardware:** läuft (siehe oben). Zurück zu BlueZ mit `scripts/gate1.sh down`.
-2. **Codecs:** Reicht SBC fürs Erste, oder soll AAC (MMC, FFmpeg) früh mit rein?
-3. **Branch:** Alles liegt auf `wip/nix-build`; `master` hat nur den Plan.
-4. **Differentieller Test:** gebaut, siehe oben.
+2. **Branch:** Alles liegt auf `wip/nix-build`; `master` hat nur den Plan.
+3. **Differentieller Test:** gebaut, siehe oben.

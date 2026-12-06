@@ -21,6 +21,7 @@
 //!   right after OnBluetoothAudioDeviceAdded. HFP: SetHfpVolume(0..15, addr)
 //!   and OnHfpVolumeChanged (AT+VGS), the speaker gain during calls.
 
+use crate::latency::Flow;
 use crate::pump::Pump;
 use crate::sco::Sco;
 use crate::volume::{self, AVRCP_MAX, HFP_MAX};
@@ -28,6 +29,8 @@ use crate::{Cmd, MicRing, Ring, Up};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -44,6 +47,9 @@ const SCO_SOCKET: &str = "/var/run/bluetooth/audio/.sco_data";
 /// After a call ended on the headset's side (or failed to start), wait this
 /// long before starting another for the same recording.
 const SCO_RETRY: Duration = Duration::from_secs(10);
+/// How long Floss takes to switch a headset to another codec (close and
+/// reopen the stream; ~0.1 s on the P40i).
+const RECONFIGURE: Duration = Duration::from_secs(1);
 
 type Res<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Dict = HashMap<String, OwnedValue>;
@@ -79,6 +85,8 @@ trait Media {
     fn stop_sco_call(&self, address: &str, listener: Fd<'_>) -> zbus::Result<()>;
     fn set_volume(&self, volume: u8) -> zbus::Result<()>;
     fn set_hfp_volume(&self, volume: u8, address: &str) -> zbus::Result<()>;
+    #[zbus(name = "GetPresentationPosition")]
+    fn get_presentation_position(&self) -> zbus::Result<Dict>;
     fn set_audio_config(&self, address: &str, codec_type: u32, sample_rate: i32, bits_per_sample: i32, channel_mode: i32)
         -> zbus::Result<bool>;
 }
@@ -146,6 +154,7 @@ const HANDSFREE: u16 = 0x111e;
 struct Rings {
     speaker: Ring,
     mic: Option<MicRing>,
+    flow: Arc<Flow>,
 }
 
 /// A headset's hardware volume.
@@ -201,6 +210,9 @@ struct Bridge {
     recording: Option<String>,
     /// No new call before this (the last one ended or failed).
     sco_retry_at: Option<Instant>,
+    /// Headsets Floss is switching to another codec, and until when: a
+    /// stream start meanwhile is lost (btif_av drops START in RECONFIGURING).
+    reconfiguring: HashMap<String, Instant>,
     active: Option<Active>,
 }
 
@@ -222,6 +234,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
         playing: None,
         recording: None,
         sco_retry_at: None,
+        reconfiguring: HashMap::new(),
         active: None,
     };
 
@@ -264,8 +277,8 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
             },
             Some(u) = up.recv() => {
                 match u {
-                    Up::Nodes { addr, speaker, mic } => {
-                        b.rings.insert(addr, Rings { speaker, mic });
+                    Up::Nodes { addr, speaker, mic, flow } => {
+                        b.rings.insert(addr, Rings { speaker, mic, flow });
                     }
                     Up::Play { addr } => b.playing = Some(addr),
                     Up::Idle { addr } => {
@@ -397,14 +410,17 @@ impl Bridge {
     /// unless its client picks a codec. Always 44.1 kHz, 16 bit, stereo, the
     /// PCM the sink delivers; Floss refuses what the headset cannot take.
     /// FLOSS_PIPEWIRE_CODEC=sbc keeps SBC.
-    async fn prefer_codec(&self, addr: &str) {
+    async fn prefer_codec(&mut self, addr: &str) {
         if std::env::var("FLOSS_PIPEWIRE_CODEC").is_ok_and(|c| c.eq_ignore_ascii_case("sbc")) {
             return;
         }
         let Some(media) = &self.media else { return };
         // topshim: A2dpCodecIndex::SrcAac, RATE_44100, SAMPLE_16, MODE_STEREO.
         match media.set_audio_config(addr, 1, 0x01, 0x01, 0x02).await {
-            Ok(true) => log::info!("{addr}: asked for AAC"),
+            Ok(true) => {
+                log::info!("{addr}: asked for AAC");
+                self.reconfiguring.insert(addr.to_string(), Instant::now() + RECONFIGURE);
+            }
             Ok(false) => log::info!("{addr}: no AAC at 44.1 kHz, staying with SBC"),
             Err(e) => log::debug!("{addr}: SetAudioConfig: {e}"),
         }
@@ -578,7 +594,11 @@ impl Bridge {
     }
 
     async fn start_a2dp(&mut self, addr: &str) -> Res<Active> {
-        let ring = self.rings.get(addr).ok_or("no sink")?.speaker.clone();
+        let rings = self.rings.get(addr).ok_or("no sink")?;
+        let (ring, flow) = (rings.speaker.clone(), rings.flow.clone());
+        if let Some(until) = self.reconfiguring.remove(addr) {
+            tokio::time::sleep_until(until.into()).await;
+        }
         let media = self.media.as_ref().ok_or("Floss media not available")?;
         media.set_active_device(addr).await?;
 
@@ -603,7 +623,7 @@ impl Bridge {
             Some(b) => log::warn!("{addr}: Floss reports stream status {b}"),
             None => log::warn!("{addr}: no stream status from Floss within 3 s; playing anyway"),
         }
-        let pump = Pump::start(addr.to_string(), sock, ring)?;
+        let pump = Pump::start(addr.to_string(), sock, ring, flow)?;
         Ok(Active::A2dp { addr: addr.to_string(), pump, _status: status })
     }
 
@@ -623,12 +643,26 @@ impl Bridge {
             return Err("StartScoCall refused".into());
         }
         let mut status = status_stream(mine)?;
-        let rate = match read_status(&mut status, Duration::from_secs(5)).await {
+        let byte = read_status(&mut status, Duration::from_secs(5)).await;
+        let rate = match byte {
             Some(1) => 8_000,
             Some(2) => 16_000,
             Some(4) => 32_000,
-            Some(b) => return Err(format!("SCO did not come up (status {b})").into()),
-            None => return Err("no SCO status from Floss within 5 s".into()),
+            _ => {
+                // Call it off, or Floss stays half way into the call: its
+                // next SetActiveDevice for A2DP then waits for the call and
+                // blocks Floss' whole media interface (seen on the P40i).
+                let (_mine, theirs) = UnixStream::pair()?;
+                let theirs: OwnedFd = theirs.into();
+                if let Err(e) = media.stop_sco_call(addr, Fd::from(&theirs)).await {
+                    log::warn!("{addr}: StopScoCall after a failed start: {e}");
+                }
+                return Err(match byte {
+                    Some(b) => format!("SCO did not come up (status {b})"),
+                    None => "no SCO status from Floss within 5 s".to_string(),
+                }
+                .into());
+            }
         };
         let codec = match rate {
             8_000 => "CVSD",
@@ -647,6 +681,9 @@ impl Bridge {
     async fn check_active(&mut self) {
         let Some(a) = &self.active else { return };
         if a.alive() {
+            if let Active::A2dp { addr, .. } = a {
+                self.poll_delay_report(addr).await;
+            }
             return;
         }
         match a {
@@ -657,6 +694,17 @@ impl Bridge {
             }
         }
         self.stop().await;
+    }
+
+    /// The headset's AVDTP delay report, which may change while it plays.
+    /// Floss has no signal for it; polled once a second.
+    async fn poll_delay_report(&self, addr: &str) {
+        let (Some(media), Some(rings)) = (&self.media, self.rings.get(addr)) else { return };
+        let Ok(pos) = media.get_presentation_position().await else { return };
+        let ns = pos.get("remote_delay_report_ns").and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+        if rings.flow.remote_ns.swap(ns, Ordering::Relaxed) != ns {
+            log::info!("{addr}: the headset reports {} ms delay", ns / 1_000_000);
+        }
     }
 
     async fn stop(&mut self) {
