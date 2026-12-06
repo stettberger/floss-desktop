@@ -6,12 +6,14 @@ This project replaces BlueZ with **Floss**, the Bluetooth stack of Android
 and ChromeOS, on an ordinary Linux desktop.
 Your desktop does not notice: `floss-desktop-system`, a Rust shim, speaks
 BlueZ' D-Bus API; `floss-desktop-user`, a small daemon in your session, turns
-headsets into PipeWire devices and sends files to and from your phone. Nix
-builds all of it, Floss included, from source.
+headsets into PipeWire devices, makes the laptop your phone's speaker and
+hands-free set, and sends files to and from your phone. Nix builds all of
+it, Floss included, from source.
 
 ```
-blueman, bluetoothctl, UPower ──► org.bluez      ──► floss-desktop-system ──┐
-PipeWire (headsets, mics)     ─────────────────────► floss-desktop-user ────┼──► Floss ──► your controller
+blueman, bluetoothctl, UPower,
+NetworkManager, BLE apps      ──► org.bluez      ──► floss-desktop-system ──┐
+PipeWire, MPRIS, notifications ────────────────────► floss-desktop-user ────┼──► Floss ──► your controller
 blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-user ────┘   (btmanagerd, btadapterd)
 ```
 
@@ -42,6 +44,8 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
   the fallback.
 - 🌐 **Internet over your phone** (Bluetooth tethering): the phone shows up
   in NetworkManager as a Bluetooth network device (`org.bluez.Network1`).
+  Turn on Bluetooth tethering on the phone first; Android drops the
+  connection right away otherwise.
 - 📡 **BLE apps work:** GATT client and server and LE advertising through
   `org.bluez`, for bleak, `bluetoothctl` and other BlueZ GATT programs.
 - 🔋 **Battery levels** of headsets and phones in your panel (UPower).
@@ -53,8 +57,9 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
 
 Tested with blueman and `bluetoothctl` on a MediaTek controller (0e8d:e616):
 Keychron K5 Pro (typing), soundcore P40i (music in AAC, calls with mSBC), and
-a Pixel 9a (pairing, files both ways). GNOME and KDE use the same D-Bus API
-but have not been tried yet.
+a Pixel 9a (pairing, files both ways, tethering at about 150 KB/s). Phone
+audio and GATT are so far only tested in the VM tests. GNOME and KDE use the
+same D-Bus API but have not been tried yet.
 
 ## Why Floss?
 
@@ -70,7 +75,10 @@ but have not been tried yet.
   encodes the codecs itself and hands out plain PCM, so the PipeWire side
   needs neither codecs nor profile logic.
 - **Rust where it matters.** Floss' daemons and D-Bus services are Rust, and
-  so is everything in this repository.
+  so are both floss-desktop parts. Where Floss keeps a role in its C++ core
+  and on Linux leaves it switched off (A2DP sink, hands-free, AVRCP
+  controller, PAN), a narrow C++ patch serves it on a Unix socket; the logic
+  stays in Rust.
 
 **What you give up, for now:**
 
@@ -79,6 +87,8 @@ but have not been tried yet.
 - The shim covers adapters, devices, pairing, discovery, battery levels,
   GATT (client and server) and LE advertising, not yet BlueZ' profile API
   or AcquireWrite/AcquireNotify.
+- One PAN connection at a time, and Bluetooth's own speed: about 150 KB/s
+  to a Pixel 9a, less while a keyboard is connected (see STATUS.md).
 - No phonebook or messages.
 
 Known problems are listed in [STATUS.md](STATUS.md).
@@ -134,7 +144,10 @@ script's header lists everything it touches.
 
 Members of `bluetooth-audio` get `floss-desktop-user` as a user service next to
 PipeWire. `services.floss.desktopUser.enable` and `services.floss.desktopSystem.enable`
-switch the two parts off, `services.floss.sysprops` sets Floss' system
+switch the two parts off. `services.floss.phoneAudio` (on with the user
+part) lets phones use the laptop as speaker and hands-free set, and
+`services.floss.echoCancel` (on with it, if PipeWire runs) adds echo
+cancellation for those calls. `services.floss.sysprops` sets Floss' system
 properties, and `services.floss.migrateBluezPairings` controls the one-time
 import of BlueZ' pairings (directories of adapters no longer present move to
 `/var/lib/bluetooth-other-adapters`, because Floss would pick one at random).
@@ -206,9 +219,9 @@ The script builds only the test driver and runs the VM as your user through
 
 | Path | What |
 |---|---|
-| [`system/`](system/) | `floss-desktop-system`: `org.bluez` on top of Floss' `org.chromium.bluetooth` (Rust, zbus) |
-| [`user/`](user/) | `floss-desktop-user`: headsets as PipeWire outputs and microphones, file transfer as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
-| [`nix/`](nix/) | Floss and its dependencies ([floss.nix](nix/pkgs/floss.nix)), the NixOS module ([module.nix](nix/module.nix)), patches to Floss ([patches/](nix/patches/)), VM tests ([tests/](nix/tests/)) |
+| [`system/`](system/) | `floss-desktop-system`: `org.bluez` on top of Floss' `org.chromium.bluetooth`, with GATT, advertising and `Network1` (Rust, zbus) |
+| [`user/`](user/) | `floss-desktop-user`: headsets as PipeWire outputs and microphones, phone audio, calls and MPRIS, file transfer as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
+| [`nix/`](nix/) | Floss and its dependencies ([floss.nix](nix/pkgs/floss.nix)), the NixOS module ([module.nix](nix/module.nix)), patches to Floss ([patches/](nix/patches/)), VM tests with Bumble devices ([tests/](nix/tests/)) |
 | [`scripts/`](scripts/) | trying Floss on a running system, VM tests, incremental Floss builds |
 | [`docs/`](docs/) | Floss' D-Bus API and audio path, read from its source |
 
@@ -224,7 +237,8 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
   `floss-desktop-user` become one `floss-desktop`, with a system role
   (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
-- Try phone audio, calls and tethering with the Pixel 9a.
+- Try phone audio and calls with the Pixel 9a, and GATT with real BLE
+  devices.
 
 ## License
 

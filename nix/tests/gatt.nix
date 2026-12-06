@@ -21,6 +21,12 @@ pkgs.testers.runNixOSTest {
         "${pkgs.python3.withPackages (p: [ p.bumble ])}/bin/python3 ${./bumble-vhci.py} gatt";
     };
     environment.systemPackages = [ pkgs.bluez python ];
+    # As on a desktop: the GATT application runs as an ordinary user, and
+    # the shim (root) calls back into its connection. Classic dbus-daemon
+    # (Debian, Ubuntu: try-floss.sh), while the other tests use NixOS'
+    # dbus-broker.
+    users.users.alice = { isNormalUser = true; uid = 1000; };
+    services.dbus.implementation = "dbus";
     systemd.services.floss-desktop-system.environment.RUST_LOG = "debug,zbus=info";
   };
 
@@ -108,7 +114,8 @@ pkgs.testers.runNixOSTest {
             )
 
         with subtest("GATT server: application served to a Bumble central"):
-            machine.succeed("systemd-run --unit=gatt-app python3 ${./gatt-app.py}")
+            machine.succeed("install -o alice -m 0644 /dev/null /run/gatt-app.log")
+            machine.succeed("systemd-run --unit=gatt-app --uid=alice python3 ${./gatt-app.py}")
             machine.wait_until_succeeds("grep -q 'advertisement registered' /run/gatt-app.log", timeout=30)
             machine.succeed("touch /run/bumble-central-go")
             machine.wait_until_succeeds(

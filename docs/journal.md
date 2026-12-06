@@ -223,3 +223,13 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 - `floss-pan.patch` is now in `nix/pkgs/floss.nix`, after the phone patches; the `pan` test uses the regular build.
 - **btadapterd aborted on every power-off** since the HF client patch: the `FlossLineServer`s are static objects, btadapterd exits without calling their cleanup, and destroying a joinable `std::thread` calls `terminate()` (seen as a core dump in the `differential` test). `~FlossLineServer()` now stops the thread.
 - All six VM tests pass on main: module, differential, audio, phone, gatt, pan. The `differential` test's occasional `Adapter1.Alias` difference after power-on is not understood yet; the test now runs the shim with debug logging to catch it.
+
+## PAN with the Pixel 9a (2026-12-06)
+
+- **Drops at once:** Floss reports the connection up (`bt-pan`), and the phone sends an L2CAP disconnect within a second. That is Android's PAN service with Bluetooth tethering off. After turning it on in the phone: NetworkManager gets DHCP, and traffic flows.
+- **Speed:** downloads of 1–2 MB ran at 81–120 KB/s with the Keychron connected and at 154–159 KB/s without it. btmon (in the user channel's monitor) showed packet type mask 0xcc18 (EDR allowed, 5 slots). RX fragments are 1021 bytes, a 3-DH5 payload, with mostly 8–20 ms between them. The phone is central (role change at setup; an Android NAP requires it). The link is in active mode, not sniff. So the limit is scatternet scheduling on the MediaTek controller, and the keyboard's 7.5 ms interval costs about a third. The ~100 KB/s of OPP has the same cause.
+- Without NetworkManager (`Network1.Connect` alone) there is no DHCPv4, only IPv6 from the phone's router advertisement.
+
+## GATT server apps as an ordinary user (2026-12-06)
+
+- The `gatt` test now runs its application as a user under dbus-daemon. Root's callbacks into the app (ReadValue, GetManagedObjects, Release) pass without extra policy lines under both dbus-daemon and dbus-broker. bluetoothd's `bluetooth.conf` allows them explicitly, but here that is not needed.
