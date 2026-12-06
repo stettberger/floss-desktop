@@ -28,7 +28,8 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
   microphone starts a call (HFP, mSBC or CVSD) by itself.
 - 📱 **The laptop as your phone's speaker and hands-free set.** Music from
   the phone plays as a PipeWire stream named after it. Calls routed to the
-  laptop play the caller on your speakers and send your microphone; an
+  laptop play the caller on your speakers and send your microphone, with
+  echo cancellation; an
   incoming call shows a notification with Answer and Decline. The phone's
   battery level shows in the panel, and what it plays shows up as an MPRIS
   player (title, artist, play/pause/next from your panel or media keys).

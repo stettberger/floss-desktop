@@ -293,6 +293,16 @@ pkgs.testers.runNixOSTest {
             print(machine.succeed("cat /run/bumble-phone-sco-rx"))
             user("systemctl --user stop mic.service || true")
 
+        with subtest("the call goes through echo cancellation"):
+            links = user("pw-link -l")
+            print(links)
+            assert (
+                "floss_echo_cancel_sink:playback_FL\n  |<- floss_call.F0_F0_F0_F0_F0_03:output_FL" in links
+            ), "call playback not routed through echo cancel"
+            assert (
+                "floss_echo_cancel_source:capture_FL\n  |-> floss_call_mic.F0_F0_F0_F0_F0_03:input_FL" in links
+            ), "call microphone not routed through echo cancel"
+
         with subtest("hanging up from the desktop ends the call audio"):
             phone_api("HangUp", "s", "${phone}")
             machine.wait_until_succeeds("grep -qx hung_up /run/bumble-phone-hfp", timeout=30)

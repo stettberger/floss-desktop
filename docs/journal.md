@@ -165,3 +165,9 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 - **floss-desktop-user:** `mpris.rs`: per phone its own session-bus connection with name `org.mpris.MediaPlayer2.floss_<addr>`, `Player` with PlaybackStatus, Metadata (xesam title/artist/album/genre/trackNumber, mpris:length) and Position, and Play/Pause/PlayPause/Stop/Next/Previous.
 - **VM test:** the Bumble phone got an AVRCP target. Bumble 0.0.236's target does not answer GetElementAttributes (PDU 0x20); the test subclasses `avrcp.Protocol` for it (the PDU assembler binds `_on_command_pdu` at construction, so patching the instance does not work). Play status follows the A2DP stream, pass-through keys go to `/run/bumble-phone-keys`.
 - **Host load:** the `audio` test's latency and silence checks fail at a host load of 15–18 (the VM gets starved) and pass at load 1, with the same code.
+
+## Echo cancellation for calls (2026-12-06)
+
+- `services.floss.echoCancel` (default: with `phoneAudio` and PipeWire) adds `libpipewire-module-echo-cancel` with WebRTC AEC as `floss_echo_cancel_sink`/`floss_echo_cancel_source`. Noise suppression and gain control are off, so steady tones (and the VM test) pass unchanged. Both nodes have priority 1, so neither becomes a default device. The capture side is passive, so the microphone opens only during a call.
+- The call streams in `pw.rs` set `target.object` to that pair. Without the pair (try-floss.sh, other distributions), WirePlumber falls back to the default devices. Headset calls are untouched: the headset's own microphone has no echo path through the laptop.
+- VM test `phone` checks the links (call → echo-cancel sink, echo-cancel source → call microphone); the 600 Hz and 1 kHz tone checks still pass through it. How well it cancels on real speakers is untested.

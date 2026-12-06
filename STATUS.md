@@ -40,7 +40,8 @@ directions).
     and play status, MPRIS Pause/Play reach the phone, HFP connects, battery 3/5 appears as
     `Battery1` 60 %, an incoming call with caller ID is answered over
     `Phone1.Answer`, caller (600 Hz) reaches the output, a test microphone
-    (1 kHz) reaches the phone, `Phone1.HangUp` ends the call audio.
+    (1 kHz) reaches the phone, both call streams run through the
+    echo-cancel pair, `Phone1.HangUp` ends the call audio.
 - `nix build .#checks…` does not work here (`nixos-test` is missing from
   the `system-features` in nix.conf); the script only builds the test
   driver and starts the VM through `/dev/kvm`.
@@ -85,9 +86,9 @@ directions).
   - Headphones as a PipeWire device with profiles (A2DP/AAC, A2DP/SBC, HFP),
     so that pavucontrol shows them under "Configuration".
   - LE Audio (LC3) over Floss' `.lea_data`.
-  - Phone audio: not yet tried with a real phone (Pixel 9a). No echo
-    cancellation for calls over the laptop's own speakers and microphone
-    (PipeWire's echo-cancel module would do; not wired up). Only one SCO
+  - Phone audio: not yet tried with a real phone (Pixel 9a). Echo
+    cancellation (WebRTC) is only checked for routing in the VM, not for
+    how well it cancels on real speakers. Only one SCO
     link at a time: a phone call and a headset call (`.sco_data`) at once
     are not handled. MPRIS: no seeking, no cover art, no browsing.
 - **Publication:**

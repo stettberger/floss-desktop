@@ -85,6 +85,21 @@ in
       '';
     };
 
+    echoCancel = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.phoneAudio && config.services.pipewire.enable;
+      defaultText = lib.literalExpression
+        "config.services.floss.phoneAudio && config.services.pipewire.enable";
+      description = ''
+        Echo cancellation for calls through a phone, for calls on the
+        machine's own speakers and microphone. Adds a PipeWire echo-cancel
+        node pair (WebRTC AEC; floss_echo_cancel_sink and
+        floss_echo_cancel_source, both following the default devices);
+        floss-desktop-user routes the call's playback and microphone
+        through them. Without it, calls use the default devices directly.
+      '';
+    };
+
     migrateBluezPairings = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -135,6 +150,46 @@ in
       # Floss creates the sockets but not the directory.
       "d /run/bluetooth/audio 2770 root bluetooth-audio -"
     ];
+
+    # The pair floss-desktop-user's call streams target (pw.rs). Not a
+    # default device (low priority); the capture side is passive, so the
+    # microphone stays closed until a call uses the source. Noise
+    # suppression and gain control stay off: only the echo goes.
+    services.pipewire.extraConfig.pipewire."60-floss-echo-cancel" = lib.mkIf cfg.echoCancel {
+      "context.modules" = [
+        {
+          name = "libpipewire-module-echo-cancel";
+          args = {
+            "library.name" = "aec/libspa-aec-webrtc";
+            "aec.args" = {
+              "webrtc.noise_suppression" = false;
+              "webrtc.gain_control" = false;
+              "webrtc.extended_filter" = true;
+            };
+            "capture.props" = {
+              "node.name" = "floss_echo_cancel.capture";
+              "node.passive" = true;
+            };
+            "source.props" = {
+              "node.name" = "floss_echo_cancel_source";
+              "node.description" = "Echo-cancelled microphone (calls)";
+              "priority.session" = 1;
+              "priority.driver" = 1;
+            };
+            "sink.props" = {
+              "node.name" = "floss_echo_cancel_sink";
+              "node.description" = "Echo-cancelled speakers (calls)";
+              "priority.session" = 1;
+              "priority.driver" = 1;
+            };
+            "playback.props" = {
+              "node.name" = "floss_echo_cancel.playback";
+              "node.passive" = true;
+            };
+          };
+        }
+      ];
+    };
 
     services.floss.sysprops = lib.mkIf cfg.phoneAudio {
       "bluetooth.profile.a2dp.sink.enabled" = lib.mkDefault true;

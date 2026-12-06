@@ -607,6 +607,12 @@ impl Playback {
     }
 }
 
+/// The echo-cancel pair the NixOS module sets up (services.floss.echoCancel).
+/// Call streams ask for it; WirePlumber falls back to the default devices
+/// when it is not there.
+const ECHO_CANCEL_SINK: &str = "floss_echo_cancel_sink";
+const ECHO_CANCEL_SOURCE: &str = "floss_echo_cancel_source";
+
 fn make_playback(
     core: &pw::core::CoreRc,
     kind: Playback,
@@ -636,6 +642,9 @@ fn make_playback(
         (*pw::keys::NODE_AUTOCONNECT, "true"),
     ] {
         props.insert(k, v);
+    }
+    if kind == Playback::Call {
+        props.insert("target.object", ECHO_CANCEL_SINK);
     }
     let frame = 2 * channels as usize;
     let prefill = rate as usize * frame * kind.prefill_ms() / 1000 / frame * frame;
@@ -716,6 +725,7 @@ fn make_capture(
     ] {
         props.insert(k, v);
     }
+    props.insert("target.object", ECHO_CANCEL_SOURCE);
     let stream = StreamRc::new(core.clone(), "floss-call-mic", props)?;
     let a = addr.to_string();
     let listener = stream

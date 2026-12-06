@@ -184,8 +184,9 @@ a PipeWire client in Rust ([user/](user/)).
       `Network1` in the shim, NetworkManager)
 - [x] Phone audio on the laptop: A2DP sink and HFP as a hands-free unit,
       with the phone's battery level (patches `floss-a2dp-sink`,
-      `floss-hf-client`; VM test `phone`, Dec 6). Open: real phone, echo
-      cancellation.
+      `floss-hf-client`; VM test `phone`, Dec 6). Open: real phone.
+- [x] Echo cancellation for calls: `services.floss.echoCancel` (PipeWire
+      echo-cancel, WebRTC), call streams target it (Dec 6).
 - [x] AVRCP controller for the sink: the phone's player as MPRIS
       (patch `floss-avrcp-ctrl`, `mpris.rs`; VM test `phone`, Dec 6).
 - [ ] Battery level of the Keychron K5 Pro: Its HID descriptor has no
