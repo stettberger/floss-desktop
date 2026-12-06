@@ -11,6 +11,7 @@ let
   headset = "F0:F0:F0:F0:F0:02";
   node = "floss_output.F0_F0_F0_F0_F0_02.a2dp-sink";
   mic = "floss_input.F0_F0_F0_F0_F0_02.hfp-mic";
+  cardName = "floss_card.F0_F0_F0_F0_F0_02";
 in
 pkgs.testers.runNixOSTest {
   name = "floss-audio";
@@ -258,6 +259,66 @@ pkgs.testers.runNixOSTest {
             before = int(machine.succeed("cat /run/bumble-a2dp-packets"))
             machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=60)
             user("systemctl --user stop play3.service || true")
+
+        with subtest("the headset is a PipeWire device with profiles"):
+            import json
+            def card():
+                for o in json.loads(user("pw-dump")):
+                    props = o.get("info", {}).get("props", {})
+                    if o.get("type", "").endswith("Device") and props.get("device.name") == "${cardName}":
+                        return o
+                return None
+            machine.wait_until_succeeds(
+                "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-dump | grep -q ${cardName}", timeout=30
+            )
+            c = card()
+            params = c["info"]["params"]
+            names = sorted(p["name"] for p in params["EnumProfile"])
+            print(names, params["Profile"])
+            assert names == ["a2dp-sink-aac", "a2dp-sink-sbc", "headset-head-unit", "off"], names
+            assert params["Profile"][0]["name"] == "a2dp-sink-aac", params["Profile"]
+            assert c["info"]["props"]["media.class"] == "Audio/Device"
+            sink = [o for o in json.loads(user("pw-dump"))
+                    if o.get("info", {}).get("props", {}).get("node.name") == "${node}"][0]
+            assert sink["info"]["props"].get("device.id") == c["id"], sink["info"]["props"]
+            card_id = c["id"]
+
+        def wait_profile(name):
+            got = None
+            for _ in range(30):
+                got = card()["info"]["params"]["Profile"][0]["name"]
+                if got == name:
+                    return
+                machine.sleep(1)
+            raise AssertionError(f"profile {got}, not {name}")
+
+        def set_profile(index):
+            user(f"pw-cli set-param {card_id} Profile '{{ index: {index}, save: true }}'")
+
+        with subtest("choosing A2DP/SBC on the device switches the codec"):
+            set_profile(2)
+            machine.wait_until_succeeds("journalctl _UID=1000 | grep -q '${headset}: switching to .*SBC'", timeout=30)
+            user("systemd-run --user --unit=play4 pw-play --target ${node} /tmp/tone.wav")
+            machine.wait_until_succeeds("grep -qx SBC /run/bumble-a2dp-codec", timeout=60)
+            before = int(machine.succeed("cat /run/bumble-a2dp-packets"))
+            machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=60)
+            wait_profile("a2dp-sink-sbc")
+
+        with subtest("choosing HFP on the device sends music over SCO"):
+            calls = int(machine.succeed("journalctl -u bumble-vhci | grep -c 'hfp: SCO up' || true"))
+            set_profile(3)
+            machine.wait_until_succeeds(
+                f"test $(journalctl -u bumble-vhci | grep -c 'hfp: SCO up') -gt {calls}", timeout=60
+            )
+            wait_profile("headset-head-unit")
+
+        with subtest("back to A2DP/AAC"):
+            set_profile(1)
+            machine.wait_until_succeeds("grep -qx AAC /run/bumble-a2dp-codec", timeout=60)
+            before = int(machine.succeed("cat /run/bumble-a2dp-packets"))
+            machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=60)
+            wait_profile("a2dp-sink-aac")
+            user("systemctl --user stop play4.service || true")
 
         with subtest("disconnecting removes the sink"):
             machine.succeed(

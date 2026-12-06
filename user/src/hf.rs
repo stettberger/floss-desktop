@@ -202,7 +202,7 @@ async fn name_of(addr: &str) -> String {
     crate::phone::name_of(addr).await.unwrap_or_else(|| addr.to_string())
 }
 
-pub async fn run(cmd: pipewire::channel::Sender<Cmd>) {
+pub async fn run(cmd: pipewire::channel::Sender<Cmd>, link: crate::obex::Link) {
     let phones: Phones = Arc::default();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<NotifyMsg>();
@@ -245,7 +245,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>) {
                         log::warn!("hands-free: bad line {line:?}");
                         continue;
                     };
-                    handle(ev, &phones, &mut calls, &cmd, &notify_tx, battery.as_deref()).await;
+                    handle(ev, &phones, &mut calls, &cmd, &notify_tx, battery.as_deref(), &link).await;
                 }
                 Some(c) = cmd_rx.recv() => {
                     log::info!("hands-free: {c}");
@@ -262,6 +262,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>) {
         }
         let gone: Vec<String> = phones.lock().unwrap().drain().map(|(a, _)| a).collect();
         for a in gone {
+            link.disconnected(&a);
             let _ = notify_tx.send(NotifyMsg::Clear { addr: a });
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -275,12 +276,20 @@ async fn handle(
     cmd: &pipewire::channel::Sender<Cmd>,
     notify: &UnboundedSender<NotifyMsg>,
     battery: Option<&Battery>,
+    link: &crate::obex::Link,
 ) {
+    // The caller as the notification shows them: with the name from the
+    // phone's phonebook, if we have it.
+    let shown = |number: String| match link.name_for(&number) {
+        Some(name) if !number.is_empty() => format!("{name} ({number})"),
+        _ => number,
+    };
     match ev {
         Event::Hello | Event::Other => {}
         Event::Connection { addr, state } => {
             if state == 0 {
                 log::info!("hands-free: {addr} disconnected");
+                link.disconnected(&addr);
                 phones.lock().unwrap().remove(&addr);
                 if let Some(sco) = calls.remove(&addr) {
                     sco.stop();
@@ -293,6 +302,7 @@ async fn handle(
             } else {
                 if state == 3 {
                     log::info!("hands-free: {addr} connected (service level)");
+                    link.connected(&addr);
                 }
                 phones.lock().unwrap().entry(addr).or_default().connection = state;
             }
@@ -321,7 +331,7 @@ async fn handle(
             log::info!("hands-free: {addr} call setup {state}");
             if state == 1 {
                 let name = name_of(&addr).await;
-                let _ = notify.send(NotifyMsg::Incoming { addr, phone: name, caller });
+                let _ = notify.send(NotifyMsg::Incoming { addr, phone: name, caller: shown(caller) });
             } else {
                 let _ = notify.send(NotifyMsg::Clear { addr });
             }
@@ -336,7 +346,7 @@ async fn handle(
             };
             if ringing {
                 let name = name_of(&addr).await;
-                let _ = notify.send(NotifyMsg::Incoming { addr, phone: name, caller: number });
+                let _ = notify.send(NotifyMsg::Incoming { addr, phone: name, caller: shown(number) });
             }
         }
         Event::Ring { addr } => log::debug!("hands-free: {addr} rings"),

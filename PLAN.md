@@ -154,6 +154,9 @@ a PipeWire client in Rust ([user/](user/)).
 - [x] Test the SCO PCM path, mSBC and LC3-SWB.
       → CVSD and mSBC work; LC3-SWB untested (no headset).
 - [x] Profile switch A2DP ↔ HFP when the microphone is opened.
+- [x] Headsets as PipeWire devices with profiles (A2DP AAC/SBC, HFP, Off)
+      for pavucontrol's "Configuration" (Dec 6; VM test `audio`,
+      `floss-a2dp-codec-choice.patch`).
 
 ### LE Audio
 - [ ] Check the state of LC3/Auracast in the Linux build.
@@ -204,7 +207,9 @@ a PipeWire client in Rust ([user/](user/)).
       Battery Strength usage and it offers only the HID service (0x1124), so
       neither kernel `power_supply` nor Floss' BAS. Find out whether BlueZ
       ever showed it (Dec 6).
-- [ ] Phone book/messages (PBAP/MAP) – only if needed.
+- [x] Phone book/messages (PBAP/MAP) as obexd's PhonebookAccess1 and
+      MessageAccess1; new SMS as notifications, caller names in call
+      notifications (Dec 6; VM test `phone`). Open: real phone.
 - [x] Which codecs does the Linux build actually provide?
       → SBC, with a flag AAC.
 - [x] Does SCO over the user channel need non-mainline kernel patches?

@@ -38,6 +38,7 @@ pub mod op {
 
 pub mod rsp {
     pub const CONTINUE: u8 = 0x90;
+    pub const NOT_FOUND: u8 = 0xC4;
     pub const SUCCESS: u8 = 0xA0;
     pub const BAD_REQUEST: u8 = 0xC0;
     pub const FORBIDDEN: u8 = 0xC3;
@@ -49,7 +50,45 @@ pub mod rsp {
     pub const SERVICE_UNAVAILABLE: u8 = 0xD3;
 }
 
-mod hid {
+/// Application parameters (PBAP, MAP): tag, length, value triplets.
+pub const APP_PARAMS: u8 = 0x4C;
+
+pub fn app_params(tags: &[(u8, Vec<u8>)]) -> Header {
+    let mut d = Vec::new();
+    for (t, v) in tags {
+        d.push(*t);
+        d.push(v.len() as u8);
+        d.extend(v);
+    }
+    Header::Other(APP_PARAMS, d)
+}
+
+/// All application parameters among `headers`, by tag.
+pub fn parse_app_params(headers: &[Header]) -> std::collections::HashMap<u8, Vec<u8>> {
+    let mut out = std::collections::HashMap::new();
+    for h in headers {
+        if let Header::Other(APP_PARAMS, d) = h {
+            let mut i = 0;
+            while i + 2 <= d.len() {
+                let (t, l) = (d[i], d[i + 1] as usize);
+                if i + 2 + l > d.len() {
+                    break;
+                }
+                out.insert(t, d[i + 2..i + 2 + l].to_vec());
+                i += 2 + l;
+            }
+        }
+    }
+    out
+}
+
+/// A 128-bit UUID in its 16 bytes, from its text form.
+pub fn uuid_bytes(s: &str) -> Vec<u8> {
+    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
+pub mod hid {
     pub const NAME: u8 = 0x01;
     pub const DESCRIPTION: u8 = 0x05;
     pub const TYPE: u8 = 0x42;
@@ -573,6 +612,20 @@ impl fmt::Display for PushError {
 
 impl std::error::Error for PushError {}
 
+/// A response code as text, for errors shown to users.
+pub fn response_name(code: u8) -> String {
+    match code {
+        rsp::BAD_REQUEST => "bad request".into(),
+        rsp::FORBIDDEN => "forbidden; allow access on the phone".into(),
+        rsp::NOT_FOUND => "not found".into(),
+        rsp::NOT_ACCEPTABLE => "not acceptable".into(),
+        rsp::NOT_IMPLEMENTED => "not implemented".into(),
+        rsp::SERVICE_UNAVAILABLE => "service unavailable".into(),
+        rsp::INTERNAL_SERVER_ERROR => "internal error".into(),
+        c => format!("OBEX response {c:#04x}"),
+    }
+}
+
 impl From<io::Error> for PushError {
     fn from(e: io::Error) -> Self {
         PushError::Io(e)
@@ -588,18 +641,27 @@ pub struct Client<S> {
     peer_max: usize,
     /// Ask for SRM (L2CAP only).
     srm: bool,
+    /// From a CONNECT with Target: sent first in every request.
+    conn_id: Option<u32>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// CONNECT; expects Success. `srm`: ask for Single Response Mode in
     /// each PUT (only over L2CAP, GOEP 2.0).
-    pub async fn connect(mut stream: S, srm: bool) -> Result<Self, PushError> {
+    pub async fn connect(stream: S, srm: bool) -> Result<Self, PushError> {
+        Self::connect_with(stream, srm, vec![]).await
+    }
+
+    /// CONNECT to a directed service: `headers` holds its Target (and for
+    /// PBAP 1.2 its application parameters); the response's ConnectionId
+    /// goes into every later request.
+    pub async fn connect_with(mut stream: S, srm: bool, headers: Vec<Header>) -> Result<Self, PushError> {
         write_packet(
             &mut stream,
             &Packet {
                 code: op::CONNECT,
                 connect: Some((OBEX_VERSION, 0, MAX_PACKET)),
-                headers: vec![],
+                headers,
             },
         )
         .await?;
@@ -616,7 +678,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 "peer max packet length too small ({peer_max})"
             )));
         }
-        Ok(Client { stream, peer_max, srm })
+        let conn_id = resp.headers.iter().find_map(|h| match h {
+            Header::ConnectionId(v) => Some(*v),
+            _ => None,
+        });
+        Ok(Client { stream, peer_max, srm, conn_id })
     }
 
     /// Pushes one object. `progress` gets the bytes sent so far after each
@@ -717,12 +783,105 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
     }
 
+    /// `headers` with the ConnectionId in front, if there is one.
+    fn with_id(&self, mut headers: Vec<Header>) -> Vec<Header> {
+        if let Some(id) = self.conn_id {
+            headers.insert(0, Header::ConnectionId(id));
+        }
+        headers
+    }
+
+    /// GET: the whole object and the headers that came with it (Body and
+    /// EndOfBody left out). Uses SRM where the client asks for it.
+    pub async fn get(&mut self, headers: Vec<Header>) -> Result<(Vec<u8>, Vec<Header>), PushError> {
+        let mut first_headers = self.with_id(headers);
+        if self.srm {
+            first_headers.insert(0, srm_header());
+        }
+        let (mut body, mut got) = (Vec::new(), Vec::new());
+        let (mut first, mut srm, mut wait) = (true, false, false);
+        loop {
+            if first || !srm || wait {
+                let headers = if first { std::mem::take(&mut first_headers) } else { vec![] };
+                write_packet(&mut self.stream, &Packet { code: op::GET_FINAL, connect: None, headers }).await?;
+            }
+            let resp = read_response(&mut self.stream, false).await?;
+            if first && self.srm {
+                srm = has_one_byte(&resp.headers, hid::SRM, SRM_ENABLE);
+            }
+            wait = srm && has_one_byte(&resp.headers, hid::SRMP, SRMP_WAIT);
+            for h in resp.headers {
+                match h {
+                    Header::Body(d) | Header::EndOfBody(d) => body.extend(d),
+                    Header::Other(hid::SRM, _) | Header::Other(hid::SRMP, _) => {}
+                    h => got.push(h),
+                }
+            }
+            match resp.code {
+                rsp::CONTINUE => first = false,
+                rsp::SUCCESS => return Ok((body, got)),
+                c => return Err(PushError::Refused(c)),
+            }
+        }
+    }
+
+    /// PUT of a small object held in memory (no SRM); returns the headers
+    /// of the final response (MAP's PushMessage answers with a Name).
+    pub async fn put_object(&mut self, headers: Vec<Header>, body: &[u8]) -> Result<Vec<Header>, PushError> {
+        let mut first = Some(self.with_id(headers));
+        let mut rest = body;
+        loop {
+            let mut headers = first.take().unwrap_or_default();
+            let overhead = Packet { code: op::PUT, connect: None, headers: headers.clone() }.encode().len() + 3;
+            let cap = self
+                .peer_max
+                .checked_sub(overhead)
+                .filter(|c| *c > 0)
+                .ok_or_else(|| PushError::Protocol("headers do not fit into one packet".into()))?;
+            let n = rest.len().min(cap);
+            let fin = n == rest.len();
+            let (chunk, tail) = rest.split_at(n);
+            rest = tail;
+            headers.push(if fin { Header::EndOfBody(chunk.to_vec()) } else { Header::Body(chunk.to_vec()) });
+            let code = if fin { op::PUT_FINAL } else { op::PUT };
+            write_packet(&mut self.stream, &Packet { code, connect: None, headers }).await?;
+            let resp = read_response(&mut self.stream, false).await?;
+            match (fin, resp.code) {
+                (true, rsp::SUCCESS) => return Ok(resp.headers),
+                (false, rsp::CONTINUE) => {}
+                (_, c) => return Err(PushError::Refused(c)),
+            }
+        }
+    }
+
+    /// SETPATH: `None` with `up` to the parent, `Some("")` to the root,
+    /// `Some(name)` into a folder (never created).
+    pub async fn setpath(&mut self, name: Option<&str>, up: bool) -> Result<(), PushError> {
+        let mut headers = self.with_id(vec![]);
+        if let Some(n) = name {
+            headers.push(Header::Name(n.to_string()));
+        }
+        let mut raw = Packet { code: op::SETPATH, connect: None, headers }.encode();
+        // Flags (bit 0: back up a level, bit 1: do not create), constants.
+        let flags = 0x02 | u8::from(up);
+        raw.splice(3..3, [flags, 0]);
+        let len = raw.len() as u16;
+        raw[1..3].copy_from_slice(&len.to_be_bytes());
+        self.stream.write_all(&raw).await?;
+        self.stream.flush().await?;
+        let resp = read_response(&mut self.stream, false).await?;
+        if resp.code != rsp::SUCCESS {
+            return Err(PushError::Refused(resp.code));
+        }
+        Ok(())
+    }
+
     /// DISCONNECT; ignores errors and EOF.
     pub async fn disconnect(mut self) {
         let bye = Packet {
             code: op::DISCONNECT,
             connect: None,
-            headers: vec![],
+            headers: self.with_id(vec![]),
         };
         if write_packet(&mut self.stream, &bye).await.is_ok() {
             let _ = read_response(&mut self.stream, false).await;

@@ -2,6 +2,7 @@
 //! `Audio/Source` node for its microphone; a playback stream while a phone
 //! plays to us.
 
+use crate::card;
 use crate::latency::{self, Flow, RateControl};
 use crate::volume;
 use crate::{Cmd, MicRing, Ring, Up, BYTES_PER_SEC, CHANNELS, FRAME, MIC_RATE, RATE};
@@ -124,6 +125,8 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
         .register();
 
     let nodes: Rc<RefCell<HashMap<String, Node>>> = Rc::default();
+    // Per headset its device with the profiles (card.rs).
+    let cards: Rc<RefCell<HashMap<String, card::Card>>> = Rc::default();
     let phone: Rc<RefCell<Option<Stream>>> = Rc::default();
     // A call through a phone: playback (the caller) and capture (us).
     let calls: Rc<RefCell<HashMap<String, (Stream, Stream)>>> = Rc::default();
@@ -132,35 +135,36 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
         let core = core.clone();
         move |cmd| match cmd {
             Cmd::Add { addr, name, hfp, hw_volume } => {
-                if nodes.borrow().contains_key(&addr) {
+                if nodes.borrow().contains_key(&addr) || cards.borrow().contains_key(&addr) {
                     return;
                 }
-                let vol = Rc::new(SinkVolume::default());
-                vol.hw.set(hw_volume);
-                let (sink, speaker, flow) = match make_sink(&core, &addr, &name, up.clone(), vol.clone()) {
-                    Ok(s) => s,
-                    Err(e) => return log::error!("sink for {addr}: {e}"),
+                // The device first; its nodes once it has a global id.
+                let make = {
+                    let (core, nodes, up, addr, name) = (core.clone(), nodes.clone(), up.clone(), addr.clone(), name.clone());
+                    move |device: Option<u32>| add_nodes(&core, &nodes, &up, &addr, &name, hfp, hw_volume, device)
                 };
-                log::info!("sink for {addr} ({name}){}", if hw_volume { ", volume in the headset" } else { "" });
-                let (mic, mic_ring) = if hfp {
-                    match make_mic(&core, &addr, &name) {
-                        Ok((m, r)) => {
-                            log::info!("microphone for {addr} ({name})");
-                            (Some(m), Some(r))
-                        }
-                        Err(e) => {
-                            log::error!("microphone for {addr}: {e}");
-                            (None, None)
-                        }
+                let select = {
+                    let (up, addr) = (up.clone(), addr.clone());
+                    move |profile, save| {
+                        log::info!("{addr}: profile {} chosen{}", card::Profile::name(profile), if save { " (to keep)" } else { "" });
+                        let _ = up.send(Up::Profile { addr: addr.clone(), profile, save });
                     }
-                } else {
-                    (None, None)
                 };
-                let _ = up.send(Up::Nodes { addr: addr.clone(), speaker, mic: mic_ring, flow });
-                if hw_volume {
-                    vol.start_hw(&sink.stream, &addr, &up);
+                let offer = card::Offer { aac: false, hfp };
+                match card::Card::new(&core, &addr, &name, offer, card::Profile::A2dpSbc, Box::new(select), Box::new(make)) {
+                    Ok(c) => {
+                        cards.borrow_mut().insert(addr, c);
+                    }
+                    Err(e) => {
+                        log::warn!("device for {addr}: {e}; nodes without it");
+                        add_nodes(&core, &nodes, &up, &addr, &name, hfp, hw_volume, None);
+                    }
                 }
-                nodes.borrow_mut().insert(addr, Node { sink, mic, vol });
+            }
+            Cmd::Profile { addr, offer, active, save } => {
+                if let Some(c) = cards.borrow().get(&addr) {
+                    c.update(offer, active, save);
+                }
             }
             Cmd::HwVolume { addr, on } => {
                 if let Some(n) = nodes.borrow().get(&addr) {
@@ -184,12 +188,14 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
                 }
             }
             Cmd::Remove(addr) => {
+                cards.borrow_mut().remove(&addr);
                 if let Some(n) = nodes.borrow_mut().remove(&addr) {
                     log::info!("removing nodes for {addr}");
                     n.disconnect();
                 }
             }
             Cmd::Clear => {
+                cards.borrow_mut().clear();
                 for (addr, n) in nodes.borrow_mut().drain() {
                     log::info!("removing nodes for {addr}");
                     n.disconnect();
@@ -236,6 +242,49 @@ pub fn run(cmds: pw::channel::Receiver<Cmd>, up: UnboundedSender<Up>) -> Result<
 
     mainloop.run();
     Ok(())
+}
+
+/// A headset's sink, and with HFP its microphone, below `device`.
+#[allow(clippy::too_many_arguments)]
+fn add_nodes(
+    core: &pw::core::CoreRc,
+    nodes: &Rc<RefCell<HashMap<String, Node>>>,
+    up: &UnboundedSender<Up>,
+    addr: &str,
+    name: &str,
+    hfp: bool,
+    hw_volume: bool,
+    device: Option<u32>,
+) {
+    if nodes.borrow().contains_key(addr) {
+        return;
+    }
+    let vol = Rc::new(SinkVolume::default());
+    vol.hw.set(hw_volume);
+    let (sink, speaker, flow) = match make_sink(core, addr, name, device, up.clone(), vol.clone()) {
+        Ok(s) => s,
+        Err(e) => return log::error!("sink for {addr}: {e}"),
+    };
+    log::info!("sink for {addr} ({name}){}", if hw_volume { ", volume in the headset" } else { "" });
+    let (mic, mic_ring) = if hfp {
+        match make_mic(core, addr, name, device) {
+            Ok((m, r)) => {
+                log::info!("microphone for {addr} ({name})");
+                (Some(m), Some(r))
+            }
+            Err(e) => {
+                log::error!("microphone for {addr}: {e}");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let _ = up.send(Up::Nodes { addr: addr.to_string(), speaker, mic: mic_ring, flow });
+    if hw_volume {
+        vol.start_hw(&sink.stream, addr, up);
+    }
+    nodes.borrow_mut().insert(addr.to_string(), Node { sink, mic, vol });
 }
 
 pub fn node_name(addr: &str) -> String {
@@ -447,10 +496,14 @@ fn make_sink(
     core: &pw::core::CoreRc,
     addr: &str,
     name: &str,
+    device: Option<u32>,
     up: UnboundedSender<Up>,
     vol: Rc<SinkVolume>,
 ) -> Result<(Stream, Ring, Arc<Flow>), pw::Error> {
     let mut props = PropertiesBox::new();
+    if let Some(d) = device {
+        props.insert("device.id", d.to_string());
+    }
     for (k, v) in [
         (*pw::keys::MEDIA_TYPE, "Audio"),
         (*pw::keys::MEDIA_CLASS, "Audio/Sink"),
@@ -763,9 +816,13 @@ fn make_mic(
     core: &pw::core::CoreRc,
     addr: &str,
     name: &str,
+    device: Option<u32>,
 ) -> Result<(Stream, MicRing), pw::Error> {
     let label = if name.is_empty() { addr } else { name };
     let mut props = PropertiesBox::new();
+    if let Some(d) = device {
+        props.insert("device.id", d.to_string());
+    }
     for (k, v) in [
         (*pw::keys::MEDIA_TYPE, "Audio"),
         (*pw::keys::MEDIA_CLASS, "Audio/Source"),

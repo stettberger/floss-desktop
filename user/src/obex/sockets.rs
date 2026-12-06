@@ -95,6 +95,8 @@ pub struct Socket {
     /// RFCOMM channel or L2CAP PSM.
     pub channel: i32,
     pub l2cap: bool,
+    /// The listener it came in on (0 for outgoing connections).
+    pub listener: u64,
 }
 
 impl Socket {
@@ -135,7 +137,7 @@ fn parse_socket(d: Dict) -> Option<Socket> {
     };
     // Our own copy: the message's fd closes with the message.
     let fd = OwnedFd::try_from(fd).ok()?;
-    Some(Socket { fd, addr, channel, l2cap })
+    Some(Socket { fd, addr, channel, l2cap, listener: 0 })
 }
 
 /// The number inside one of Floss' `Option<i32>` dicts.
@@ -243,7 +245,8 @@ impl Callback {
     }
     fn on_handle_incoming_connection(&self, listener_id: u64, socket: Dict) {
         match parse_socket(socket) {
-            Some(s) => {
+            Some(mut s) => {
+                s.listener = listener_id;
                 let kind = if s.l2cap { "L2CAP" } else { "RFCOMM" };
                 log::info!("incoming {kind} connection from {} (listener {listener_id})", s.addr);
                 let _ = self.incoming.send(s);

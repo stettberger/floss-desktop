@@ -10,8 +10,8 @@ findings: [docs/journal.md](docs/journal.md).
 | Sources | Floss pinned to `android-17.0.0_r2`, helper repos pinned to the revisions from `build.py` and the dpkg scripts ([nix/sources.nix](nix/sources.nix)) | `nix build` |
 | **Floss** (btmanagerd, btadapterd, btclient, MMC codec service) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
 | NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-desktop-user` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
-| Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1; GATT client (GattService1/Characteristic1/Descriptor1 of remote devices: read, write, notify), GattManager1 (GATT server for local apps), LEAdvertisingManager1; Network1 (internet over a phone, PAN user) with `floss-pan.patch` | 36 unit tests, VM tests `module`, `differential`, `gatt`, `pan`, comparison with bluetoothd, hardware (PAN with a Pixel 9a) |
-| `floss-desktop-user` ([user/](user/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex`; from a phone: music as a playback stream, calls (caller to the default output, default microphone to the phone), battery level to Floss' BatteryProviderManager, incoming-call notification, `org.floss_desktop_user.Phone1` (Answer, HangUp, Dial, SendDtmf, SetAudio, Status) on the session bus | 33 unit tests, VM tests `audio`, `phone`, hardware (headsets) |
+| Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1; GATT client (GattService1/Characteristic1/Descriptor1 of remote devices: read, write, notify), GattManager1 (GATT server for local apps), AcquireWrite/AcquireNotify, LEAdvertisingManager1; ProfileManager1 (RFCOMM profiles); Network1 (internet over a phone, PAN user) with `floss-pan.patch` | 42 unit tests, VM tests `module`, `differential`, `gatt`, `pan`, comparison with bluetoothd, hardware (PAN with a Pixel 9a) |
+| `floss-desktop-user` ([user/](user/)) | one PipeWire device per headset with profiles (A2DP AAC/SBC, HFP, Off), an output (AAC, else SBC) with fixed, reported latency and hardware volume, and with HFP a microphone input (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM), the phone's contacts (PBAP) and messages (MAP, new ones as notifications) as `org.bluez.obex`; from a phone: music as a playback stream, calls (caller to the default output, default microphone to the phone), battery level to Floss' BatteryProviderManager, incoming-call notification with the caller's name, `org.floss_desktop_user.Phone1` (Answer, HangUp, Dial, SendDtmf, SetAudio, Status) on the session bus | 49 unit tests, VM tests `audio`, `phone`, hardware (headsets) |
 | try-floss ([scripts/try-floss.sh](scripts/try-floss.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
 
 **Tested hardware:** MediaTek controller 0e8d:e616 (kernel ≥ 6.16 for
@@ -104,8 +104,8 @@ directions).
   - Track and playback status over AVRCP from MPRIS (the other way:
     desktop player → headset display).
   - SBC-XQ for headphones without AAC.
-  - Headphones as a PipeWire device with profiles (A2DP/AAC, A2DP/SBC, HFP),
-    so that pavucontrol shows them under "Configuration".
+  - The headset's device shows profiles, but the microphone stays as a
+    node in the A2DP profiles too (without sound there).
   - LE Audio (LC3) over Floss' `.lea_data`.
   - Phone audio with the Pixel 9a: music (44.1 kHz) with track info over
     MPRIS, and a 41 s call in mSBC (16 kHz) with the microphone fully

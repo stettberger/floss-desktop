@@ -37,6 +37,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, proxy, Connection};
 
 use super::proto::{self, Offer, PushHandler};
+use super::{map, pbap, phone_data};
 use super::sockets::{uuid16, Sdp, Socket, Sockets};
 use super::Res;
 
@@ -51,16 +52,18 @@ const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often Transferred is announced during a transfer.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
-type Client = proto::Client<tokio::net::UnixStream>;
+pub(super) type Client = proto::Client<tokio::net::UnixStream>;
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.bluez.obex.Error")]
-enum Error {
+pub(super) enum Error {
     #[zbus(error)]
     ZBus(zbus::Error),
     Failed(String),
     InvalidArguments(String),
     NotAuthorized(String),
+    Forbidden(String),
+    NotSupported(String),
 }
 
 #[proxy(interface = "org.bluez.obex.Agent1")]
@@ -69,8 +72,8 @@ trait Agent {
     fn cancel(&self) -> zbus::Result<()>;
 }
 
-struct Shared {
-    bus: Connection,
+pub(super) struct Shared {
+    pub(super) bus: Connection,
     sockets: RwLock<Option<Arc<Sockets>>>,
     /// For the peer's L2CAP PSM; `None` without GOEP.
     sdp: RwLock<Option<Arc<Sdp>>>,
@@ -80,14 +83,28 @@ struct Shared {
     sessions: AtomicU32,
     transfers: AtomicU32,
     /// Client sessions: their OBEX connection, `None` once broken.
-    clients: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Client>>>>>,
+    clients: Mutex<HashMap<String, ClientRef>>,
+    /// The listener of our MAP notification server (MNS).
+    mns: Mutex<Option<u64>>,
+    /// Message access sessions by session path, for MNS events.
+    pub(super) mas: Mutex<HashMap<String, Arc<map::Mas>>>,
+    /// Sessions we keep open ourselves (phone_data's MAP session): handed
+    /// out to clients asking for the same, and not closed by their
+    /// RemoveSession. A phone takes one connection per message service.
+    pub(super) kept: Mutex<std::collections::HashSet<String>>,
 }
 
+/// A client session's OBEX connection, `None` once broken.
+pub(super) type ClientRef = Arc<tokio::sync::Mutex<Option<Client>>>;
+
 impl Shared {
-    fn next_session(&self, kind: &str) -> String {
+    pub(super) fn next_session(&self, kind: &str) -> String {
         format!("{ROOT_PATH}/{kind}/session{}", self.sessions.fetch_add(1, Ordering::Relaxed))
     }
-    fn transfer_path(&self, session: &str) -> String {
+    pub(super) fn client(&self, session: &str) -> Option<ClientRef> {
+        self.clients.lock().unwrap().get(session).cloned()
+    }
+    pub(super) fn transfer_path(&self, session: &str) -> String {
         format!("{session}/transfer{}", self.transfers.fetch_add(1, Ordering::Relaxed))
     }
 }
@@ -99,6 +116,7 @@ struct Session {
     destination: String,
     channel: u8,
     root: String,
+    target: String,
 }
 
 #[interface(name = "org.bluez.obex.Session1")]
@@ -117,7 +135,7 @@ impl Session {
     }
     #[zbus(property)]
     fn target(&self) -> String {
-        OPP_TARGET_UUID.into()
+        self.target.clone()
     }
     #[zbus(property)]
     fn root(&self) -> String {
@@ -125,16 +143,16 @@ impl Session {
     }
 }
 
-struct Transfer {
-    status: String,
-    name: String,
-    size: u64,
-    transferred: u64,
-    filename: String,
-    session: OwnedObjectPath,
+pub(super) struct Transfer {
+    pub(super) status: String,
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) transferred: u64,
+    pub(super) filename: String,
+    pub(super) session: OwnedObjectPath,
     /// Stops the work behind the transfer (the push, or the whole incoming
     /// connection).
-    abort: Option<tokio::task::AbortHandle>,
+    pub(super) abort: Option<tokio::task::AbortHandle>,
 }
 
 #[interface(name = "org.bluez.obex.Transfer1")]
@@ -176,7 +194,7 @@ impl Transfer {
 
 /// Sets a transfer's status and announces it; a final status also removes
 /// the object.
-async fn set_status(bus: &Connection, path: &str, status: &str, transferred: Option<u64>) {
+pub(super) async fn set_status(bus: &Connection, path: &str, status: &str, transferred: Option<u64>) {
     let Ok(iface) = bus.object_server().interface::<_, Transfer>(path).await else { return };
     {
         let mut t = iface.get_mut().await;
@@ -322,78 +340,258 @@ impl ObjectPush {
     }
 }
 
-fn owned(s: &str) -> OwnedValue {
+pub(super) fn owned(s: &str) -> OwnedValue {
     OwnedValue::from(zbus::zvariant::Str::from(s.to_string()))
+}
+
+/// Where a GET lands when the caller names no file (as obexd: a fresh
+/// file in its cache).
+fn temp_target(sh: &Shared) -> PathBuf {
+    let dir = root_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("obex-client-{}-{}", std::process::id(), sh.transfers.load(Ordering::Relaxed)))
+}
+
+/// The work behind a PBAP or MAP transfer: given the session's OBEX
+/// connection, returns the bytes to store (a GET), or an empty vector
+/// (a PUT).
+pub(super) type Work = Box<
+    dyn FnOnce(&mut Client) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, proto::PushError>> + Send + '_>>
+        + Send,
+>;
+
+/// Runs `work` as a Transfer1 of `session`: queued, active, then complete
+/// (with the bytes in `targetfile`) or error. Returns obexd's answer:
+/// the transfer's path and its properties.
+pub(super) async fn transfer(
+    sh: &Arc<Shared>,
+    session: &str,
+    client: ClientRef,
+    name: &str,
+    targetfile: &str,
+    work: Work,
+) -> Result<(OwnedObjectPath, HashMap<String, OwnedValue>), Error> {
+    let target = if targetfile.is_empty() { temp_target(sh) } else { PathBuf::from(targetfile) };
+    let filename = target.to_string_lossy().into_owned();
+    let tpath = sh.transfer_path(session);
+    let session_path = OwnedObjectPath::try_from(session.to_string()).map_err(zbus::Error::from)?;
+    let bus = sh.bus.clone();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = {
+        let (bus, tpath) = (bus.clone(), tpath.clone());
+        tokio::spawn(async move {
+            let _ = go_rx.await;
+            let mut guard = client.lock().await;
+            let Some(mut c) = guard.take() else {
+                set_status(&bus, &tpath, "error", None).await;
+                return;
+            };
+            set_status(&bus, &tpath, "active", None).await;
+            let r = work(&mut c).await;
+            let ok_conn = !matches!(r, Err(proto::PushError::Io(_)) | Err(proto::PushError::Protocol(_)));
+            if ok_conn {
+                *guard = Some(c);
+            }
+            drop(guard);
+            match r {
+                Ok(data) => {
+                    let n = data.len() as u64;
+                    if !data.is_empty() || !target.as_os_str().is_empty() {
+                        if let Err(e) = tokio::fs::write(&target, &data).await {
+                            log::warn!("{}: {e}", target.display());
+                            set_status(&bus, &tpath, "error", None).await;
+                            return;
+                        }
+                    }
+                    if let Ok(iface) = bus.object_server().interface::<_, Transfer>(tpath.as_str()).await {
+                        let mut t = iface.get_mut().await;
+                        t.size = n;
+                        let _ = t.size_changed(iface.signal_emitter()).await;
+                    }
+                    set_status(&bus, &tpath, "complete", Some(n)).await;
+                }
+                Err(e) => {
+                    log::warn!("transfer {tpath}: {e}");
+                    set_status(&bus, &tpath, "error", None).await;
+                }
+            }
+        })
+    };
+    let t = Transfer {
+        status: "queued".into(),
+        name: name.to_string(),
+        size: 0,
+        transferred: 0,
+        filename: filename.clone(),
+        session: session_path.clone(),
+        abort: Some(task.abort_handle()),
+    };
+    bus.object_server().at(tpath.as_str(), t).await?;
+    let _ = go_tx.send(());
+    let props = HashMap::from([
+        ("Status".to_string(), owned("queued")),
+        ("Name".to_string(), owned(name)),
+        ("Size".to_string(), OwnedValue::from(0u64)),
+        ("Filename".to_string(), owned(&filename)),
+        ("Session".to_string(), Value::from(session_path).try_into().map_err(zbus::Error::from)?),
+        ("Transferred".to_string(), OwnedValue::from(0u64)),
+    ]);
+    Ok((OwnedObjectPath::try_from(tpath).map_err(zbus::Error::from)?, props))
+}
+
+/// Takes the session's OBEX connection for one exchange that answers the
+/// method call directly (List, ListMessages, ...).
+pub(super) async fn exchange<T>(
+    client: &ClientRef,
+    f: impl for<'a> FnOnce(&'a mut Client) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, proto::PushError>> + Send + 'a>>,
+) -> Result<T, Error> {
+    let mut guard = client.lock().await;
+    let mut c = guard.take().ok_or(Error::Failed("session is broken".into()))?;
+    let r = f(&mut c).await;
+    if !matches!(r, Err(proto::PushError::Io(_)) | Err(proto::PushError::Protocol(_))) {
+        *guard = Some(c);
+    }
+    r.map_err(|e| match e {
+        proto::PushError::Refused(code) => Error::Failed(format!("refused by the phone ({})", proto::response_name(code))),
+        e => Error::Failed(e.to_string()),
+    })
+}
+
+/// What CreateSession's Target names.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Kind {
+    Opp,
+    Pbap,
+    Map,
+}
+
+fn parse_target(t: &str) -> Option<Kind> {
+    match t.to_lowercase().as_str() {
+        "opp" | OPP_TARGET_UUID => Some(Kind::Opp),
+        "pbap" | pbap::PSE_UUID => Some(Kind::Pbap),
+        "map" | map::MAS_UUID => Some(Kind::Map),
+        _ => None,
+    }
 }
 
 struct ClientIface {
     sh: Arc<Shared>,
 }
 
+/// Connects to `destination`'s OPP, PBAP or MAP server and exports the
+/// session (also used by the desktop integration in `phone_data`).
+pub(super) async fn create_session(sh: &Arc<Shared>, destination: &str, kind: Kind, source: String) -> Result<OwnedObjectPath, Error> {
+    let sockets = sh.sockets.read().await.clone().ok_or(Error::Failed("Bluetooth is not available".into()))?;
+    let addr = destination.to_uppercase();
+    let (sock, srm) = match kind {
+        Kind::Opp => {
+            log::info!("connecting to {addr} for Object Push");
+            let sdp = sh.sdp.read().await.clone();
+            let psm = match &sdp {
+                Some(sdp) => sdp.opp_psm(&addr).await,
+                None => None,
+            };
+            let l2cap = match psm {
+                Some(psm) => match sockets.connect_l2cap(&addr, psm).await {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        log::info!("{addr}: L2CAP to PSM {psm} failed ({e}); trying RFCOMM");
+                        None
+                    }
+                },
+                None => None,
+            };
+            let sock = match l2cap {
+                Some(s) => s,
+                None => sockets
+                    .connect(&addr, uuid16(proto::OPP_UUID16))
+                    .await
+                    .map_err(|e| Error::Failed(format!("Unable to connect: {e}")))?,
+            };
+            let srm = sock.l2cap;
+            log::info!("{addr}: Object Push over {}", if srm { "L2CAP with SRM" } else { "RFCOMM" });
+            (sock, srm)
+        }
+        Kind::Pbap | Kind::Map => {
+            let (what, uuid) = if kind == Kind::Pbap { ("Phonebook Access", pbap::PSE_UUID16) } else { ("Message Access", map::MAS_UUID16) };
+            log::info!("connecting to {addr} for {what}");
+            let sock = sockets.connect(&addr, uuid16(uuid)).await.map_err(|e| Error::Failed(format!("Unable to connect: {e}")))?;
+            (sock, false)
+        }
+    };
+    let channel = sock.channel;
+    let stream = sock.into_stream().map_err(|e| Error::Failed(e.to_string()))?;
+    let (client, target) = match kind {
+        Kind::Opp => (proto::Client::connect(stream, srm).await, OPP_TARGET_UUID),
+        Kind::Pbap => (proto::Client::connect_with(stream, false, pbap::connect_headers()).await, pbap::PSE_UUID),
+        Kind::Map => (proto::Client::connect_with(stream, false, map::connect_headers()).await, map::MAS_UUID),
+    };
+    let client = client.map_err(|e| Error::Failed(format!("OBEX connect: {e}")))?;
+
+    let path = sh.next_session("client");
+    let client: ClientRef = Arc::new(tokio::sync::Mutex::new(Some(client)));
+    sh.clients.lock().unwrap().insert(path.clone(), client.clone());
+    let srv = sh.bus.object_server();
+    let session = Session { source, destination: addr.clone(), channel: channel as u8, root: String::new(), target: target.into() };
+    srv.at(path.as_str(), session).await?;
+    match kind {
+        Kind::Opp => {
+            srv.at(path.as_str(), ObjectPush { sh: sh.clone(), path: path.clone() }).await?;
+        }
+        Kind::Pbap => {
+            srv.at(path.as_str(), pbap::Phonebook::new(sh.clone(), path.clone(), client)).await?;
+        }
+        Kind::Map => {
+            let mns = *sh.mns.lock().unwrap();
+            map::open(sh, &path, &addr, client, mns.is_some()).await?;
+        }
+    }
+    log::info!("session {path} open");
+    Ok(OwnedObjectPath::try_from(path).map_err(zbus::Error::from)?)
+}
+
+/// Takes a client session down and says goodbye to the peer.
+pub(super) async fn remove_session(sh: &Arc<Shared>, path: &str) -> Result<(), Error> {
+    let Some(client) = sh.clients.lock().unwrap().remove(path) else {
+        return Err(Error::InvalidArguments(format!("{path}: no such session")));
+    };
+    let srv = sh.bus.object_server();
+    let _ = srv.remove::<ObjectPush, _>(path).await;
+    let _ = srv.remove::<pbap::Phonebook, _>(path).await;
+    map::close(sh, path).await;
+    let _ = srv.remove::<Session, _>(path).await;
+    // Let a running transfer finish its packet; then say goodbye.
+    tokio::spawn(async move {
+        if let Some(c) = client.lock().await.take() {
+            c.disconnect().await;
+        }
+    });
+    log::info!("session {path} closed");
+    Ok(())
+}
+
 #[interface(name = "org.bluez.obex.Client1")]
 impl ClientIface {
     async fn create_session(&self, destination: String, args: HashMap<String, OwnedValue>) -> Result<OwnedObjectPath, Error> {
-        let target = args.get("Target").and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_lowercase();
-        if target != "opp" && target != OPP_TARGET_UUID {
-            return Err(Error::InvalidArguments(format!("target {target:?} not supported (only opp)")));
-        }
+        let target = args.get("Target").and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string();
+        let kind = parse_target(&target)
+            .ok_or_else(|| Error::InvalidArguments(format!("target {target:?} not supported (opp, pbap, map)")))?;
         let source = args.get("Source").and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string();
-        let sockets = self.sh.sockets.read().await.clone().ok_or(Error::Failed("Bluetooth is not available".into()))?;
-        let addr = destination.to_uppercase();
-        log::info!("connecting to {addr} for Object Push");
-        let sdp = self.sh.sdp.read().await.clone();
-        let psm = match &sdp {
-            Some(sdp) => sdp.opp_psm(&addr).await,
-            None => None,
-        };
-        let l2cap = match psm {
-            Some(psm) => match sockets.connect_l2cap(&addr, psm).await {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    log::info!("{addr}: L2CAP to PSM {psm} failed ({e}); trying RFCOMM");
-                    None
-                }
-            },
-            None => None,
-        };
-        let sock = match l2cap {
-            Some(s) => s,
-            None => sockets
-                .connect(&addr, uuid16(proto::OPP_UUID16))
-                .await
-                .map_err(|e| Error::Failed(format!("Unable to connect: {e}")))?,
-        };
-        let (channel, srm) = (sock.channel, sock.l2cap);
-        log::info!("{addr}: Object Push over {}", if srm { "L2CAP with SRM" } else { "RFCOMM" });
-        let stream = sock.into_stream().map_err(|e| Error::Failed(e.to_string()))?;
-        let client = proto::Client::connect(stream, srm).await.map_err(|e| Error::Failed(format!("OBEX connect: {e}")))?;
-
-        let path = self.sh.next_session("client");
-        self.sh.clients.lock().unwrap().insert(path.clone(), Arc::new(tokio::sync::Mutex::new(Some(client))));
-        let srv = self.sh.bus.object_server();
-        srv.at(path.as_str(), Session { source, destination: addr, channel: channel as u8, root: String::new() })
-            .await?;
-        srv.at(path.as_str(), ObjectPush { sh: self.sh.clone(), path: path.clone() }).await?;
-        log::info!("session {path} open");
-        Ok(OwnedObjectPath::try_from(path).map_err(zbus::Error::from)?)
+        if kind == Kind::Map {
+            if let Some(path) = map::kept_session(&self.sh, &destination) {
+                log::info!("{destination}: sharing message session {path}");
+                return Ok(OwnedObjectPath::try_from(path).map_err(zbus::Error::from)?);
+            }
+        }
+        create_session(&self.sh, &destination, kind, source).await
     }
 
     async fn remove_session(&self, session: OwnedObjectPath) -> Result<(), Error> {
-        let path = session.as_str().to_string();
-        let Some(client) = self.sh.clients.lock().unwrap().remove(&path) else {
-            return Err(Error::InvalidArguments(format!("{path}: no such session")));
-        };
-        let srv = self.sh.bus.object_server();
-        let _ = srv.remove::<ObjectPush, _>(path.as_str()).await;
-        let _ = srv.remove::<Session, _>(path.as_str()).await;
-        // Let a running transfer finish its packet; then say goodbye.
-        tokio::spawn(async move {
-            if let Some(c) = client.lock().await.take() {
-                c.disconnect().await;
-            }
-        });
-        log::info!("session {path} closed");
-        Ok(())
+        if self.sh.kept.lock().unwrap().contains(session.as_str()) {
+            log::info!("session {} stays open (shared)", session.as_str());
+            return Ok(());
+        }
+        remove_session(&self.sh, session.as_str()).await
     }
 }
 
@@ -554,7 +752,13 @@ async fn serve_incoming(sh: Arc<Shared>, sock: Socket) {
         }
     };
     let srv = sh.bus.object_server();
-    let s = Session { source: String::new(), destination: addr.clone(), channel: 0, root: root.to_string_lossy().into_owned() };
+    let s = Session {
+        source: String::new(),
+        destination: addr.clone(),
+        channel: 0,
+        root: root.to_string_lossy().into_owned(),
+        target: OPP_TARGET_UUID.into(),
+    };
     if srv.at(path.as_str(), s).await.is_err() {
         return;
     }
@@ -637,7 +841,7 @@ async fn goep(system: &Connection, hci: i32, sockets: &Sockets, owner: &str) -> 
 
 /// Serves `org.bluez.obex` and keeps the OPP listener registered with
 /// whichever btadapterd is on the system bus.
-pub async fn run() -> Res {
+pub async fn run(mut link: phone_data::LinkRx) -> Res {
     let bus = Connection::session().await?;
     let sh = Arc::new(Shared {
         bus: bus.clone(),
@@ -648,6 +852,9 @@ pub async fn run() -> Res {
         sessions: AtomicU32::new(0),
         transfers: AtomicU32::new(0),
         clients: Mutex::new(HashMap::new()),
+        mns: Mutex::new(None),
+        mas: Mutex::new(HashMap::new()),
+        kept: Mutex::new(std::collections::HashSet::new()),
     });
     let srv = bus.object_server();
     srv.at("/", ObjectManager).await?;
@@ -678,12 +885,18 @@ pub async fn run() -> Res {
                 }
                 *sh.sockets.write().await = None;
                 *sh.sdp.write().await = None;
+                *sh.mns.lock().unwrap() = None;
                 if args.new_owner().is_some() {
                     attach(&sh, &system, &dbus, &in_tx).await;
                 }
             }
+            Some(ev) = link.rx.recv() => link.handle(&sh, ev).await,
             Some(sock) = incoming.recv() => {
-                tokio::spawn(serve_incoming(sh.clone(), sock));
+                if Some(sock.listener) == *sh.mns.lock().unwrap() {
+                    tokio::spawn(map::serve_mns(sh.clone(), sock));
+                } else {
+                    tokio::spawn(serve_incoming(sh.clone(), sock));
+                }
             }
             else => return Ok(()),
         }
@@ -710,6 +923,12 @@ async fn attach(sh: &Shared, system: &Connection, dbus: &DBusProxy<'_>, incoming
                     sockets.listen(SERVICE_NAME, uuid16(proto::OPP_UUID16)).await?;
                     log::info!("Object Push listening on hci{hci} (RFCOMM)");
                 }
+            }
+            // Our MAP notification server: phones connect back to it with
+            // new-message events.
+            match sockets.listen(map::MNS_NAME, uuid16(map::MNS_UUID16)).await {
+                Ok(id) => *sh.mns.lock().unwrap() = Some(id),
+                Err(e) => log::warn!("MAP notifications unavailable: {e}"),
             }
             *sh.sockets.write().await = Some(Arc::new(sockets));
             *sh.owner.lock().unwrap() = Some(owner);

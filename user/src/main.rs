@@ -23,9 +23,11 @@
 //! - `volume`: the sink's volume as the headset's own (AVRCP absolute
 //!   volume, HFP speaker gain), both ways, where the headset supports it.
 //!
-//! - `obex`: file transfer with phones (OBEX Object Push both ways) as
-//!   obexd's `org.bluez.obex` on the session bus, over Floss' RFCOMM
-//!   sockets; independent of the audio parts.
+//! - `obex`: file transfer with phones (OBEX Object Push both ways), their
+//!   contacts (PBAP) and messages (MAP) as obexd's `org.bluez.obex` on the
+//!   session bus, over Floss' RFCOMM and L2CAP sockets. When a phone
+//!   connects, its phonebook names the callers in `hf`'s notifications,
+//!   and new messages show up as notifications.
 //!
 //! - `phone`: music from a phone (A2DP sink in Floss, our patch) as a
 //!   PipeWire playback stream.
@@ -40,6 +42,7 @@
 //! The two halves talk through channels: `Cmd` to the PipeWire loop, `Up`
 //! back to the Floss side.
 
+mod card;
 mod floss;
 mod hf;
 mod latency;
@@ -74,6 +77,10 @@ pub enum Cmd {
     /// `hw_volume`: the headset takes AVRCP absolute volume.
     Add { addr: String, name: String, hfp: bool, hw_volume: bool },
     Remove(String),
+    /// What the headset's device offers and which profile is active (from
+    /// the Floss side, which runs the audio path). `save`: the user chose
+    /// it, so the session manager may store it.
+    Profile { addr: String, offer: card::Offer, active: card::Profile, save: bool },
     /// Whether the sink's volume is the headset's (else PipeWire applies it).
     HwVolume { addr: String, on: bool },
     /// The headset changed its volume: show it on the sink (linear).
@@ -110,6 +117,9 @@ pub enum Up {
     /// The sink's volume changed (linear, mean of the channels); only sent
     /// while the sink has hardware volume.
     Volume { addr: String, linear: f32 },
+    /// A client chose a profile on the headset's device; `save`: a user
+    /// chose it (pavucontrol), not the session manager's policy.
+    Profile { addr: String, profile: card::Profile, save: bool },
 }
 
 fn main() {
@@ -128,13 +138,14 @@ fn main() {
                 .expect("tokio runtime");
             // File transfer runs beside the audio bridge; if it cannot start
             // (obexd owns the name), audio goes on without it.
+            let (link, link_rx) = obex::link();
             rt.spawn(async {
-                if let Err(e) = obex::run().await {
+                if let Err(e) = obex::run(link_rx).await {
                     log::warn!("file transfer (OBEX) off: {e}");
                 }
             });
             rt.spawn(phone::run(cmd_tx.clone()));
-            rt.spawn(hf::run(cmd_tx.clone()));
+            rt.spawn(hf::run(cmd_tx.clone(), link));
             rt.spawn(mpris::run());
             if let Err(e) = rt.block_on(floss::run(cmd_tx, up_rx)) {
                 log::error!("Floss side: {e}");

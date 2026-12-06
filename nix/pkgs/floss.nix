@@ -70,6 +70,10 @@ clangStdenv.mkDerivation {
     # has peers; one A2DP link per side instead of one in total; and no null
     # dereference on AVRCP_OPEN when a side is full.
     ../patches/floss-a2dp-coexist.patch
+    # A codec chosen through SetAudioConfig (Highest) is selected even if
+    # its priority was Highest already: SBC starts there, so without this
+    # it could never be chosen again after AAC (headset profiles).
+    ../patches/floss-a2dp-codec-choice.patch
   ];
 
   postPatch = ''

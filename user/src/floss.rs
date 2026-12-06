@@ -21,6 +21,7 @@
 //!   right after OnBluetoothAudioDeviceAdded. HFP: SetHfpVolume(0..15, addr)
 //!   and OnHfpVolumeChanged (AT+VGS), the speaker gain during calls.
 
+use crate::card::{Offer, Profile};
 use crate::latency::Flow;
 use crate::pump::Pump;
 use crate::sco::Sco;
@@ -214,6 +215,14 @@ struct Bridge {
     /// stream start meanwhile is lost (btif_av drops START in RECONFIGURING).
     reconfiguring: HashMap<String, Instant>,
     active: Option<Active>,
+    /// Headsets that took AAC, and the A2DP codec each one has now.
+    aac: HashSet<String>,
+    codec: HashMap<String, Profile>,
+    /// Profiles chosen on the headset's PipeWire device: they override the
+    /// automatic choice (music over A2DP, a call when the mic records).
+    pins: HashMap<String, Profile>,
+    /// What each device was last told (offer, active profile, save).
+    reported: HashMap<String, (Offer, Profile, bool)>,
 }
 
 /// The index of the enabled adapter (btmanagerd's view).
@@ -248,6 +257,10 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
         sco_retry_at: None,
         reconfiguring: HashMap::new(),
         active: None,
+        aac: HashSet::new(),
+        codec: HashMap::new(),
+        pins: HashMap::new(),
+        reported: HashMap::new(),
     };
 
     if dbus.name_has_owner(BusName::try_from(FLOSS)?).await? {
@@ -281,6 +294,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
                     b.add(addr.clone(), name, hfp, hw_volume);
                     b.prefer_codec(&addr).await;
                     b.make_active(&addr).await;
+                    b.publish();
                 }
                 Note::Removed(addr) => b.remove(&addr).await,
                 Note::AbsVolumeSupported(on) => b.abs_volume_supported(on),
@@ -311,6 +325,7 @@ pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<
                         b.sink_volume(&addr, linear).await;
                         continue;
                     }
+                    Up::Profile { addr, profile, save } => b.choose(&addr, profile, save).await,
                 }
                 b.reconcile().await;
             }
@@ -396,6 +411,10 @@ impl Bridge {
         self.sinks.clear();
         self.volumes.clear();
         self.rings.clear();
+        self.aac.clear();
+        self.codec.clear();
+        self.pins.clear();
+        self.reported.clear();
         self.playing = None;
         self.recording = None;
         let _ = self.cmd.send(Cmd::Clear);
@@ -425,9 +444,78 @@ impl Bridge {
             Ok(true) => {
                 log::info!("{addr}: asked for AAC");
                 self.reconfiguring.insert(addr.to_string(), Instant::now() + RECONFIGURE);
+                self.aac.insert(addr.to_string());
+                self.codec.insert(addr.to_string(), Profile::A2dpAac);
             }
             Ok(false) => log::info!("{addr}: no AAC at 44.1 kHz, staying with SBC"),
             Err(e) => log::debug!("{addr}: SetAudioConfig: {e}"),
+        }
+    }
+
+    /// Switches the headset's A2DP codec (SBC or AAC), stopping its stream
+    /// first; reconcile starts it again once Floss has reconfigured.
+    async fn set_codec(&mut self, addr: &str, p: Profile) {
+        let have = self.codec.get(addr).copied().unwrap_or(Profile::A2dpSbc);
+        if have == p || (p == Profile::A2dpAac && !self.aac.contains(addr)) {
+            return;
+        }
+        if matches!(&self.active, Some(Active::A2dp { addr: a, .. }) if a == addr) {
+            self.stop().await;
+        }
+        let Some(media) = &self.media else { return };
+        // topshim: A2dpCodecIndex SrcSbc 0, SrcAac 1; 44.1 kHz, 16 bit, stereo.
+        let index = if p == Profile::A2dpAac { 1 } else { 0 };
+        match media.set_audio_config(addr, index, 0x01, 0x01, 0x02).await {
+            Ok(true) => {
+                log::info!("{addr}: switching to {}", p.description());
+                self.reconfiguring.insert(addr.to_string(), Instant::now() + RECONFIGURE);
+                self.codec.insert(addr.to_string(), p);
+            }
+            Ok(false) => log::warn!("{addr}: Floss refused {}", p.description()),
+            Err(e) => log::warn!("{addr}: SetAudioConfig: {e}"),
+        }
+    }
+
+    /// A profile chosen on the headset's PipeWire device. A user's choice
+    /// (`save`) stays until the next one; the session manager's choice of
+    /// an A2DP profile only picks the codec and leaves switching automatic.
+    async fn choose(&mut self, addr: &str, p: Profile, save: bool) {
+        if !self.sinks.contains(addr) {
+            return;
+        }
+        if !save && p.is_a2dp() {
+            self.pins.remove(addr);
+        } else {
+            self.pins.insert(addr.to_string(), p);
+        }
+        if p.is_a2dp() {
+            self.set_codec(addr, p).await;
+        }
+        self.reconcile().await;
+    }
+
+    /// The profile a headset's device shows now.
+    fn profile_of(&self, addr: &str) -> (Profile, bool) {
+        let pin = self.pins.get(addr).copied();
+        let active = match (&self.active, pin) {
+            (Some(Active::Sco { addr: a, .. }), _) if a == addr => Profile::Hfp,
+            (_, Some(Profile::Off)) => Profile::Off,
+            (_, Some(Profile::Hfp)) => Profile::Hfp,
+            _ => self.codec.get(addr).copied().unwrap_or(Profile::A2dpSbc),
+        };
+        (active, pin == Some(active))
+    }
+
+    /// Tells each headset's device what it offers and which profile is on.
+    fn publish(&mut self) {
+        for addr in self.sinks.clone() {
+            let offer = Offer { aac: self.aac.contains(&addr), hfp: self.volumes.get(&addr).is_some_and(|v| v.hfp) };
+            let (active, save) = self.profile_of(&addr);
+            let now = (offer, active, save);
+            if self.reported.get(&addr) != Some(&now) {
+                self.reported.insert(addr.clone(), now);
+                let _ = self.cmd.send(Cmd::Profile { addr, offer, active, save });
+            }
         }
     }
 
@@ -546,6 +634,10 @@ impl Bridge {
         }
         self.rings.remove(addr);
         self.volumes.remove(addr);
+        self.aac.remove(addr);
+        self.codec.remove(addr);
+        self.pins.remove(addr);
+        self.reported.remove(addr);
         if self.sinks.remove(addr) {
             let _ = self.cmd.send(Cmd::Remove(addr.to_string()));
         }
@@ -554,22 +646,38 @@ impl Bridge {
     /// A call wins over music: while something records from a headset's
     /// microphone, its audio runs over SCO (and what plays to its sink goes
     /// there too).
+    /// A profile chosen on the device overrides this: HFP runs a call
+    /// while anything plays or records, A2DP never starts one, Off is
+    /// silent.
     fn want(&self) -> Want {
+        let may_call = |a: &String| {
+            self.rings.get(a).is_some_and(|r| r.mic.is_some()) && self.sco_retry_at.is_none_or(|t| Instant::now() >= t)
+        };
         if let Some(a) = &self.recording {
-            let has_mic = self.rings.get(a).is_some_and(|r| r.mic.is_some());
-            let may = self.sco_retry_at.is_none_or(|t| Instant::now() >= t);
-            if has_mic && may {
+            let pin = self.pins.get(a);
+            if matches!(pin, None | Some(Profile::Hfp)) && may_call(a) {
                 return Want::Sco(a.clone());
             }
         }
         match &self.playing {
-            Some(a) if self.rings.contains_key(a) => Want::A2dp(a.clone()),
+            Some(a) if self.rings.contains_key(a) => match self.pins.get(a) {
+                Some(Profile::Off) => Want::Idle,
+                Some(Profile::Hfp) if may_call(a) => Want::Sco(a.clone()),
+                Some(Profile::Hfp) => Want::Idle,
+                _ => Want::A2dp(a.clone()),
+            },
             _ => Want::Idle,
         }
     }
 
-    /// Brings the audio path to what PipeWire asks for.
+    /// Brings the audio path to what PipeWire asks for, and tells the
+    /// devices.
     async fn reconcile(&mut self) {
+        self.reconcile_path().await;
+        self.publish();
+    }
+
+    async fn reconcile_path(&mut self) {
         let want = self.want();
         let have = match &self.active {
             None => Want::Idle,

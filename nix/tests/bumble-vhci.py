@@ -536,6 +536,7 @@ async def a2dp_phone(shared):
     dev = Device.from_config_with_hci(config, ctrl, ctrl)
     dev.sdp_service_records = {0x00010001: a2dp.make_audio_source_service_sdp_records(0x00010001)}
     phone_extra_services(dev)
+    phone_obex(dev)
     phone_player(dev)
     await dev.power_on()
     dev.l2cap_channel_manager.deregister_fixed_channel(smp.SMP_BR_CID)
@@ -699,6 +700,8 @@ def phone_extra_services(dev):
         channel = record[0]
         logger.info("phone: Floss hands-free on RFCOMM channel %d", channel)
         mux = await rfcomm.Client(conn).start()
+        # Floss opens PBAP and MAP over this multiplexer.
+        PHONE_OBEX["attach"](mux)
         dlc = await mux.open_dlc(channel)
         ag = hfp.AgProtocol(dlc, config)
         state["ag"] = ag
@@ -799,10 +802,306 @@ def phone_extra_services(dev):
                     asyncio.create_task(ring(arg))
                 elif what == "hangup":
                     await ended("hung_up")
+                elif what == "sms":
+                    await PHONE_OBEX["sms"](state["conn"])
             except Exception:
                 logger.exception("phone: %s failed", what)
 
     asyncio.get_event_loop().create_task(commands())
+
+
+PHONE_OBEX = {}
+PHONE_OBEX_LOG = "/run/bumble-phone-obex.log"
+PHONE_CONTACTS = (
+    "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe\r\nN:Doe;Jane;;;\r\nTEL;TYPE=CELL:+49 531 12345\r\nEND:VCARD\r\n"
+    "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Max Muster\r\nN:Muster;Max;;;\r\nTEL;TYPE=CELL:0170 9876543\r\nEND:VCARD\r\n"
+)
+PHONE_SMS_HANDLE = "0400000000000001"
+PHONE_SMS_TEXT = "Hallo vom Telefon"
+
+
+def phone_obex(dev):
+    """The phone's Phonebook Access (PSE) and Message Access (MSE) servers,
+    over RFCOMM, with two contacts and one SMS in the inbox. The command
+    "sms" (PHONE_CMD) connects to Floss' notification server (MNS) and
+    reports that SMS as new. What the servers are asked goes to
+    PHONE_OBEX_LOG, one line each."""
+    import struct
+    from bumble import core, rfcomm, sdp
+
+    PBAP_TARGET = bytes.fromhex("796135f0f0c511d809660800200c9a66")
+    MAS_TARGET = bytes.fromhex("bb582b40420c11dbb0de0800200c9a66")
+    MNS_TARGET = bytes.fromhex("bb582b41420c11dbb0de0800200c9a66")
+    open(PHONE_OBEX_LOG, "w").close()
+
+    def note(line):
+        logger.info("phone: obex %s", line)
+        with open(PHONE_OBEX_LOG, "a") as f:
+            f.write(line + "\n")
+
+    def headers(data):
+        out, i = [], 0
+        while i < len(data):
+            hid = data[i]
+            kind = hid >> 6
+            if kind in (0, 1):
+                n = struct.unpack(">H", data[i + 1:i + 3])[0]
+                value = data[i + 3:i + n]
+                if kind == 0:
+                    value = value.decode("utf-16-be").rstrip("\0")
+                i += n
+            elif kind == 2:
+                value, i = data[i + 1], i + 2
+            else:
+                value, i = struct.unpack(">I", data[i + 1:i + 5])[0], i + 5
+            out.append((hid, value))
+        return out
+
+    def encode(code, hdrs=(), connect=False):
+        body = bytes([0x10, 0, 0xFF, 0xFF]) if connect else b""
+        for hid, value in hdrs:
+            kind = hid >> 6
+            if kind == 0:
+                v = (value + "\0").encode("utf-16-be") if value else b""
+                body += bytes([hid]) + struct.pack(">H", 3 + len(v)) + v
+            elif kind == 1:
+                body += bytes([hid]) + struct.pack(">H", 3 + len(value)) + value
+            elif kind == 2:
+                body += bytes([hid, value])
+            else:
+                body += bytes([hid]) + struct.pack(">I", value)
+        return bytes([code]) + struct.pack(">H", 3 + len(body)) + body
+
+    def app_params(data):
+        out, i = {}, 0
+        while i + 2 <= len(data):
+            t, n = data[i], data[i + 1]
+            out[t] = data[i + 2:i + 2 + n]
+            i += 2 + n
+        return out
+
+    def tlv(tags):
+        return b"".join(bytes([t, len(v)]) + v for t, v in tags)
+
+    def bmessage():
+        return (
+            "BEGIN:BMSG\r\nVERSION:1.0\r\nSTATUS:UNREAD\r\nTYPE:SMS_GSM\r\nFOLDER:TELECOM/MSG/INBOX\r\n"
+            "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Doe;Jane\r\nFN:Jane Doe\r\nTEL:+4953112345\r\nEND:VCARD\r\n"
+            "BEGIN:BENV\r\nBEGIN:BBODY\r\nCHARSET:UTF-8\r\n"
+            f"LENGTH:{len(PHONE_SMS_TEXT) + 22}\r\nBEGIN:MSG\r\n{PHONE_SMS_TEXT}\r\nEND:MSG\r\n"
+            "END:BBODY\r\nEND:BENV\r\nEND:BMSG\r\n"
+        ).encode()
+
+    def answer_get(kind, name, typ, params):
+        """(body, response app params) for a GET."""
+        if kind == "pbap":
+            if typ == "x-bt/phonebook":
+                if params.get(0x04) == b"\x00\x00":
+                    return b"", tlv([(0x08, struct.pack(">H", 2))])
+                return PHONE_CONTACTS.encode(), b""
+            if typ == "x-bt/vcard-listing":
+                return (b'<?xml version="1.0"?><vCard-listing version="1.0">'
+                        b'<card handle="0.vcf" name="Doe;Jane"/><card handle="1.vcf" name="Muster;Max"/></vCard-listing>'), b""
+            if typ == "x-bt/vcard":
+                cards = PHONE_CONTACTS.split("END:VCARD\r\n")
+                i = int(name.split(".")[0])
+                return (cards[i] + "END:VCARD\r\n").encode(), b""
+        else:
+            if typ == "x-obex/folder-listing":
+                return (b'<?xml version="1.0"?><folder-listing version="1.0"><folder name="inbox"/>'
+                        b'<folder name="outbox"/><folder name="sent"/><folder name="deleted"/></folder-listing>'), b""
+            if typ == "x-bt/MAP-msg-listing":
+                return (f'<MAP-msg-listing version="1.0"><msg handle="{PHONE_SMS_HANDLE}" subject="{PHONE_SMS_TEXT}" '
+                        'datetime="20261206T101500" sender_name="Jane Doe" sender_addressing="+4953112345" '
+                        'type="SMS_GSM" size="17" text="yes" reception_status="complete" attachment_size="0" '
+                        'priority="no" read="no" sent="no" protected="no"/></MAP-msg-listing>').encode(), b""
+            if typ == "x-bt/message":
+                return bmessage(), b""
+        return None, b""
+
+    class ObexServer:
+        def __init__(self, dlc):
+            self.dlc, self.buf, self.kind, self.path = dlc, b"", None, []
+            self.put, self.put_headers, self.pending = [], [], []
+            dlc.sink = self.on_data
+
+        def send(self, data):
+            self.dlc.write(data)
+
+        def on_data(self, data):
+            self.buf += bytes(data)
+            while len(self.buf) >= 3:
+                n = struct.unpack(">H", self.buf[1:3])[0]
+                if len(self.buf) < n:
+                    return
+                pkt, self.buf = self.buf[:n], self.buf[n:]
+                try:
+                    self.on_packet(pkt)
+                except Exception:
+                    logger.exception("phone: obex packet")
+                    self.send(encode(0xD0))
+
+        def on_packet(self, pkt):
+            op = pkt[0]
+            if op == 0x80:  # CONNECT
+                hdrs = dict(headers(pkt[7:]))
+                target = hdrs.get(0x46)
+                self.kind = {PBAP_TARGET: "pbap", MAS_TARGET: "map"}.get(target)
+                note(f"{self.kind} connect")
+                self.send(encode(0xA0, [(0xCB, 1), (0x4A, target)], connect=True) if self.kind else encode(0xC6, connect=True))
+            elif op == 0x85:  # SETPATH
+                flags = pkt[3]
+                name = dict(headers(pkt[5:])).get(0x01)
+                if flags & 1:
+                    self.path = self.path[:-1]
+                elif name == "" or name is None:
+                    self.path = []
+                else:
+                    self.path.append(name)
+                note(f"{self.kind} setpath /{'/'.join(self.path)}")
+                self.send(encode(0xA0))
+            elif op in (0x03, 0x83):  # GET
+                h = dict(headers(pkt[3:]))
+                # The next packet of a GET in progress: a GET without headers.
+                if self.pending and not h:
+                    self.continue_get()
+                    return
+                name, typ = h.get(0x01, ""), (h.get(0x42) or b"").rstrip(b"\0").decode()
+                params = app_params(h.get(0x4C, b""))
+                note(f"{self.kind} get {typ} {name!r}")
+                body, rparams = answer_get(self.kind, name, typ, params)
+                if body is None:
+                    self.send(encode(0xC4))
+                    return
+                hdrs = [(0x4C, rparams)] if rparams else []
+                # In packets the phone's way, to exercise CONTINUE.
+                chunks = [body[i:i + 400] for i in range(0, len(body), 400)] or [b""]
+                self.pending = chunks
+                self.pending_headers = hdrs
+                self.continue_get()
+            elif op == 0x02 or op == 0x82:  # PUT
+                hs = headers(pkt[3:])
+                self.put_headers += [(k, v) for k, v in hs if k not in (0x48, 0x49)]
+                for k, v in hs:
+                    if k in (0x48, 0x49):
+                        self.put.append(v)
+                if op == 0x02:
+                    self.send(encode(0x90))
+                    return
+                h = dict(self.put_headers)
+                typ = (h.get(0x42) or b"").rstrip(b"\0").decode()
+                params = app_params(h.get(0x4C, b""))
+                body = b"".join(self.put)
+                self.put, self.put_headers = [], []
+                if typ == "x-bt/MAP-NotificationRegistration":
+                    note(f"map notifications {params.get(0x0E, b'?')[0]}")
+                elif typ == "x-bt/messageStatus":
+                    note(f"map status {h.get(0x01)} indicator {params[0x17][0]} value {params[0x18][0]}")
+                elif typ == "x-bt/message":
+                    note(f"map push {h.get(0x01)!r}: {body.decode(errors='replace')!r}")
+                    self.send(encode(0xA0, [(0x01, "0400000000000002")]))
+                    return
+                elif typ == "x-bt/MAP-messageUpdate":
+                    note("map update inbox")
+                self.send(encode(0xA0))
+            elif op == 0x81:  # DISCONNECT
+                note(f"{self.kind} disconnect")
+                self.send(encode(0xA0))
+            else:
+                self.send(encode(0xD1))
+
+        def continue_get(self):
+            chunk = self.pending.pop(0)
+            if self.pending:
+                self.send(encode(0x90, self.pending_headers + [(0x48, chunk)]))
+                self.pending_headers = []
+            else:
+                self.send(encode(0xA0, self.pending_headers + [(0x49, chunk)]))
+
+    server = rfcomm.Server(dev)
+    pse = server.listen(lambda dlc: ObexServer(dlc))
+    mse = server.listen(lambda dlc: ObexServer(dlc))
+    D, A = sdp.DataElement, sdp.ServiceAttribute
+
+    def record(handle, cls, channel, profile, version, extra):
+        return [
+            A(sdp.SDP_SERVICE_RECORD_HANDLE_ATTRIBUTE_ID, D.unsigned_integer_32(handle)),
+            A(sdp.SDP_BROWSE_GROUP_LIST_ATTRIBUTE_ID, D.sequence([D.uuid(sdp.SDP_PUBLIC_BROWSE_ROOT)])),
+            A(sdp.SDP_SERVICE_CLASS_ID_LIST_ATTRIBUTE_ID, D.sequence([D.uuid(core.UUID.from_16_bits(cls))])),
+            A(sdp.SDP_PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE_ID, D.sequence([
+                D.sequence([D.uuid(core.BT_L2CAP_PROTOCOL_ID)]),
+                D.sequence([D.uuid(core.BT_RFCOMM_PROTOCOL_ID), D.unsigned_integer_8(channel)]),
+                D.sequence([D.uuid(core.UUID.from_16_bits(0x0008))]),
+            ])),
+            A(sdp.SDP_BLUETOOTH_PROFILE_DESCRIPTOR_LIST_ATTRIBUTE_ID, D.sequence([
+                D.sequence([D.uuid(core.UUID.from_16_bits(profile)), D.unsigned_integer_16(version)]),
+            ])),
+        ] + [A(k, v) for k, v in extra]
+
+    dev.sdp_service_records[0x00010006] = record(0x00010006, 0x112F, pse, 0x1130, 0x0101, [(0x0314, D.unsigned_integer_8(1))])
+    dev.sdp_service_records[0x00010007] = record(0x00010007, 0x1132, mse, 0x1134, 0x0102, [
+        (0x0315, D.unsigned_integer_8(0)), (0x0316, D.unsigned_integer_8(0x0A))])
+    logger.info("phone: PBAP on RFCOMM %d, MAP on RFCOMM %d", pse, mse)
+
+    # Bumble accepts DLCs only on multiplexers it did not open; Floss
+    # opens PBAP and MAP on the one the phone opened for HFP (odd DLCIs:
+    # servers on the initiator's side).
+    orig_pn = rfcomm.Multiplexer.on_mcc_pn
+
+    def on_mcc_pn(self, c_r, pn):
+        if c_r and (pn.dlci & 1) and self.role == rfcomm.Multiplexer.Role.INITIATOR and self.acceptor:
+            params = self.acceptor(pn.dlci >> 1)
+            if not params:
+                self.send_frame(rfcomm.RFCOMM_Frame.dm(c_r=1, dlci=pn.dlci))
+                return
+            dlc = rfcomm.DLC(self, dlci=pn.dlci, tx_max_frame_size=pn.max_frame_size,
+                             tx_initial_credits=pn.initial_credits,
+                             rx_max_frame_size=params[0], rx_initial_credits=params[1])
+            self.dlcs[pn.dlci] = dlc
+            dlc.on(dlc.EVENT_OPEN, lambda: self.emit(self.EVENT_DLC, dlc))
+            dlc.accept()
+            return
+        orig_pn(self, c_r, pn)
+
+    rfcomm.Multiplexer.on_mcc_pn = on_mcc_pn
+
+    def attach(mux):
+        PHONE_OBEX["mux"] = mux
+        mux.acceptor = server.accept_dlc
+        mux.on(mux.EVENT_DLC, server.on_dlc)
+
+    async def sms(conn):
+        """Reports the SMS as new to Floss' MNS."""
+        channel = await rfcomm.find_rfcomm_channel_with_uuid(conn, "00001133-0000-1000-8000-00805f9b34fb")
+        logger.info("phone: Floss' MNS on RFCOMM %s", channel)
+        dlc = await PHONE_OBEX["mux"].open_dlc(channel)
+        replies = asyncio.Queue()
+        buf = bytearray()
+
+        def on_data(data):
+            buf.extend(data)
+            while len(buf) >= 3 and len(buf) >= struct.unpack(">H", buf[1:3])[0]:
+                n = struct.unpack(">H", buf[1:3])[0]
+                replies.put_nowait(bytes(buf[:n]))
+                del buf[:n]
+
+        dlc.sink = on_data
+        dlc.write(encode(0x80, [(0x46, MNS_TARGET)], connect=True))
+        r = await replies.get()
+        assert r[0] == 0xA0, r
+        conn_id = dict(headers(r[7:])).get(0xCB, 1)
+        event = (f'<MAP-event-report version="1.0"><event type="NewMessage" handle="{PHONE_SMS_HANDLE}" '
+                 'folder="TELECOM/MSG/INBOX" msg_type="SMS_GSM"/></MAP-event-report>').encode()
+        dlc.write(encode(0x82, [(0xCB, conn_id), (0x42, b"x-bt/MAP-event-report\0"),
+                                (0x4C, tlv([(0x0F, b"\x00")])), (0x49, event)]))
+        r = await replies.get()
+        note(f"mns event sent: {r[0]:#x}")
+        dlc.write(encode(0x81, [(0xCB, conn_id)]))
+        await replies.get()
+        await dlc.disconnect()
+
+    PHONE_OBEX["attach"] = attach
+    PHONE_OBEX["sms"] = sms
 
 
 PHONE_KEYS = "/run/bumble-phone-keys"

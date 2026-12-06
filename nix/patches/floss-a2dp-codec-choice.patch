@@ -1,0 +1,16 @@
+--- a/system/stack/a2dp/a2dp_codec_config.cc	2026-12-06 20:37:53.952047318 +0100
++++ b/system/stack/a2dp/a2dp_codec_config.cc	2026-12-06 20:37:53.999298945 +0100
+@@ -868,7 +868,12 @@
+       break;
+     }
+ 
+-    if (new_priority <= old_priority) {
++    // floss-desktop: a user's choice (Highest, as Floss' SetAudioConfig
++    // sends it) selects the codec even if its priority already was Highest,
++    // e.g. SBC, which starts there; otherwise SBC could never be chosen
++    // again once AAC was.
++    bool user_choice = new_priority == BTAV_A2DP_CODEC_PRIORITY_HIGHEST;
++    if (new_priority < old_priority || (new_priority == old_priority && !user_choice)) {
+       // No change in priority, or the priority has become lower.
+       // This wasn't the current codec, so we shouldn't select a new codec.
+       if (*p_restart_input || *p_restart_output || (old_priority != new_priority)) {

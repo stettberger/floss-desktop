@@ -15,6 +15,7 @@ let
   node = "floss_phone.F0_F0_F0_F0_F0_03";
   headset = "F0:F0:F0:F0:F0:02";
   headsetPath = "/org/bluez/hci0/dev_F0_F0_F0_F0_F0_02";
+  dbusPython = pkgs.python3.withPackages (p: [ p.dbus-python p.pygobject3 ]);
 in
 pkgs.testers.runNixOSTest {
   name = "floss-phone";
@@ -84,6 +85,11 @@ pkgs.testers.runNixOSTest {
       extraGroups = [ "bluetooth-audio" ];
     };
     systemd.user.services.floss-desktop-user.environment.RUST_LOG = "floss_desktop_user=debug";
+    # The desktop's notifications, written down (notify-log.py).
+    systemd.user.services.notify-log = {
+      wantedBy = [ "default.target" ];
+      serviceConfig.ExecStart = "${dbusPython}/bin/python3 ${./notify-log.py}";
+    };
 
     environment.systemPackages = [ pkgs.bluez pkgs.sox pkgs.pipewire pkgs.ffmpeg-headless ];
     virtualisation.memorySize = 2048;
@@ -126,7 +132,7 @@ pkgs.testers.runNixOSTest {
             " | grep -i -e a2dp -e sink -e avdt -e bta_av -e btif_av -e error | tail -150;"
             " journalctl -u 'btadapterd@*' --no-pager | grep -e 'HF client' -e hf_client -e sco -e 'AVRCP' | tail -80;"
             " journalctl -u bumble-vhci --no-pager | grep -e phone -e Error -e error -e Traceback -A3 | tail -60;"
-            " cat /run/bumble-phone-sco-rx;"
+            " cat /run/bumble-phone-sco-rx; cat /run/bumble-phone-obex.log; cat /tmp/notifications.log;"
             " runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 wpctl status;"
             " runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 pw-link -l;"
             " journalctl _UID=1000 --no-pager | grep -e floss -e wireplumber | tail -60;"
@@ -252,6 +258,13 @@ pkgs.testers.runNixOSTest {
                 "journalctl _UID=1000 | grep -q 'hands-free: ${phone} connected (service level)'", timeout=30
             )
 
+        with subtest("contacts and messages are fetched when the phone connects"):
+            machine.wait_until_succeeds(
+                "journalctl _UID=1000 | grep -q '${phone}: 2 phone numbers from the phonebook'", timeout=60
+            )
+            machine.wait_until_succeeds("journalctl _UID=1000 | grep -q '${phone}: messages through'", timeout=60)
+            machine.wait_until_succeeds("grep -qx 'map notifications 1' /run/bumble-phone-obex.log", timeout=30)
+
         with subtest("the phone's battery level shows as Battery1"):
             machine.succeed("echo 'battery 3' > /run/bumble-phone-cmd")
             machine.wait_until_succeeds(
@@ -267,6 +280,8 @@ pkgs.testers.runNixOSTest {
             status = phone_api("Status", "")
             print(status)
             assert '"+4953112345"' in status, status
+            # The notification names the caller from the phone's contacts.
+            machine.wait_until_succeeds("grep -q 'Jane Doe (+4953112345)' /tmp/notifications.log", timeout=30)
             phone_api("Answer", "s", "${phone}")
             machine.wait_until_succeeds("grep -qx answered /run/bumble-phone-hfp", timeout=30)
             machine.wait_until_succeeds(
@@ -316,6 +331,30 @@ pkgs.testers.runNixOSTest {
                 " | grep -q floss_call.F0_F0_F0_F0_F0_03",
                 timeout=30,
             )
+
+        with subtest("a new SMS shows up as a desktop notification"):
+            machine.succeed("echo sms > /run/bumble-phone-cmd")
+            machine.wait_until_succeeds(
+                "grep -qx 'Message from Jane Doe | Hallo vom Telefon' /tmp/notifications.log", timeout=60
+            )
+
+        with subtest("obexd's PhonebookAccess1 and MessageAccess1"):
+            out = user("${dbusPython}/bin/python3 ${./obex-client.py} ${phone}")
+            print(out)
+            for want in [
+                "size 2",
+                "card 0.vcf Doe;Jane",
+                "card 1.vcf Muster;Max",
+                "pullall complete",
+                "vcf 2",
+                "pull complete True",
+                "folders inbox outbox sent deleted",
+                "message Jane Doe Hallo vom Telefon sms-gsm False",
+                "get complete True",
+                "read set",
+            ]:
+                assert want in out.splitlines(), f"missing {want!r}"
+            machine.succeed("grep -q 'map status 0400000000000001 indicator 0 value 1' /run/bumble-phone-obex.log")
 
         with subtest("a headset opening AVRCP first while the phone is connected"):
             # The soundcore P40i after a call: it opened AVRCP before A2DP,

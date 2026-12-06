@@ -27,7 +27,9 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
 - 🎧 **Headsets as normal PipeWire devices.** One output per headset in AAC
   (else SBC), the headset's own volume (AVRCP absolute volume), and a steady,
   reported latency so video stays in sync. Recording from the headset's
-  microphone starts a call (HFP, mSBC or CVSD) by itself.
+  microphone starts a call (HFP, mSBC or CVSD) by itself. pavucontrol lists
+  the profiles (A2DP AAC, A2DP SBC, HFP, Off) under "Configuration"; one
+  chosen there holds until the next choice.
 - 📱 **The laptop as your phone's speaker and hands-free set.** Music from
   the phone plays as a PipeWire stream named after it. Calls routed to the
   laptop play the caller on your speakers and send your microphone, with
@@ -38,6 +40,11 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
   client exist in the C++ core but are off on Linux.)
 - ⌨️ **Keyboards, mice, phones:** discovery, pairing with your desktop's
   agent (passkey, confirmation), connecting, trusting, removing.
+- 💬 **Your phone's contacts and messages.** When the phone connects, a new
+  SMS shows up as a desktop notification with sender and text, and an
+  incoming call shows the caller's name from the phone's contacts. Programs
+  get both through obexd's `PhonebookAccess1` and `MessageAccess1`. The
+  phone asks once whether the computer may read them.
 - 📁 **File transfer with phones**, both ways, from blueman: it talks to us as
   if we were obexd. OBEX runs over L2CAP with Single Response Mode, as
   between Android phones (about 100 KB/s with a Pixel 9a), with RFCOMM as
@@ -90,7 +97,6 @@ same D-Bus API but have not been tried yet.
   BlueZ' profile API for RFCOMM profiles; L2CAP-only profiles are refused.
 - One PAN connection at a time, and Bluetooth's own speed: about 150 KB/s
   to a Pixel 9a, less while a keyboard is connected (see STATUS.md).
-- No phonebook or messages.
 
 Known problems are listed in [STATUS.md](STATUS.md).
 
@@ -201,14 +207,19 @@ The VM tests emulate the controller and the remote devices with
 - `audio`: an emulated headset is paired over BR/EDR. A PipeWire stream has
   to arrive as AAC, volume has to work both ways. Then a recording from its
   microphone starts a call, and sound has to flow both ways over SCO.
+  Last, the headset's PipeWire device has to list its profiles, and
+  choosing SBC, HFP and AAC on it has to switch the stream.
 - `phone`: an emulated phone plays music to us (it has to reach the default
   output as the same tone; its track and play status have to show up over
   MPRIS, and Pause/Play over MPRIS have to reach it), connects HFP,
   reports its battery (it has to appear as `Battery1`), and gets a call that is answered over
   `org.floss_desktop_user.Phone1`; the caller's voice has to reach the
   speakers and a test microphone the phone, then the desktop hangs up.
-  Last, a headset is paired while the phone is connected and has to
-  become an output next to it.
+  The phone's contacts and messages (PBAP, MAP) are fetched when it
+  connects: the call notification has to name the caller, a new SMS has to
+  become a notification, and `PhonebookAccess1` and `MessageAccess1` have
+  to list, pull and mark them. Last, a headset is paired while the phone
+  is connected and has to become an output next to it.
 - `gatt`: an emulated LE peripheral is read, written and notified through
   `org.bluez` with bleak and `bluetoothctl`, also over AcquireNotify and
   AcquireWrite; a GATT server application and
@@ -227,7 +238,7 @@ The script builds only the test driver and runs the VM as your user through
 | Path | What |
 |---|---|
 | [`system/`](system/) | `floss-desktop-system`: `org.bluez` on top of Floss' `org.chromium.bluetooth`, with GATT, advertising and `Network1` (Rust, zbus) |
-| [`user/`](user/) | `floss-desktop-user`: headsets as PipeWire outputs and microphones, phone audio, calls and MPRIS, file transfer as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
+| [`user/`](user/) | `floss-desktop-user`: headsets as PipeWire devices, phone audio, calls and MPRIS, file transfer, contacts and messages as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
 | [`nix/`](nix/) | Floss and its dependencies ([floss.nix](nix/pkgs/floss.nix)), the NixOS module ([module.nix](nix/module.nix)), patches to Floss ([patches/](nix/patches/)), VM tests with Bumble devices ([tests/](nix/tests/)) |
 | [`scripts/`](scripts/) | trying Floss on a running system, VM tests, incremental Floss builds |
 | [`docs/`](docs/) | Floss' D-Bus API and audio path, read from its source |
