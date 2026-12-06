@@ -48,7 +48,6 @@
         pan = import ./nix/tests/pan.nix {
           inherit pkgs;
           module = self.nixosModules.default;
-          inherit (self.packages.${system}) floss;
         };
       };
     };

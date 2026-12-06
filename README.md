@@ -29,8 +29,7 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
 - 📱 **The laptop as your phone's speaker and hands-free set.** Music from
   the phone plays as a PipeWire stream named after it. Calls routed to the
   laptop play the caller on your speakers and send your microphone, with
-  echo cancellation; an
-  incoming call shows a notification with Answer and Decline. The phone's
+  echo cancellation; an incoming call shows a notification with Answer and Decline. The phone's
   battery level shows in the panel, and what it plays shows up as an MPRIS
   player (title, artist, play/pause/next from your panel or media keys).
   (Small patches to Floss: its A2DP sink, AVRCP controller and hands-free
@@ -41,6 +40,10 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
   if we were obexd. OBEX runs over L2CAP with Single Response Mode, as
   between Android phones (about 100 KB/s with a Pixel 9a), with RFCOMM as
   the fallback.
+- 🌐 **Internet over your phone** (Bluetooth tethering): the phone shows up
+  in NetworkManager as a Bluetooth network device (`org.bluez.Network1`).
+- 📡 **BLE apps work:** GATT client and server and LE advertising through
+  `org.bluez`, for bleak, `bluetoothctl` and other BlueZ GATT programs.
 - 🔋 **Battery levels** of headsets and phones in your panel (UPower).
 - 🔁 **Your pairings come along.** The first start imports BlueZ' pairings,
   so devices do not need to be paired again.
@@ -76,7 +79,7 @@ but have not been tried yet.
 - The shim covers adapters, devices, pairing, discovery, battery levels,
   GATT (client and server) and LE advertising, not yet BlueZ' profile API
   or AcquireWrite/AcquireNotify.
-- No tethering, no phonebook or messages.
+- No phonebook or messages.
 
 Known problems are listed in [STATUS.md](STATUS.md).
 
@@ -167,6 +170,9 @@ scripts/vm-test.sh phone
 ```bash
 scripts/vm-test.sh gatt
 ```
+```bash
+scripts/vm-test.sh pan
+```
 
 The VM tests emulate the controller and the remote devices with
 [Bumble](https://github.com/google/bumble) on `/dev/vhci`:
@@ -181,14 +187,17 @@ The VM tests emulate the controller and the remote devices with
   microphone starts a call, and sound has to flow both ways over SCO.
 - `phone`: an emulated phone plays music to us (it has to reach the default
   output as the same tone; its track and play status have to show up over
-  MPRIS, and Pause/Play over MPRIS have to reach it), connects HFP, reports its battery (it has to
-  appear as `Battery1`), and gets a call that is answered over
+  MPRIS, and Pause/Play over MPRIS have to reach it), connects HFP,
+  reports its battery (it has to appear as `Battery1`), and gets a call that is answered over
   `org.floss_desktop_user.Phone1`; the caller's voice has to reach the
   speakers and a test microphone the phone, then the desktop hangs up.
 - `gatt`: an emulated LE peripheral is read, written and notified through
   `org.bluez` with bleak and `bluetoothctl`; a GATT server application and
   an advertisement registered over `org.bluez` are found and used by a
   second emulated device.
+- `pan`: an emulated phone offers a network access point; `Network1`
+  connects to it, ping has to work both ways, and NetworkManager has to get
+  an address over DHCP.
 
 The script builds only the test driver and runs the VM as your user through
 `/dev/kvm`, so `nixos-test` is not needed in nix.conf's `system-features`.
@@ -215,8 +224,7 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
   `floss-desktop-user` become one `floss-desktop`, with a system role
   (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
-- Tethering (PAN), if Floss' Linux build allows.
-- Try phone audio and calls with the Pixel 9a.
+- Try phone audio, calls and tethering with the Pixel 9a.
 
 ## License
 

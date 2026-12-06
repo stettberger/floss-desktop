@@ -52,9 +52,7 @@ directions).
     [nix/tests/bumble-nap.py](nix/tests/bumble-nap.py), Bumble has no
     BNEP); `Network1.Connect("nap")` returns `bt-pan`, ping both ways,
     Disconnect, then NetworkManager (`bluetooth.type panu`) gets an address
-    over DHCP. Uses Floss with `floss-pan.patch` through
-    [nix/tests/floss-pan.nix](nix/tests/floss-pan.nix) until the patch is in
-    `nix/pkgs/floss.nix`.
+    over DHCP.
 - `nix build .#checks…` does not work here (`nixos-test` is missing from
   the `system-features` in nix.conf); the script only builds the test
   driver and starts the VM through `/dev/kvm`.

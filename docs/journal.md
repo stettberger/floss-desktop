@@ -216,4 +216,10 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 - **Interface name `bt-pan`** (Floss' `TAP_IF_NAME`), not `bnep0`. NetworkManager takes the name from Connect's reply and does not mind; it is a TAP device, so `ip link` shows it as such.
 - **No module change needed:** btadapterd runs as root with CAP_NET_ADMIN in its bounding set and without PrivateDevices.
 - **VM test `pan`:** Bumble has no BNEP; `nix/tests/bumble-nap.py` is a minimal NAP (setup and filter requests, all four Ethernet packet types, extension headers) bridged to a TAP interface that the test moves into a network namespace with 192.168.44.1 and dnsmasq. Green: Connect returns `bt-pan`, ping in both directions, Disconnect removes the interface, NetworkManager's `bluetooth panu` profile gets 192.168.44.34 over DHCP and pings, `connection down` closes PAN.
-- **To try with a phone:** add `../patches/floss-pan.patch` to `nix/pkgs/floss.nix`, `scripts/try-floss.sh update`, pair the phone, turn on Bluetooth tethering on the phone, then `nmcli device` shows the phone as `bt`; `nmcli device connect <phone address>` (or GNOME Settings → Network) connects. Check `ip addr show bt-pan` and `journalctl -u 'btadapterd@*' | grep PAN`.
+- **To try with a phone:** `scripts/try-floss.sh update` (the patch is in `nix/pkgs/floss.nix` since the merge), pair the phone, turn on Bluetooth tethering on the phone, then `nmcli device` shows the phone as `bt`; `nmcli device connect <phone address>` (or GNOME Settings → Network) connects. Check `ip addr show bt-pan` and `journalctl -u 'btadapterd@*' | grep PAN`.
+
+## After the merges (2026-12-06)
+
+- `floss-pan.patch` is now in `nix/pkgs/floss.nix`, after the phone patches; the `pan` test uses the regular build.
+- **btadapterd aborted on every power-off** since the HF client patch: the `FlossLineServer`s are static objects, btadapterd exits without calling their cleanup, and destroying a joinable `std::thread` calls `terminate()` (seen as a core dump in the `differential` test). `~FlossLineServer()` now stops the thread.
+- All six VM tests pass on main: module, differential, audio, phone, gatt, pan. The `differential` test's occasional `Adapter1.Alias` difference after power-on is not understood yet; the test now runs the shim with debug logging to catch it.

@@ -103,7 +103,7 @@
      "src/btif_jni_task.cc",
 --- /dev/null
 +++ b/system/btif/src/floss_line_server.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,49 @@
 +/*
 + * Floss on the Linux desktop: a line-based Unix socket server for roles that
 + * Floss' Rust layer does not expose (floss_hf_client.cc,
@@ -133,6 +133,9 @@
 +  // exists) and serves it on a thread of its own.
 +  bool Start(const char* path, CommandFn on_command, SnapshotFn snapshot);
 +  void Stop();
++  // Owners are static objects: btadapterd exits (adapter off) without
++  // calling their cleanup, and a joinable std::thread would terminate().
++  ~FlossLineServer() { Stop(); }
 +  // Sends `line` (without newline) to every client; a client too slow to
 +  // take a whole line is dropped.
 +  void Broadcast(const std::string& line);

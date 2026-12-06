@@ -36,6 +36,9 @@ pkgs.testers.runNixOSTest {
     services.floss.enable = true;
     # See module.nix: Bumble's link needs public addresses.
     services.floss.sysprops."bluetooth.core.gap.le.privacy.enabled" = false;
+    # The alias after power-on sometimes stays Floss' default (a race); the
+    # shim's debug log shows which update wins.
+    systemd.services.floss-desktop-system.environment.RUST_LOG = "floss_desktop_system=debug,zbus=info";
   };
 
   testScript = builtins.readFile ./differential.py;

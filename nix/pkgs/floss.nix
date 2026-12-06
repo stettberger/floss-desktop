@@ -61,6 +61,10 @@ clangStdenv.mkDerivation {
     # desktop), served on a Unix socket like the HF client (needs its
     # floss_line_server).
     ../patches/floss-avrcp-ctrl.patch
+    # Internet over a phone: enables PANU (no Java layer calls init() on
+    # Linux) and serves it on a Unix socket for floss-desktop-system's
+    # Network1 (sysprop bluetooth.profile.pan.panu.enabled, default on).
+    ../patches/floss-pan.patch
   ];
 
   postPatch = ''

@@ -7,7 +7,7 @@
 # returns Floss' interface (bt-pan), frames flow both ways (ping), and
 # NetworkManager connects a "bluetooth panu" profile the way it does under
 # bluetoothd and gets its address over DHCP.
-{ pkgs, module, floss }:
+{ pkgs, module }:
 
 let
   phone = "F0:F0:F0:F0:F0:04";
@@ -19,7 +19,6 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { pkgs, lib, ... }: {
     imports = [ module ];
     services.floss.enable = true;
-    services.floss.package = pkgs.callPackage ./floss-pan.nix { inherit floss; };
     boot.kernelModules = [ "hci_vhci" "tun" ];
 
     systemd.services.bumble-vhci.serviceConfig.ExecStart =
