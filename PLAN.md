@@ -161,13 +161,26 @@ PipeWire-Client in Rust ([audio/](audio/)).
 - [ ] blueman, bluetui, bluetuith, Overskride.
 - [ ] UPower (Battery1).
 - [ ] NetworkManager: PAN/DUN – entfällt, solange Floss das nicht bietet.
-- [ ] OBEX: obexd über ProfileManager1 (braucht Socket-Teil des Shims).
+- [ ] OBEX-Dateitransfer (OPP) mit dem Telefon, in beide Richtungen, aus
+      blueman heraus *(als Nächstes, 6.12.)*. obexds Client spricht an
+      bluetoothd vorbei direkt Kernel-Sockets an und kann unter Floss nicht
+      senden; Weg siehe Journal.
+- [ ] blueman-applet meldet seinen Agenten nach einem Neustart des Shims
+      nicht wieder an; Kopplungsanfragen landen dann bei einem anderen Agenten
+      oder nirgends (6.12.).
+- [ ] blueman: `org.bluez.Network1` fehlt, das Gerätemenü wirft für Telefone
+      mit NAP eine Exception.
 - [ ] fwupd / DFU über GATT.
 - [ ] CLI: bluetoothctl über Shim; btclient direkt; btmon.
 - [ ] Mesh (bluetooth-meshd) bewusst ausklammern.
 
 ## 5. Offene Fragen
-- [ ] PAN/Tethering in Floss auf Linux?
+- [ ] PAN/Tethering in Floss auf Linux? (Wunsch: Internet übers Pixel,
+      `Network1` im Shim, NetworkManager)
+- [ ] Telefon-Audio auf dem Laptop: A2DP-Sink und HFP als Freisprecheinrichtung
+      (PC als Lautsprecher/Headset fürs Telefon); A2DP-Sink fehlt im
+      Standard-Build.
+- [ ] Telefonbuch/Nachrichten (PBAP/MAP) – nur bei Bedarf.
 - [x] Welche Codecs liefert der Linux-Build tatsächlich?
       → SBC, mit Flag AAC.
 - [x] Braucht SCO über den User Channel Nicht-Mainline-Kernel-Patches?
