@@ -1,6 +1,6 @@
 # Floss D-Bus API reference (for the org.bluez shim)
 
-Source: `/home/stettberger/p/floss/upstream/bt` (tag android-17.0.0_r2).
+Source: Floss at tag `android-17.0.0_r2`, checked out to `upstream/bt`.
 All paths below are relative to `floss/rust/linux/` in that tree unless they
 start with `system/` or `floss/rust/topshim`. Line numbers refer to that tag.
 Note: the tree layout differs from the task hint: the Bluetooth stack lives in

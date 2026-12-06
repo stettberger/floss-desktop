@@ -143,12 +143,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("floss-pipewire-test-{}", std::process::id()));
         let path = dir.join("sub/absolute-volume");
         let mut r = Remembered::at(Some(path.clone()));
-        assert!(!r.contains("84:9d:4b:be:30:0d"));
-        r.set("84:9d:4b:be:30:0d", true);
+        assert!(!r.contains("f0:f0:f0:aa:bb:0c"));
+        r.set("f0:f0:f0:aa:bb:0c", true);
         r.set("F0:F0:F0:F0:F0:02", true);
         r.set("F0:F0:F0:F0:F0:02", false);
         let r = Remembered::at(Some(path));
-        assert!(r.contains("84:9D:4B:BE:30:0D"));
+        assert!(r.contains("F0:F0:F0:AA:BB:0C"));
         assert!(!r.contains("F0:F0:F0:F0:F0:02"));
         let _ = std::fs::remove_dir_all(dir);
     }

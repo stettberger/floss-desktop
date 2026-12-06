@@ -1,6 +1,6 @@
 # Floss audio interface (android-17.0.0_r2) - findings for a PipeWire client
 
-Source root: `/home/stettberger/p/floss/upstream/bt` (abbrev. `bt/`). All line numbers refer to this checkout.
+Source root: Floss at tag `android-17.0.0_r2` (as pinned in `nix/sources.nix`), checked out to `upstream/bt` (abbrev. `bt/`). All line numbers refer to this tag.
 Status markers: [V] = verified by reading the code, [U] = unverified / inferred, needs a runtime test.
 
 Abbrevs: `IFACE` = `bt/floss/rust/linux/service/src/iface_bluetooth_media.rs`,

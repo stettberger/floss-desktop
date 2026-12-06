@@ -159,3 +159,9 @@ der Kopfhörer sendet einen 1-kHz-Ton, und was gleichzeitig auf den Ausgang
 spielt, muss über SCO bei ihm ankommen. Das Skript
 startet nur den Testtreiber, deshalb braucht es kein `nixos-test` in den
 `system-features` der nix.conf.
+
+## Lizenz
+
+Apache-2.0, siehe [LICENSE](LICENSE). Die Patches unter
+[nix/patches/](nix/patches/) ändern Floss (Apache-2.0, The Android Open
+Source Project) und stehen unter derselben Lizenz.

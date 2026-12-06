@@ -68,16 +68,15 @@ Lautstärke, Mikrofon mit mSBC).
   - LE Audio (LC3) über Floss' `.lea_data`; PC als Lautsprecher (A2DP-Sink,
     im Standard-Build nicht vorhanden).
 - **Veröffentlichung:**
-  1. LICENSE (Apache-2.0, wie Floss; die Patches sind abgeleiteter
-     Floss-Code).
-  2. Persönliches raus: Home-Pfade in `docs/floss-*.md` relativ machen, die
-     echte P40i-Adresse im Test in `audio/src/volume.rs` ersetzen.
-  3. Englisches README mit Zweck, Status „experimentell“, getesteter
+  1. Erledigt: LICENSE (Apache-2.0), Home-Pfade und echte Geräteadressen
+     aus den Dateien. In der Git-Historie stehen sie noch; deshalb beim
+     Veröffentlichen squashen (Punkt 4).
+  2. Englisches README mit Zweck, Status „experimentell“, getesteter
      Hardware, Schnellstart und dem Hinweis, dass es BlueZ ersetzt.
-  4. Aus frischem Klon bauen: holt der Flake Floss selbst, oder braucht er
+  3. Aus frischem Klon bauen: holt der Flake Floss selbst, oder braucht er
      das lokale `upstream/`? `nix flake check` im frischen Klon.
-  5. `wip/nix-build` nach `main` bringen.
-  6. CI: `nix build`, Unit-Tests, VM-Tests mit KVM.
+  4. `wip/nix-build` nach `main` bringen, als ein Commit (s. Punkt 1).
+  5. CI: `nix build`, Unit-Tests, VM-Tests mit KVM.
 
 ## Entscheidungen
 

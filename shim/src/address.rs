@@ -72,10 +72,10 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let a: Address = "00:1a:7D:da:71:13".parse().unwrap();
-        assert_eq!(a.to_string(), "00:1A:7D:DA:71:13");
+        let a: Address = "00:1a:7D:dA:00:13".parse().unwrap();
+        assert_eq!(a.to_string(), "00:1A:7D:DA:00:13");
         let p = device_path(0, &a);
-        assert_eq!(p, "/org/bluez/hci0/dev_00_1A_7D_DA_71_13");
+        assert_eq!(p, "/org/bluez/hci0/dev_00_1A_7D_DA_00_13");
         assert_eq!(parse_device_path(&p), Some((0, a)));
     }
 
