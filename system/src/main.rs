@@ -1,15 +1,17 @@
 //! floss-desktop-system: owns `org.bluez` on the system bus and serves the BlueZ
-//! API (Adapter1, Device1, AgentManager1, Battery1, ObjectManager) on top
-//! of Floss.
+//! API (Adapter1, Device1, AgentManager1, Battery1, Network1, ObjectManager)
+//! on top of Floss.
 //!
 //! Environment: `FLOSS_SHIM_BUS=session` uses the session bus (for tests),
-//! `RUST_LOG` controls logging.
+//! `FLOSS_PAN_SOCKET` overrides Floss' PAN socket (see pan.rs), `RUST_LOG`
+//! controls logging.
 
 mod address;
 mod backend;
 mod error;
 mod floss;
 mod icon;
+mod pan;
 mod tree;
 
 #[cfg(test)]

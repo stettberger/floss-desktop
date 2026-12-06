@@ -1,0 +1,394 @@
+--- a/system/btif/src/btif_pan.cc
++++ b/system/btif/src/btif_pan.cc
+@@ -70,6 +70,23 @@
+ 
+ #ifdef __ANDROID__
+ #include <android/sysprop/BluetoothProperties.sysprop.h>
++#else
++#include <bluetooth/sysprop.h>
++#include <sys/eventfd.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <thread>
++#include <vector>
++
++// Floss on the Linux desktop: there is no Java layer to call init(), so the
++// stack enables PANU itself and serves it on a Unix socket (end of file).
++static void floss_pan_start();
++static void floss_pan_reset();
+ #endif
+ 
+ #define FORWARD_IGNORE 1
+@@ -123,6 +140,12 @@
+   log::verbose("jni_initialized = {}, btpan_cb.enabled:{}", jni_initialized, btpan_cb.enabled);
+   stack_initialized = true;
+ 
++#ifndef __ANDROID__
++  if (!jni_initialized) {
++    floss_pan_start();  // calls init(), which comes back here
++  }
++#endif
++
+   if (jni_initialized && !btpan_cb.enabled) {
+     log::verbose("Enabling PAN....");
+     memset(&btpan_cb, 0, sizeof(btpan_cb));
+@@ -168,6 +191,9 @@
+ 
+   pan_disable();
+   stack_initialized = false;
++#ifndef __ANDROID__
++  floss_pan_reset();
++#endif
+ }
+ 
+ static btpan_callbacks_t callback;
+@@ -386,8 +412,15 @@
+   /* open the clone device */
+ 
+   fd = open(clonedev, O_RDWR | O_CLOEXEC);
++#ifndef __ANDROID__
+   if (fd < 0) {
+-    log::verbose("could not open {}, err:{}", clonedev, errno);
++    // Linux distributions have the clone device here.
++    clonedev = "/dev/net/tun";
++    fd = open(clonedev, O_RDWR | O_CLOEXEC);
++  }
++#endif
++  if (fd < 0) {
++    log::error("could not open {}, err:{}", clonedev, strerror(errno));
+     return fd;
+   }
+ 
+@@ -399,7 +432,7 @@
+   /* try to create the device */
+   err = ioctl(fd, TUNSETIFF, (void*)&ifr);
+   if (err < 0) {
+-    log::verbose("ioctl error:{}, errno:{}", err, strerror(errno));
++    log::error("TUNSETIFF {}: {}", TAP_IF_NAME, strerror(errno));
+     close(fd);
+     return err;
+   }
+@@ -573,6 +606,27 @@
+       }
+     }
+   }
++#ifndef __ANDROID__
++  // As PAN user, everything goes to the one access point, whatever MACs its
++  // network uses (above, only the first one it sent from is known).
++  for (int i = 0; i < MAX_PAN_CONNS; i++) {
++    uint16_t handle = btpan_cb.conns[i].handle;
++    if (handle != (uint16_t)-1 && btpan_cb.open_count == 1 &&
++        btpan_cb.conns[i].state == PAN_STATE_OPEN &&
++        (btpan_cb.conns[i].remote_role & PAN_ROLE_NAP_SERVER)) {
++      int result = PAN_WriteBuf(handle, eth_hdr->h_dest, eth_hdr->h_src, ntohs(eth_hdr->h_proto),
++                                hdr, 0);
++      switch (result) {
++        case PAN_Q_SIZE_EXCEEDED:
++          return FORWARD_CONGEST;
++        case PAN_SUCCESS:
++          return FORWARD_SUCCESS;
++        default:
++          return FORWARD_FAILURE;
++      }
++    }
++  }
++#endif
+   osi_free(hdr);
+   return FORWARD_IGNORE;
+ }
+@@ -775,3 +829,290 @@
+     do_in_main_thread(base::BindOnce(btu_exec_tap_fd_read, fd));
+   }
+ }
++
++#ifndef __ANDROID__
++/*
++ * Floss on the Linux desktop: PAN user (this machine as PANU, e.g. internet
++ * over a phone that is the network access point), without Floss' Rust layer.
++ *
++ * Unless the sysprop bluetooth.profile.pan.panu.enabled is false, the stack
++ * enables PANU when Bluetooth comes up and serves it on the Unix socket
++ * FLOSS_PAN_PATH (root only), for any number of clients
++ * (floss-desktop-system, which offers it as org.bluez.Network1). Lines of
++ * text, fields separated by single spaces, addresses as AA:BB:CC:DD:EE:FF.
++ *
++ * Stack -> client (a new client first gets "hello 1", then a connection line
++ * for every peer that is not disconnected):
++ *   connection ADDR STATE STATUS LOCAL_ROLE REMOTE_ROLE IFNAME
++ *     STATE btpan_connection_state_t (0 connected, 1 connecting,
++ *     2 disconnected, 3 disconnecting), STATUS 0 = success, roles BTPAN_ROLE_*
++ *     (1 NAP, 2 PANU)
++ *
++ * Client -> stack:
++ *   connect ADDR       as PANU to the peer's NAP
++ *   disconnect ADDR
++ *
++ * Data runs over the TAP interface TAP_IF_NAME, which the stack creates
++ * while a connection is up (CAP_NET_ADMIN, /dev/net/tun); the network
++ * configuration (DHCP) is up to the client, e.g. NetworkManager.
++ */
++namespace {
++
++constexpr char FLOSS_PAN_DIR[] = "/var/run/bluetooth";
++constexpr char FLOSS_PAN_PATH[] = "/var/run/bluetooth/pan";
++
++struct FlossPanPeer {
++  int state = BTPAN_STATE_DISCONNECTED;
++  int status = 0;
++  int local_role = 0;
++  int remote_role = 0;
++  std::string ifname;
++};
++
++std::mutex g_pan_lock;
++std::map<RawAddress, FlossPanPeer> g_pan_peers;
++std::vector<int> g_pan_clients;
++int g_pan_listen_fd = -1;
++int g_pan_wake_fd = -1;
++std::thread g_pan_thread;
++bool g_pan_started = false;
++
++std::string floss_pan_addr(const RawAddress& a) {
++  char buf[18];
++  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", a.address[0], a.address[1],
++           a.address[2], a.address[3], a.address[4], a.address[5]);
++  return buf;
++}
++
++std::string floss_pan_line(const RawAddress& a, const FlossPanPeer& p) {
++  return "connection " + floss_pan_addr(a) + " " + std::to_string(p.state) + " " +
++         std::to_string(p.status) + " " + std::to_string(p.local_role) + " " +
++         std::to_string(p.remote_role) + " " + (p.ifname.empty() ? "-" : p.ifname) + "\n";
++}
++
++// A whole line or nothing: a client too slow to take it is dropped.
++void floss_pan_send(int fd, const std::string& line, std::vector<int>* dead) {
++  ssize_t n = send(fd, line.data(), line.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
++  if (n != static_cast<ssize_t>(line.size())) {
++    dead->push_back(fd);
++  }
++}
++
++// Called with g_pan_lock held.
++void floss_pan_drop(const std::vector<int>& dead) {
++  for (int fd : dead) {
++    for (auto it = g_pan_clients.begin(); it != g_pan_clients.end(); ++it) {
++      if (*it == fd) {
++        g_pan_clients.erase(it);
++        close(fd);
++        break;
++      }
++    }
++  }
++}
++
++// Called with g_pan_lock held.
++void floss_pan_broadcast_locked(const std::string& line) {
++  std::vector<int> dead;
++  for (int fd : g_pan_clients) {
++    floss_pan_send(fd, line, &dead);
++  }
++  floss_pan_drop(dead);
++}
++
++void floss_pan_control_state_cb(btpan_control_state_t state, int local_role, BtStatus /*error*/,
++                                const char* ifname) {
++  log::info("PAN: {} role {} ({})", state == BTPAN_STATE_ENABLED ? "enabled" : "disabled",
++            local_role, ifname ? ifname : "");
++}
++
++void floss_pan_connection_state_cb(btpan_connection_state_t state, BtStatus error,
++                                   RawAddress bd_addr, int local_role, int remote_role,
++                                   const char* ifname) {
++  // btif reports a connection even when it could not create the TAP
++  // interface (no CAP_NET_ADMIN, no /dev/net/tun): useless, close it.
++  bool no_tap = state == BTPAN_STATE_CONNECTED && btpan_cb.tap_fd == INVALID_FD;
++  std::lock_guard<std::mutex> lock(g_pan_lock);
++  FlossPanPeer& p = g_pan_peers[bd_addr];
++  p.state = state;
++  p.status = no_tap ? static_cast<int>(SOCKET_ERROR) : static_cast<int>(error.code());
++  p.local_role = local_role;
++  p.remote_role = remote_role;
++  p.ifname = ifname ? ifname : "";
++  std::string line = floss_pan_line(bd_addr, p);
++  log::info("PAN: {}", line.substr(0, line.size() - 1));
++  floss_pan_broadcast_locked(line);
++  if (state == BTPAN_STATE_DISCONNECTED) {
++    g_pan_peers.erase(bd_addr);
++  }
++  if (no_tap) {
++    log::error("PAN: no {} interface, disconnecting {}", TAP_IF_NAME, bd_addr);
++    // After the lock: this reports DISCONNECTING through the callback.
++    do_in_jni_thread(base::BindOnce([](RawAddress a) { btpan_disconnect(a); }, bd_addr));
++  }
++}
++
++btpan_callbacks_t floss_pan_callbacks = {
++        sizeof(btpan_callbacks_t),
++        floss_pan_control_state_cb,
++        floss_pan_connection_state_cb,
++};
++
++void floss_pan_command(const std::string& line) {
++  std::istringstream in(line);
++  std::string cmd, addr;
++  in >> cmd >> addr;
++  auto parsed = RawAddress::FromString(addr);
++  if (!parsed || (cmd != "connect" && cmd != "disconnect")) {
++    log::warn("PAN: bad command '{}'", line);
++    return;
++  }
++  log::info("PAN command: {}", line);
++  // The interface belongs to the JNI thread, as on Android.
++  do_in_jni_thread(base::BindOnce(
++          [](std::string cmd, RawAddress a) {
++            if (!btpan_cb.enabled) {
++              log::warn("PAN: {} {}: PAN is not enabled", cmd, a);
++              floss_pan_connection_state_cb(BTPAN_STATE_DISCONNECTED, BtifStatus(NOT_READY), a,
++                                            BTPAN_ROLE_PANU, BTPAN_ROLE_PANNAP, TAP_IF_NAME);
++              return;
++            }
++            if (cmd == "connect") {
++              btpan_connect(a, BTPAN_ROLE_PANU, BTPAN_ROLE_PANNAP);
++            } else if (!btpan_disconnect(a).isSuccess()) {
++              // Nothing to close (or still opening): report what we know.
++              bool known;
++              {
++                std::lock_guard<std::mutex> lock(g_pan_lock);
++                known = g_pan_peers.count(a) > 0;
++              }
++              if (!known) {
++                floss_pan_connection_state_cb(BTPAN_STATE_DISCONNECTED, BtifStatus(), a,
++                                              BTPAN_ROLE_PANU, BTPAN_ROLE_PANNAP, TAP_IF_NAME);
++              }
++            }
++          },
++          cmd, *parsed));
++}
++
++void floss_pan_open_listener() {
++  mkdir(FLOSS_PAN_DIR, 0755);
++  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++  if (fd < 0) {
++    log::error("PAN socket: {}", strerror(errno));
++    return;
++  }
++  struct sockaddr_un addr = {};
++  addr.sun_family = AF_UNIX;
++  strncpy(addr.sun_path, FLOSS_PAN_PATH, sizeof(addr.sun_path) - 1);
++  unlink(FLOSS_PAN_PATH);
++  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 4) < 0) {
++    log::error("PAN socket {}: {}", FLOSS_PAN_PATH, strerror(errno));
++    close(fd);
++    return;
++  }
++  chmod(FLOSS_PAN_PATH, 0600);
++  g_pan_listen_fd = fd;
++}
++
++void floss_pan_serve() {
++  std::map<int, std::string> partial;
++  while (true) {
++    std::vector<struct pollfd> fds = {{g_pan_wake_fd, POLLIN, 0}, {g_pan_listen_fd, POLLIN, 0}};
++    {
++      std::lock_guard<std::mutex> lock(g_pan_lock);
++      for (int c : g_pan_clients) {
++        fds.push_back({c, POLLIN, 0});
++      }
++    }
++    if (poll(fds.data(), fds.size(), -1) < 0) {
++      if (errno == EINTR) {
++        continue;
++      }
++      log::error("PAN poll: {}", strerror(errno));
++      return;
++    }
++    if (fds[0].revents) {
++      return;  // stop
++    }
++    if (fds[1].revents & POLLIN) {
++      int c = accept4(g_pan_listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
++      if (c >= 0) {
++        std::lock_guard<std::mutex> lock(g_pan_lock);
++        std::vector<int> dead;
++        floss_pan_send(c, "hello 1\n", &dead);
++        for (auto& [a, p] : g_pan_peers) {
++          floss_pan_send(c, floss_pan_line(a, p), &dead);
++        }
++        if (dead.empty()) {
++          g_pan_clients.push_back(c);
++        } else {
++          close(c);
++        }
++      }
++    }
++    for (size_t i = 2; i < fds.size(); i++) {
++      if (!fds[i].revents) {
++        continue;
++      }
++      int c = fds[i].fd;
++      char buf[512];
++      ssize_t n = recv(c, buf, sizeof(buf), MSG_DONTWAIT);
++      if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR))) {
++        partial.erase(c);
++        std::lock_guard<std::mutex> lock(g_pan_lock);
++        floss_pan_drop({c});
++        continue;
++      }
++      if (n <= 0) {
++        continue;
++      }
++      std::string& s = partial[c];
++      s.append(buf, n);
++      size_t nl;
++      while ((nl = s.find('\n')) != std::string::npos) {
++        std::string line = s.substr(0, nl);
++        s.erase(0, nl + 1);
++        if (!line.empty()) {
++          floss_pan_command(line);
++        }
++      }
++      if (s.size() > 4096) {
++        s.clear();
++      }
++    }
++  }
++}
++
++}  // namespace
++
++// From btif_pan_init, when Bluetooth comes up. The socket stays for the life
++// of the process; PAN itself follows the stack (btif_pan_init/cleanup).
++static void floss_pan_start() {
++  if (g_pan_started || !os::GetSystemPropertyBool("bluetooth.profile.pan.panu.enabled", true)) {
++    return;
++  }
++  g_pan_started = true;
++  floss_pan_open_listener();
++  g_pan_wake_fd = eventfd(0, EFD_CLOEXEC);
++  if (g_pan_listen_fd >= 0 && g_pan_wake_fd >= 0) {
++    g_pan_thread = std::thread(floss_pan_serve);
++    g_pan_thread.detach();
++  }
++  btpan_jni_init(&floss_pan_callbacks);
++  log::info("PAN user enabled, at {}", FLOSS_PAN_PATH);
++}
++
++// The stack went down without reporting its connections closed.
++static void floss_pan_reset() {
++  std::vector<std::pair<RawAddress, FlossPanPeer>> peers;
++  {
++    std::lock_guard<std::mutex> lock(g_pan_lock);
++    peers.assign(g_pan_peers.begin(), g_pan_peers.end());
++  }
++  for (auto& [a, p] : peers) {
++    floss_pan_connection_state_cb(BTPAN_STATE_DISCONNECTED, BtifStatus(), a, p.local_role,
++                                  p.remote_role, p.ifname.c_str());
++  }
++}
++#endif  // !__ANDROID__

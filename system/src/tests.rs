@@ -85,6 +85,14 @@ impl Backend for Mock {
         self.log(format!("reply {hci} {a} {req:?} {r}"));
         Box::pin(async { Ok(()) })
     }
+    fn pan_connect(&self, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("pan_connect {a}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn pan_disconnect(&self, a: Address) -> BoxFut<'_, ()> {
+        self.log(format!("pan_disconnect {a}"));
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct Bus {
@@ -630,4 +638,81 @@ async fn connect_pairs_an_unpaired_device_first() {
     d.connected = true;
     tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
+}
+
+/// A phone that offers a network access point gets Network1; Connect("nap")
+/// returns Floss' interface once PAN is up, like bluetoothd's bnep0, and
+/// fails when Floss reports the connection gone.
+#[tokio::test]
+async fn network1_connects_to_the_nap() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let path = "/org/bluez/hci0/dev_00_11_22_33_44_55";
+    let props = zbus::fdo::PropertiesProxy::builder(&client)
+        .destination("org.bluez").unwrap().path(path).unwrap().build().await.unwrap();
+    let network: zbus::names::InterfaceName = "org.bluez.Network1".try_into().unwrap();
+    assert!(props.get_all(network.clone()).await.is_err(), "Network1 without NAP");
+
+    let mut d = ctx.state.lock().await.devices[&(0, addr())].clone();
+    d.paired = true;
+    d.uuids = vec![tree::NAP_UUID.into()];
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    let all = props.get_all(network.clone()).await.unwrap();
+    assert_eq!(bool::try_from(&all["Connected"]).unwrap(), false);
+    assert!(!all.contains_key("Interface"), "{all:?}");
+
+    let c2 = client.clone();
+    let call = move |method: &'static str, arg: Option<&'static str>| {
+        let c = c2.clone();
+        tokio::spawn(async move {
+            let r = match arg {
+                Some(a) => c.call_method(Some("org.bluez"), path, Some("org.bluez.Network1"), method, &(a,)).await,
+                None => c.call_method(Some("org.bluez"), path, Some("org.bluez.Network1"), method, &()).await,
+            };
+            r.map(|m| if method == "Connect" { m.body().deserialize::<String>().unwrap() } else { String::new() })
+        })
+    };
+    let pan = |state| tree::handle_event(&ctx, Event::Pan { address: addr(), state });
+
+    // Only NAP.
+    let err = call("Connect", Some("gn")).await.unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("NotSupported"), "{err:?}");
+
+    // Floss refuses.
+    let c = call("Connect", Some("nap"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().contains(&format!("pan_connect {}", addr())), "{:?}", mock.calls());
+    pan(PanState::Connecting).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!c.is_finished(), "Connect returned while connecting");
+    pan(PanState::Disconnected { status: 1 }).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), c).await.unwrap().unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("Failed"), "{err:?}");
+
+    // Up, by full UUID.
+    let c = call("Connect", Some("00001116-0000-1000-8000-00805f9b34fb"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pan(PanState::Connecting).await.unwrap();
+    pan(PanState::Connected("bt-pan".into())).await.unwrap();
+    let iface = tokio::time::timeout(Duration::from_secs(5), c).await.unwrap().unwrap().unwrap();
+    assert_eq!(iface, "bt-pan");
+    let all = props.get_all(network.clone()).await.unwrap();
+    assert_eq!(bool::try_from(&all["Connected"]).unwrap(), true);
+    assert_eq!(String::try_from(all["Interface"].try_clone().unwrap()).unwrap(), "bt-pan");
+    assert_eq!(String::try_from(all["UUID"].try_clone().unwrap()).unwrap(), tree::NAP_UUID);
+    let err = call("Connect", Some("nap")).await.unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("AlreadyConnected"), "{err:?}");
+
+    // Disconnect waits for Floss.
+    let c = call("Disconnect", None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().contains(&format!("pan_disconnect {}", addr())), "{:?}", mock.calls());
+    pan(PanState::Disconnecting).await.unwrap();
+    pan(PanState::Disconnected { status: 0 }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), c).await.unwrap().unwrap().unwrap();
+    let all = props.get_all(network.clone()).await.unwrap();
+    assert_eq!(bool::try_from(&all["Connected"]).unwrap(), false);
+    let err = call("Disconnect", None).await.unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("NotConnected"), "{err:?}");
 }

@@ -270,6 +270,7 @@ pub struct Floss {
     manager: ManagerProxy<'static>,
     adapters: Mutex<HashMap<i32, FlossAdapterProxy<'static>>>,
     batteries: Mutex<HashMap<i32, BatteryManagerProxy<'static>>>,
+    pan: crate::pan::Pan,
 }
 
 const CB_ROOT: &str = "/org/bluez/floss_shim";
@@ -282,6 +283,7 @@ impl Floss {
             manager,
             adapters: Mutex::new(HashMap::new()),
             batteries: Mutex::new(HashMap::new()),
+            pan: crate::pan::Pan::new(),
         }))
     }
 
@@ -301,6 +303,16 @@ impl Floss {
         let path = format!("{CB_ROOT}/manager");
         self.conn.object_server().at(path.as_str(), ManagerCallback { tx: tx.clone() }).await?;
         self.manager.register_callback(&ObjectPath::try_from(path.as_str())?).await?;
+
+        // PAN comes over its own socket, see pan.rs.
+        let pan = self.clone();
+        let pan_events = events.clone();
+        let pan_task = tokio::spawn(async move { pan.pan.run(pan_events).await });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) { self.0.abort(); }
+        }
+        let _pan_task = AbortOnDrop(pan_task);
 
         for a in self.manager.get_available_adapters().await? {
             let hci = a.get("hci_interface").and_then(|v| i32::try_from(v).ok());
@@ -663,6 +675,14 @@ impl Backend for Floss {
             };
             check(r.map_err(|e| floss_err(e, "pairing reply"))?, "pairing reply")
         })
+    }
+
+    fn pan_connect(&self, addr: Address) -> BoxFut<'_, ()> {
+        Box::pin(self.pan.connect(addr))
+    }
+
+    fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()> {
+        Box::pin(self.pan.disconnect(addr))
     }
 }
 

@@ -76,6 +76,17 @@ pub enum PairingRequest {
     DisplayPin { pin: String },
 }
 
+/// A PAN connection to a device's network access point (Network1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanState {
+    Connecting,
+    /// Up; frames run over this network interface.
+    Connected(String),
+    Disconnecting,
+    /// Gone or failed; `status` is a Floss BtStatus (0 = closed normally).
+    Disconnected { status: u32 },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     AdapterAdded(AdapterInfo),
@@ -89,6 +100,8 @@ pub enum Event {
     BondFinished { hci: i32, address: Address, status: u32 },
     /// An outgoing connection failed; `status` is a Floss BtStatus.
     ConnectionFailed { hci: i32, address: Address, status: u32 },
+    /// PAN state of a device (Floss runs one adapter, so no hci).
+    Pan { address: Address, state: PanState },
 }
 
 pub enum PairingReply {
@@ -125,4 +138,9 @@ pub trait Backend: Send + Sync + 'static {
 
     fn reply_pairing(&self, hci: i32, addr: Address, request: &PairingRequest, reply: PairingReply)
         -> BoxFut<'_, ()>;
+
+    /// PAN as the user of the device's network access point; the result
+    /// comes as [`Event::Pan`].
+    fn pan_connect(&self, addr: Address) -> BoxFut<'_, ()>;
+    fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()>;
 }

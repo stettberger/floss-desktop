@@ -1,12 +1,12 @@
 //! The org.bluez object tree.
 //!
 //! Exports `/org/bluez` (AgentManager1), `/org/bluez/hciN` (Adapter1) and
-//! `/org/bluez/hciN/dev_…` (Device1, Battery1) and keeps them in sync with
+//! `/org/bluez/hciN/dev_…` (Device1, Battery1, Network1) and keeps them in sync with
 //! [`Event`]s from the backend. All property values live in [`State`]; the
 //! interface objects only hold their key and read from it.
 
 use crate::address::{adapter_path, device_path, parse_device_path, Address};
-use crate::backend::{AdapterInfo, AddressType, Backend, DeviceInfo, Event, PairingReply, PairingRequest};
+use crate::backend::{AdapterInfo, AddressType, Backend, DeviceInfo, Event, PairingReply, PairingRequest, PanState};
 use crate::error::{BluezError, Result};
 use log::{debug, info, warn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,6 +48,11 @@ pub struct State {
     /// Overrides for tests; None means the defaults below.
     pub pair_timeout: Option<Duration>,
     pub connect_timeout: Option<Duration>,
+    /// PAN connections by device (Floss: one adapter at a time).
+    pub pan: BTreeMap<Address, PanState>,
+    /// Callers of Network1.Connect/Disconnect waiting for the outcome.
+    /// Every state change goes to each until it drops its receiver.
+    pending_pan: HashMap<Address, Vec<tokio::sync::mpsc::UnboundedSender<PanState>>>,
 }
 
 /// Floss does not always report the end of a failed pairing (seen: timeout
@@ -438,39 +443,47 @@ impl Device {
         st.devices.get(&(self.hci, self.addr)).cloned().unwrap_or_else(|| DeviceInfo::new(self.addr))
     }
 
-    /// BR/EDR (it has a class of device), not paired, no link.
     async fn needs_pairing(&self) -> bool {
-        let st = self.ctx.state.lock().await;
-        st.devices.get(&(self.hci, self.addr)).is_some_and(|d| !d.paired && !d.connected && d.class.is_some())
+        needs_pairing(&self.ctx, self.hci, self.addr).await
     }
 
-    /// Starts a bond and waits for Floss to finish it.
     async fn pair_and_wait(&self) -> Result<()> {
-        let rx = {
-            let mut st = self.ctx.state.lock().await;
-            let key = (self.hci, self.addr);
-            if st.pending_pair.contains_key(&key) {
-                return Err(BluezError::InProgress("pairing in progress".into()));
-            }
-            let (tx, rx) = oneshot::channel();
-            st.pending_pair.insert(key, tx);
-            rx
-        };
-        if let Err(e) = self.ctx.backend.pair(self.hci, self.addr).await {
-            self.ctx.state.lock().await.pending_pair.remove(&(self.hci, self.addr));
-            return Err(e);
+        pair_and_wait(&self.ctx, self.hci, self.addr).await
+    }
+}
+
+/// BR/EDR (it has a class of device), not paired, no link.
+async fn needs_pairing(ctx: &Ctx, hci: i32, addr: Address) -> bool {
+    let st = ctx.state.lock().await;
+    st.devices.get(&(hci, addr)).is_some_and(|d| !d.paired && !d.connected && d.class.is_some())
+}
+
+/// Starts a bond and waits for Floss to finish it.
+async fn pair_and_wait(ctx: &Ctx, hci: i32, addr: Address) -> Result<()> {
+    let rx = {
+        let mut st = ctx.state.lock().await;
+        let key = (hci, addr);
+        if st.pending_pair.contains_key(&key) {
+            return Err(BluezError::InProgress("pairing in progress".into()));
         }
-        let timeout = self.ctx.state.lock().await.pair_timeout.unwrap_or(PAIR_TIMEOUT);
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(0)) => Ok(()),
-            Ok(Ok(status)) => Err(crate::error::from_bt_status(status, "pairing failed")),
-            Ok(Err(_)) => Err(BluezError::AuthenticationCanceled("pairing aborted".into())),
-            Err(_) => {
-                warn!("pairing with {} got no result from Floss, cancelling", self.addr);
-                self.ctx.state.lock().await.pending_pair.remove(&(self.hci, self.addr));
-                let _ = self.ctx.backend.cancel_pairing(self.hci, self.addr).await;
-                Err(BluezError::AuthenticationTimeout("pairing timed out".into()))
-            }
+        let (tx, rx) = oneshot::channel();
+        st.pending_pair.insert(key, tx);
+        rx
+    };
+    if let Err(e) = ctx.backend.pair(hci, addr).await {
+        ctx.state.lock().await.pending_pair.remove(&(hci, addr));
+        return Err(e);
+    }
+    let timeout = ctx.state.lock().await.pair_timeout.unwrap_or(PAIR_TIMEOUT);
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(0)) => Ok(()),
+        Ok(Ok(status)) => Err(crate::error::from_bt_status(status, "pairing failed")),
+        Ok(Err(_)) => Err(BluezError::AuthenticationCanceled("pairing aborted".into())),
+        Err(_) => {
+            warn!("pairing with {addr} got no result from Floss, cancelling");
+            ctx.state.lock().await.pending_pair.remove(&(hci, addr));
+            let _ = ctx.backend.cancel_pairing(hci, addr).await;
+            Err(BluezError::AuthenticationTimeout("pairing timed out".into()))
         }
     }
 }
@@ -658,6 +671,134 @@ impl Battery {
 }
 
 // ---------------------------------------------------------------------------
+// org.bluez.Network1 on devices that offer a network access point
+
+pub const NAP_UUID: &str = "00001116-0000-1000-8000-00805f9b34fb";
+const PAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+const PAN_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether bluetoothd would export Network1 for these UUIDs. Only NAP is
+/// served: Floss' btif knows no group ad-hoc network (GN), and PANU as the
+/// remote role makes no sense for a desktop.
+fn offers_nap(uuids: &[String]) -> bool {
+    uuids.iter().any(|u| u.eq_ignore_ascii_case(NAP_UUID))
+}
+
+/// Network1.Connect's argument: "nap", or the NAP UUID in full or short form.
+fn is_nap(role: &str) -> bool {
+    let r = role.to_ascii_lowercase();
+    r == "nap" || r == NAP_UUID || r == "1116" || r == "0x1116"
+}
+
+pub struct Network {
+    ctx: Ctx,
+    addr: Address,
+}
+
+impl Network {
+    /// This device's PAN state changes from now on.
+    async fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<PanState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.ctx.state.lock().await.pending_pan.entry(self.addr).or_default().push(tx);
+        rx
+    }
+
+    /// Waits for a state `done` accepts, at most `timeout`.
+    async fn wait_pan(
+        &self,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<PanState>,
+        timeout: Duration,
+        done: impl Fn(&PanState) -> bool,
+    ) -> Option<PanState> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(state)) if done(&state) => return Some(state),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+}
+
+#[interface(name = "org.bluez.Network1")]
+impl Network {
+    /// Connects as PAN user to the device's NAP and returns the network
+    /// interface, like bluetoothd (which returns `bnep0`; Floss' is `bt-pan`).
+    async fn connect(&self, uuid: String, #[zbus(header)] hdr: Header<'_>) -> Result<String> {
+        if !is_nap(&uuid) {
+            return Err(BluezError::NotSupported(format!("only nap is supported, not {uuid:?}")));
+        }
+        let hci = parse_device_path(hdr.path().map(|p| p.as_str()).unwrap_or_default())
+            .map(|(h, _)| h)
+            .unwrap_or(0);
+        match self.ctx.state.lock().await.pan.get(&self.addr) {
+            Some(PanState::Connected(_)) => return Err(BluezError::AlreadyConnected("already connected".into())),
+            Some(PanState::Connecting | PanState::Disconnecting) => {
+                return Err(BluezError::InProgress("in progress".into()))
+            }
+            _ => {}
+        }
+        if needs_pairing(&self.ctx, hci, self.addr).await {
+            pair_and_wait(&self.ctx, hci, self.addr).await?;
+        }
+        // Subscribe before asking, so a fast answer is not lost.
+        let rx = self.subscribe().await;
+        self.ctx.backend.pan_connect(self.addr).await?;
+        let done = |s: &PanState| matches!(s, PanState::Connected(_) | PanState::Disconnected { .. });
+        match self.wait_pan(rx, PAN_CONNECT_TIMEOUT, done).await {
+            Some(PanState::Connected(iface)) => {
+                info!("{}: PAN up on {iface}", self.addr);
+                Ok(iface)
+            }
+            Some(PanState::Disconnected { status }) => {
+                Err(BluezError::Failed(format!("Input/output error (Floss status {status})")))
+            }
+            _ => {
+                warn!("{}: PAN connect got no answer, closing", self.addr);
+                let _ = self.ctx.backend.pan_disconnect(self.addr).await;
+                Err(BluezError::Failed("Connection timed out".into()))
+            }
+        }
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        if !matches!(self.ctx.state.lock().await.pan.get(&self.addr), Some(PanState::Connected(_) | PanState::Connecting)) {
+            return Err(BluezError::NotConnected("not connected".into()));
+        }
+        let rx = self.subscribe().await;
+        self.ctx.backend.pan_disconnect(self.addr).await?;
+        let done = |s: &PanState| matches!(s, PanState::Disconnected { .. });
+        if self.wait_pan(rx, PAN_DISCONNECT_TIMEOUT, done).await.is_none() {
+            warn!("{}: PAN disconnect not confirmed", self.addr);
+        }
+        Ok(())
+    }
+
+    #[zbus(property)]
+    async fn connected(&self) -> bool {
+        matches!(self.ctx.state.lock().await.pan.get(&self.addr), Some(PanState::Connected(_)))
+    }
+
+    /// Only while connected, as in bluetoothd.
+    #[zbus(property)]
+    async fn interface(&self) -> zbus::fdo::Result<String> {
+        match self.ctx.state.lock().await.pan.get(&self.addr) {
+            Some(PanState::Connected(iface)) => Ok(iface.clone()),
+            _ => Err(unknown("Interface")),
+        }
+    }
+
+    #[zbus(property, name = "UUID")]
+    async fn uuid(&self) -> zbus::fdo::Result<String> {
+        match self.ctx.state.lock().await.pan.get(&self.addr) {
+            Some(PanState::Connected(_)) => Ok(NAP_UUID.into()),
+            _ => Err(unknown("UUID")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Setup and event handling
 
 // ---------------------------------------------------------------------------
@@ -722,6 +863,7 @@ impl OrderedObjectManager {
             let ifaces = vec![
                 props_of::<Device>(os, conn, &path).await,
                 props_of::<Battery>(os, conn, &path).await,
+                props_of::<Network>(os, conn, &path).await,
             ];
             objects.push((path, ifaces));
         }
@@ -856,6 +998,7 @@ async fn remove_device_object(ctx: &Ctx, hci: i32, addr: Address) {
     let path = device_path(hci, &addr);
     let os = ctx.conn.object_server();
     let _ = os.remove::<Battery, _>(path.as_str()).await;
+    let _ = os.remove::<Network, _>(path.as_str()).await;
     let _ = os.remove::<Device, _>(path.as_str()).await;
     ctx.state.lock().await.devices.remove(&(hci, addr));
 }
@@ -979,6 +1122,7 @@ pub async fn handle_event(ctx: &Ctx, ev: Event) -> zbus::Result<()> {
                 let _ = tx.send(status);
             }
         }
+        Event::Pan { address, state } => update_pan(ctx, address, state).await?,
         Event::PairingRequest { hci, address, request } => {
             let ctx = ctx.clone();
             // Agents may take long (user interaction): don't block the loop.
@@ -1046,6 +1190,50 @@ async fn update_device(ctx: &Ctx, hci: i32, device: DeviceInfo) -> zbus::Result<
         None => {
             let _ = os.remove::<Battery, _>(path.as_str()).await;
         }
+    }
+    let pan_up = ctx.state.lock().await.pan.contains_key(&addr);
+    if offers_nap(&device.uuids) {
+        os.at(path.as_str(), Network { ctx: ctx.clone(), addr }).await?;
+    } else if !pan_up {
+        let _ = os.remove::<Network, _>(path.as_str()).await;
+    }
+    Ok(())
+}
+
+async fn update_pan(ctx: &Ctx, addr: Address, state: PanState) -> zbus::Result<()> {
+    let (was_up, now_up, paths) = {
+        let mut st = ctx.state.lock().await;
+        let was_up = matches!(st.pan.get(&addr), Some(PanState::Connected(_)));
+        let now_up = matches!(state, PanState::Connected(_));
+        if matches!(state, PanState::Disconnected { .. }) {
+            st.pan.remove(&addr);
+        } else {
+            st.pan.insert(addr, state.clone());
+        }
+        if let Some(waiters) = st.pending_pan.get_mut(&addr) {
+            waiters.retain(|tx| tx.send(state.clone()).is_ok());
+            if waiters.is_empty() {
+                st.pending_pan.remove(&addr);
+            }
+        }
+        let paths: Vec<String> =
+            st.devices.keys().filter(|(_, a)| *a == addr).map(|(h, a)| device_path(*h, a)).collect();
+        (was_up, now_up, paths)
+    };
+    debug!("{addr}: PAN {state:?}");
+    if was_up == now_up {
+        return Ok(());
+    }
+    let os = ctx.conn.object_server();
+    for path in paths {
+        let Ok(iface) = os.interface::<_, Network>(path.as_str()).await else { continue };
+        let n = iface.get().await;
+        let em = iface.signal_emitter();
+        if now_up {
+            n.interface_changed(em).await?;
+            n.u_u_i_d_changed(em).await?;
+        }
+        n.connected_changed(em).await?;
     }
     Ok(())
 }
