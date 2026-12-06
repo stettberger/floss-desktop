@@ -70,13 +70,14 @@ Lautstärke, Mikrofon mit mSBC).
 - **Veröffentlichung:**
   1. Erledigt: LICENSE (Apache-2.0), Home-Pfade und echte Geräteadressen
      aus den Dateien. In der Git-Historie stehen sie noch; deshalb beim
-     Veröffentlichen squashen (Punkt 4).
+     Veröffentlichen squashen (Punkt 3).
+     Ein frischer Klon ergibt dieselben Derivationen (Floss, Shim, Brücke,
+     VM-Tests) wie dieser Arbeitsbaum: Alle Quellen kommen über gepinnte
+     Hashes, `upstream/` braucht nur, wer im Floss-Quelltext liest.
   2. Englisches README mit Zweck, Status „experimentell“, getesteter
      Hardware, Schnellstart und dem Hinweis, dass es BlueZ ersetzt.
-  3. Aus frischem Klon bauen: holt der Flake Floss selbst, oder braucht er
-     das lokale `upstream/`? `nix flake check` im frischen Klon.
-  4. `wip/nix-build` nach `main` bringen, als ein Commit (s. Punkt 1).
-  5. CI: `nix build`, Unit-Tests, VM-Tests mit KVM.
+  3. `wip/nix-build` nach `main` bringen, als ein Commit (s. Punkt 1).
+  4. CI: `nix build`, Unit-Tests, VM-Tests mit KVM.
 
 ## Entscheidungen
 
