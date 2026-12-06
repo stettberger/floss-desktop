@@ -85,6 +85,7 @@ Gefunden:
 - **Build-Patch `nix/patches/floss-aac-build.patch`:** Mit dem Flag fehlten beim Linken die LHDC-V5-Stubs (Datei nicht im GN) und `getTrackBitRate` der aptX/LDAC/Opus-Stubs (vtables). aptX, LDAC, Opus, LHDC bleiben Stubs.
 - **AAC wählt der Client.** Floss meldet AAC an, verhandelt aber nur SBC mit höchster Priorität (`btav_shim.cc`, `A2dpIntf::init`). Die Brücke ruft deshalb beim Verbinden `SetAudioConfig(Adresse, AAC, 44,1 kHz, 16 Bit, Stereo)`; Floss prüft das gegen die Fähigkeiten des Kopfhörers und lehnt sonst ab, dann bleibt SBC. 44,1 kHz fest, weil der Ausgang dieses PCM liefert. `FLOSS_PIPEWIRE_CODEC=sbc` bleibt bei SBC.
 - **btadapterd braucht die Gruppe `mmc_service`:** Die Codec-Sockets sind `mmc_service:mmc_service 0770`, und die btadapterd-Unit behält nur `CAP_NET_ADMIN`/`CAP_NET_BIND_SERVICE`; root ohne `CAP_DAC_OVERRIDE` bekam „Permission denied“, AAC wurde ausgehandelt und spielte nicht. Das Modul gibt btadapterd@ `SupplementaryGroups=mmc_service` (wie ChromeOS). In gate1 läuft MMC als root, der Socket gehört root.
+- **P40i (6.12.2026):** spielt AAC 44,1 kHz/16 Bit/Stereo, Ton klar, keine Encoder-Fehler im Log. In gate1 läuft MMC als root, ohne Berechtigungsprobleme.
 - **VM-Test:** Der Bumble-Kopfhörer bietet SBC und AAC; der Test verlangt, dass der Stream als AAC startet.
 - **Warnung „Invalid user-name bluetooth“** beim Laden der MMC-Policy: Die Policy erlaubt `CodecInit` einem Benutzer `bluetooth`, den es hier nicht gibt; btadapterd läuft als root, und für root hat die Policy einen eigenen Abschnitt. Harmlos.
 
@@ -93,7 +94,7 @@ Gefunden:
 1. **Mikrofon (HFP):** erledigt (s. o.). Offen: Mikrofonpegel/Gain, LC3-SWB testen (braucht ein Headset damit).
 2. **AVRCP-Lautstärke:** erledigt (s. o.). Offen: Mikrofon-Gain (Floss bietet kein VGM, also in Software).
 3. **Taktanpassung:** Den Füllstand regeln, indem `floss-pipewire` PipeWire die Rate leicht anpassen lässt (adaptive resampling), statt aufzufüllen oder zu verwerfen.
-4. **AAC:** erledigt (s. o.). Offen: auf dem P40i hören.
+4. **AAC:** erledigt (s. o.), auf dem P40i gehört (6.12.2026): klar.
 5. **LE Audio (LC3):** Floss' Host-Datenpfad `.lea_data` anbinden.
 6. **PC als Lautsprecher (A2DP-Sink):** Im Standard-Build nicht vorhanden, am aufwendigsten.
 
