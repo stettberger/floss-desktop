@@ -58,10 +58,10 @@ German; the reference notes on Floss in [docs/](docs/) are in English.
 |---|---|
 | Floss in Nix (`nix build .#floss`) | builds completely (C++ and Rust), with AAC |
 | Shim `org.bluez` (`nix build .#floss-bluez-shim`) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 |
-| PipeWire bridge `floss-pipewire` (`nix build .#floss-pipewire`) | one output per headset (AAC, else SBC) with hardware volume (AVRCP absolute volume) and a steady latency reported to PipeWire for lip sync; one input per headset with HFP for its microphone (call over SCO, mSBC or CVSD) |
+| PipeWire bridge `floss-pipewire` (`nix build .#floss-pipewire`) | one output per headset (AAC, else SBC) with hardware volume (AVRCP absolute volume) and a steady latency reported to PipeWire for lip sync; one input per headset with HFP for its microphone (call over SCO, mSBC or CVSD); file transfer with phones (OBEX Object Push, both ways) as obexd's `org.bluez.obex`, so blueman can send and receive |
 | NixOS module `services.floss` | units, D-Bus policy, sysprops, one-time import of BlueZ pairings, shim, codec service, bridge as a user service |
 | VM tests on emulated Bluetooth | adapter and LE pairing with `bluetoothctl`; the same scenario against real bluetoothd shows no core differences; a headset with A2DP, AVRCP and HFP: AAC playback, latency control, volume both ways, calls with sound both ways |
-| Real hardware | MediaTek controller 0e8d:e616 (calls need kernel ≥ 6.16): BlueZ pairings imported, Keychron K5 Pro typing over Bluetooth, soundcore P40i playing AAC, its microphone with mSBC |
+| Real hardware | MediaTek controller 0e8d:e616 (calls need kernel ≥ 6.16): BlueZ pairings imported, Keychron K5 Pro typing over Bluetooth, soundcore P40i playing AAC, its microphone with mSBC, Pixel 9a sending and receiving files |
 
 Known problems are listed in [STATUS.md](STATUS.md) (German).
 
@@ -74,7 +74,7 @@ Known problems are listed in [STATUS.md](STATUS.md) (German).
 - [`shim/`](shim/): `org.bluez` on top of Floss' `org.chromium.bluetooth`
   (Rust, zbus)
 - [`audio/`](audio/): `floss-pipewire`, headsets as PipeWire outputs and
-  their microphones as inputs (Rust, zbus, pipewire-rs)
+  their microphones as inputs, and file transfer (Rust, zbus, pipewire-rs)
 - [`scripts/`](scripts/): VM tests, trying Floss on a running system,
   incremental Floss builds
 - [`docs/`](docs/): Floss' D-Bus API and audio path, read from its source

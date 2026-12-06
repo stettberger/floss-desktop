@@ -19,6 +19,8 @@
 #   /run/bluetooth/audio                            (Floss' PCM sockets; group
 #                                                    of the calling user)
 #   systemctl mask --runtime bluetooth.service     (both gone after a reboot)
+#   systemctl --user mask --runtime obex.service   (floss-pipewire takes
+#                                                    org.bluez.obex)
 #   /etc/dbus-1/system.d/floss-gate1-*.conf         (D-Bus reads no /run)
 #   /var/lib/bluetooth                              (Floss writes its config
 #                                                    there; backed up first)
@@ -50,7 +52,12 @@ as_root() {
     [ "$cmd" != up ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
     src=$(nix build --no-link --print-out-paths "$here#floss.src")
     sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)" "$src"
-    if [ "$cmd" != down ]; then
+    if [ "$cmd" = down ]; then
+        systemctl --user unmask --runtime obex.service 2>/dev/null || true
+    else
+        # obexd cannot work under Floss (kernel sockets, bluetoothd's
+        # ProfileManager1); floss-pipewire serves org.bluez.obex instead.
+        systemctl --user mask --runtime --now obex.service 2>/dev/null || true
         say "starting floss-pipewire in your session"
         systemctl --user reset-failed floss-pipewire.service 2>/dev/null || true
         systemd-run --user --quiet --unit=floss-pipewire -p Restart=on-failure \
@@ -98,6 +105,7 @@ EOF
 <busconfig>
   <policy user="root">
     <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
+    <allow send_interface="org.chromium.bluetooth.SocketManagerCallback"/>
   </policy>
 </busconfig>
 EOF

@@ -22,11 +22,16 @@
 //! - `volume`: the sink's volume as the headset's own (AVRCP absolute
 //!   volume, HFP speaker gain), both ways, where the headset supports it.
 //!
+//! - `obex`: file transfer with phones (OBEX Object Push both ways) as
+//!   obexd's `org.bluez.obex` on the session bus, over Floss' RFCOMM
+//!   sockets; independent of the audio parts.
+//!
 //! The two halves talk through channels: `Cmd` to the PipeWire loop, `Up`
 //! back to the Floss side.
 
 mod floss;
 mod latency;
+mod obex;
 mod pump;
 mod pw;
 mod resample;
@@ -98,6 +103,13 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
+            // File transfer runs beside the audio bridge; if it cannot start
+            // (obexd owns the name), audio goes on without it.
+            rt.spawn(async {
+                if let Err(e) = obex::run().await {
+                    log::warn!("file transfer (OBEX) off: {e}");
+                }
+            });
             if let Err(e) = rt.block_on(floss::run(cmd_tx, up_rx)) {
                 log::error!("Floss side: {e}");
             }

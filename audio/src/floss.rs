@@ -216,6 +216,18 @@ struct Bridge {
     active: Option<Active>,
 }
 
+/// The index of the enabled adapter (btmanagerd's view).
+pub(crate) async fn enabled_hci(conn: &Connection) -> Res<i32> {
+    let mgr = ManagerProxy::new(conn).await?;
+    Ok(mgr
+        .get_available_adapters()
+        .await?
+        .iter()
+        .find(|a| a.get("enabled").and_then(|v| bool::try_from(v).ok()).unwrap_or(false))
+        .and_then(|a| a.get("hci_interface").and_then(|v| i32::try_from(v).ok()))
+        .ok_or("no enabled adapter")?)
+}
+
 pub async fn run(cmd: pipewire::channel::Sender<Cmd>, mut up: UnboundedReceiver<Up>) -> Res {
     let conn = Connection::system().await?;
     let (tx, mut notes) = mpsc::unbounded_channel();
@@ -325,14 +337,7 @@ impl Bridge {
     }
 
     async fn try_attach(&mut self) -> Res {
-        let mgr = ManagerProxy::new(&self.conn).await?;
-        let hci = mgr
-            .get_available_adapters()
-            .await?
-            .iter()
-            .find(|a| a.get("enabled").and_then(|v| bool::try_from(v).ok()).unwrap_or(false))
-            .and_then(|a| a.get("hci_interface").and_then(|v| i32::try_from(v).ok()))
-            .ok_or("no enabled adapter")?;
+        let hci = enabled_hci(&self.conn).await?;
 
         let media = MediaProxy::builder(&self.conn)
             .path(format!("/org/chromium/bluetooth/hci{hci}/media"))?

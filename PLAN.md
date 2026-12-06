@@ -161,10 +161,12 @@ PipeWire-Client in Rust ([audio/](audio/)).
 - [ ] blueman, bluetui, bluetuith, Overskride.
 - [ ] UPower (Battery1).
 - [ ] NetworkManager: PAN/DUN – entfällt, solange Floss das nicht bietet.
-- [ ] OBEX-Dateitransfer (OPP) mit dem Telefon, in beide Richtungen, aus
-      blueman heraus *(als Nächstes, 6.12.)*. obexds Client spricht an
-      bluetoothd vorbei direkt Kernel-Sockets an und kann unter Floss nicht
-      senden; Weg siehe Journal.
+- [x] OBEX-Dateitransfer (OPP) mit dem Telefon, in beide Richtungen, aus
+      blueman heraus (6.12., in `floss-pipewire`; siehe Journal).
+- [ ] OPP schneller: GOEP 2.0 über L2CAP mit eigenem SDP-Eintrag
+      (`CreateSdpRecord`/`BtSdpOpsRecord`) statt RFCOMM mit MTU 1007;
+      eingehend bisher 66 KB/s.
+- [ ] VM-Test für OPP (emuliertes Telefon schickt und empfängt).
 - [ ] blueman-applet meldet seinen Agenten nach einem Neustart des Shims
       nicht wieder an; Kopplungsanfragen landen dann bei einem anderen Agenten
       oder nirgends (6.12.).

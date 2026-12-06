@@ -168,6 +168,7 @@ in
         <busconfig>
           <policy user="root">
             <allow send_interface="org.chromium.bluetooth.BluetoothMediaCallback"/>
+            <allow send_interface="org.chromium.bluetooth.SocketManagerCallback"/>
           </policy>
         </busconfig>
       '')

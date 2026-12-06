@@ -119,3 +119,12 @@ Gefunden:
 ### Koppeln über „Verbinden“ (6.12.2026)
 
 - **Pixel 9a ließ sich aus blueman nicht verbinden:** blueman rief `Device1.Connect` auf dem ungekoppelten Telefon; der Shim gab das als `ConnectAllEnabledProfiles` weiter, Floss versuchte ohne Bond die Profile (nur AvrcpController), es passierte nichts, und 30 s später verwarf Floss das Gerät. bluetoothd koppelt dabei, weil die Gegenstelle beim Profilaufbau Authentifizierung verlangt. Der Shim koppelt jetzt bei `Connect`/`ConnectProfile` auf ein ungekoppeltes BR/EDR-Gerät (hat eine Geräteklasse, kein Link) zuerst über den Agenten und verbindet dann.
+
+### Dateiübertragung (OBEX OPP, 6.12.2026)
+
+- **Warum nicht obexd:** obexds Client öffnet RFCOMM über Kernel-Sockets, sein Server meldet sich über bluetoothds `ProfileManager1` an; unter Floss geht beides nicht (keine Kernel-Bluetooth-Sockets, der Host-Stack läuft im Userspace).
+- **Weg:** `floss-pipewire` (der Sitzungsteil des späteren `floss-desktop`) bietet `org.bluez.obex` mit obexds Objektaufbau an (ObjectManager `/`, Client1, Session1, ObjectPush1, Transfer1, AgentManager1). Die Verbindungen kommen aus Floss' SocketManager: `ListenUsingRfcommWithServiceRecord("OBEX Object Push", 0x1105)` mit einem `Accept` ohne Timeout für eingehende, `CreateRfcommSocketToServiceRecord` für ausgehende (Floss macht die SDP-Suche). OBEX selbst (CONNECT, PUT, DISCONNECT) ist eigener Rust-Code. gate1 maskiert obexds User-Unit bis `down`, weil sonst obexd den Namen hält.
+- **Stolperstein:** Im `BluetoothSocket`-Dict ist `fd` ein `Option<File>`, also noch einmal in `{"optional_value": h}` verpackt (wie jedes `Option` in Floss' D-Bus-Projektion).
+- **Policy:** btadapterd (root) ruft `SocketManagerCallback` in der Verbindung des Benutzers auf; das braucht wie der Media-Callback eine Freigabe in der System-Bus-Policy.
+- **Pixel 9a:** Laptop → Telefon (8 KB) und Telefon → Laptop (Foto, 3,8 MB) gingen; blueman fragte über seinen Agenten, nahm die Datei an und verschob sie in seinen Ordner (`org.blueman.transfer shared-path`). Eingehend nur **66 KB/s** (57 s). Floss' RFCOMM-Sockets haben MTU 1007; Android und obexd nehmen für OPP GOEP 2.0 über L2CAP (große Pakete, SRM), wenn der SDP-Eintrag eine L2CAP-PSM nennt. Floss kann einen solchen OPP-Eintrag anlegen (`CreateSdpRecord` mit `BtSdpOpsRecord`) und L2CAP-Sockets öffnen; das wäre der Weg zu mehr Tempo. Nebenbei lief A2DP zum Kopfhörer.
+
