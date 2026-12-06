@@ -103,6 +103,8 @@ in
     systemd.tmpfiles.rules = [
       "d ${stateDir} 0700 root root -"
       "d ${stateDir}/sysprops.conf.d 0755 root root -"
+      # Floss' device quirks; it looks for them only here.
+      "L+ ${stateDir}/interop_database.conf - - - - ${cfg.package.src}/system/conf/interop_database.conf"
       "d /run/bluetooth 0755 root root -"
     ] ++ lib.optionals cfg.audio.enable [
       # Floss creates the sockets but not the directory.

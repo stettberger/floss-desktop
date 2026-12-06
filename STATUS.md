@@ -9,7 +9,7 @@ Befunden: [docs/journal.md](docs/journal.md).
 |---|---|---|
 | Quellen | Floss gepinnt auf `android-17.0.0_r2`, Hilfs-Repos auf die Revisionen aus `build.py` und den dpkg-Skripten ([nix/sources.nix](nix/sources.nix)) | `nix build` |
 | **Floss** (btmanagerd, btadapterd, btclient, MMC-Codec-Dienst) | baut in Nix: `nix build .#floss`, mit AAC (FFmpeg); etwa 20 Minuten, beim ersten Mal eine Stunde mehr für abseil/protobuf | VM-Tests, Hardware |
-| NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, einmalige Übernahme der BlueZ-Pairings, Shim, MMC, `floss-pipewire` als User-Dienst ([nix/module.nix](nix/module.nix)) | VM-Tests |
+| NixOS-Modul `services.floss` | Units, D-Bus-Policy, Sysprops, Quirk-Datenbank, einmalige Übernahme der BlueZ-Pairings, Shim, MMC, `floss-pipewire` als User-Dienst ([nix/module.nix](nix/module.nix)) | VM-Tests |
 | Shim `org.bluez` ([shim/](shim/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 | 20 Unit-Tests, VM-Test, Vergleich mit bluetoothd, Hardware |
 | `floss-pipewire` ([audio/](audio/)) | je Kopfhörer ein PipeWire-Ausgang (AAC, sonst SBC) mit fester, gemeldeter Latenz und Hardware-Lautstärke; je Headset mit HFP ein Mikrofon-Eingang (Call über SCO, mSBC/CVSD) | 13 Unit-Tests, VM-Test `audio`, Hardware |
 | Gate 1 ([scripts/gate1.sh](scripts/gate1.sh)) | Floss statt BlueZ auf einem normalen System, ohne Installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
@@ -46,9 +46,6 @@ Lautstärke, Mikrofon mit mSBC).
   HID-Reports der Keychron nur alle 1,952 s gebündelt aus. Ursache
   ungeklärt; ein vollständiger Neustart des Stacks (`gate1.sh update`, nicht
   nur btadapterd) hat es behoben. Befunde im Journal.
-- **Quirk-Datenbank nicht installiert:** Floss liest
-  `/var/lib/bluetooth/interop_database.conf`; Modul und gate1 legen sie
-  nicht ab, die Geräte-Quirks sind also aus.
 - **Kopfhörer-Latenz geschätzt:** Der P40i schickt keinen Delay Report; die
   Brücke nimmt 150 ms an. Messen: Klick über Kopfhörer und
   Laptop-Lautsprecher, mit einem Mikrofon aufnehmen.

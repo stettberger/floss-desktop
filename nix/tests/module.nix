@@ -30,6 +30,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test -e /etc/systemd/system/btmanagerd.service || systemctl cat btmanagerd.service")
     machine.succeed("systemctl cat btadapterd@.service")
     machine.succeed("test -e /etc/dbus-1/system.d/org.chromium.bluetooth.conf || ls /run/current-system/sw/share/dbus-1/system.d/ | grep chromium")
+    # Floss reads its device quirks only from here.
+    machine.succeed("grep -q '^\\[INTEROP_DISABLE_ROLE_SWITCH\\]' /var/lib/bluetooth/interop_database.conf")
 
     # A virtual controller: opening /dev/vhci creates hci0.
     machine.systemctl("start bumble-vhci.service")

@@ -437,34 +437,17 @@ impl Device {
         let st = self.ctx.state.lock().await;
         st.devices.get(&(self.hci, self.addr)).cloned().unwrap_or_else(|| DeviceInfo::new(self.addr))
     }
-}
 
-#[interface(name = "org.bluez.Device1")]
-impl Device {
-    /// Returns once the link is up or failed, like bluetoothd.
-    async fn connect(&self) -> Result<()> {
-        connect_and_wait(&self.ctx, self.hci, self.addr).await
+    /// BR/EDR (it has a class of device), not paired, no link.
+    async fn needs_pairing(&self) -> bool {
+        let st = self.ctx.state.lock().await;
+        st.devices.get(&(self.hci, self.addr)).is_some_and(|d| !d.paired && !d.connected && d.class.is_some())
     }
 
-    async fn disconnect(&self) -> Result<()> {
-        self.ctx.backend.disconnect(self.hci, self.addr).await
-    }
-
-    /// Floss can only connect all enabled profiles at once.
-    async fn connect_profile(&self, _uuid: String) -> Result<()> {
-        connect_and_wait(&self.ctx, self.hci, self.addr).await
-    }
-
-    async fn disconnect_profile(&self, _uuid: String) -> Result<()> {
-        Err(BluezError::NotSupported("Floss has no per-profile disconnect".into()))
-    }
-
-    async fn pair(&self) -> Result<()> {
+    /// Starts a bond and waits for Floss to finish it.
+    async fn pair_and_wait(&self) -> Result<()> {
         let rx = {
             let mut st = self.ctx.state.lock().await;
-            if st.devices.get(&(self.hci, self.addr)).is_some_and(|d| d.paired) {
-                return Err(BluezError::AlreadyExists("already paired".into()));
-            }
             let key = (self.hci, self.addr);
             if st.pending_pair.contains_key(&key) {
                 return Err(BluezError::InProgress("pairing in progress".into()));
@@ -489,6 +472,43 @@ impl Device {
                 Err(BluezError::AuthenticationTimeout("pairing timed out".into()))
             }
         }
+    }
+}
+
+#[interface(name = "org.bluez.Device1")]
+impl Device {
+    /// Returns once the link is up or failed, like bluetoothd. An unpaired
+    /// BR/EDR device is paired first: bluetoothd gets there because the
+    /// remote asks for authentication while profiles connect, but Floss'
+    /// ConnectAllEnabledProfiles does nothing for a device without a bond.
+    async fn connect(&self) -> Result<()> {
+        if self.needs_pairing().await {
+            self.pair_and_wait().await?;
+        }
+        connect_and_wait(&self.ctx, self.hci, self.addr).await
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        self.ctx.backend.disconnect(self.hci, self.addr).await
+    }
+
+    /// Floss can only connect all enabled profiles at once.
+    async fn connect_profile(&self, _uuid: String) -> Result<()> {
+        if self.needs_pairing().await {
+            self.pair_and_wait().await?;
+        }
+        connect_and_wait(&self.ctx, self.hci, self.addr).await
+    }
+
+    async fn disconnect_profile(&self, _uuid: String) -> Result<()> {
+        Err(BluezError::NotSupported("Floss has no per-profile disconnect".into()))
+    }
+
+    async fn pair(&self) -> Result<()> {
+        if self.ctx.state.lock().await.devices.get(&(self.hci, self.addr)).is_some_and(|d| d.paired) {
+            return Err(BluezError::AlreadyExists("already paired".into()));
+        }
+        self.pair_and_wait().await
     }
 
     async fn cancel_pairing(&self) -> Result<()> {

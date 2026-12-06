@@ -43,12 +43,13 @@ as_root() {
     local cmd=$1
     [ "$(id -u)" -eq 0 ] && die "run as your user; the script calls sudo itself"
     say "building Floss and the shim"
-    local floss shim audio
+    local floss shim audio src
     floss=$(nix build --no-link --print-out-paths "$here#floss")
     shim=$(nix build --no-link --print-out-paths "$here#floss-bluez-shim")
     audio=$(nix build --no-link --print-out-paths "$here#floss-pipewire")
     [ "$cmd" != up ] && systemctl --user stop floss-pipewire.service 2>/dev/null || true
-    sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)"
+    src=$(nix build --no-link --print-out-paths "$here#floss.src")
+    sudo "$here/scripts/gate1.sh" "_$cmd" "$floss" "$shim" "$(id -gn)" "$src"
     if [ "$cmd" != down ]; then
         say "starting floss-pipewire in your session"
         systemctl --user reset-failed floss-pipewire.service 2>/dev/null || true
@@ -66,7 +67,12 @@ stop_floss() {
 
 # D-Bus policies, units and the audio directory for these store paths.
 install_floss() {
-    local floss=$1 shim=$2 group=$3
+    local floss=$1 shim=$2 group=$3 src=$4
+    # Floss' device quirks, from its source; it looks for them only in
+    # /var/lib/bluetooth ('down' restores the backup, dropping the link).
+    if [ -f "$src/system/conf/interop_database.conf" ]; then
+        ln -sfn "$src/system/conf/interop_database.conf" /var/lib/bluetooth/interop_database.conf
+    fi
     say "D-Bus policies"
     install -m 0644 "$floss/share/dbus-1/system.d/org.chromium.bluetooth.conf" \
         "$POLICY/floss-gate1-org.chromium.bluetooth.conf"
@@ -152,7 +158,7 @@ EOF
 }
 
 do_up() {
-    local floss=$1 shim=$2 group=$3
+    local floss=$1 shim=$2 group=$3 src=$4
     [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
     [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
     [ -e "$BACKUP" ] && die "$BACKUP exists: already up? Run 'down' first."
@@ -190,7 +196,7 @@ do_up() {
         btmgmt --index "${h##*hci}" power off >/dev/null 2>&1 || true
     done
 
-    install_floss "$floss" "$shim" "$group"
+    install_floss "$floss" "$shim" "$group" "$src"
 
     # Pairings stored by BlueZ: Floss imports them only when it is switched
     # from BlueZ to Floss (see nix/module.nix).
@@ -248,13 +254,13 @@ do_down() {
 # New builds while up: swap the units over to them and restart, keeping
 # /var/lib/bluetooth and with it the pairings made under Floss.
 do_update() {
-    local floss=$1 shim=$2 group=$3
+    local floss=$1 shim=$2 group=$3 src=$4
     [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
     [ -x "$shim/bin/floss-bluez-shim" ] || die "no shim in $shim"
     [ -e "$BACKUP" ] || die "not up; use 'up'"
     say "stopping Floss and the shim"
     stop_floss
-    install_floss "$floss" "$shim" "$group"
+    install_floss "$floss" "$shim" "$group" "$src"
     say "starting the codec service, btmanagerd and the shim"
     systemctl start floss-mmc.service
     systemctl start btmanagerd.service
@@ -277,8 +283,8 @@ case "${1:-}" in
     down) as_root down ;;
     update) as_root update ;;
     status) do_status ;;
-    _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" "$4" ;;
+    _up) [ "$(id -u)" -eq 0 ] || die "internal"; do_up "$2" "$3" "$4" "${5:-}" ;;
     _down) [ "$(id -u)" -eq 0 ] || die "internal"; do_down ;;
-    _update) [ "$(id -u)" -eq 0 ] || die "internal"; do_update "$2" "$3" "$4" ;;
+    _update) [ "$(id -u)" -eq 0 ] || die "internal"; do_update "$2" "$3" "$4" "${5:-}" ;;
     *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

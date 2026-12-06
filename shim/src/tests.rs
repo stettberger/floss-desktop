@@ -520,6 +520,9 @@ async fn connect_waits_for_the_link() {
     let bus = private_bus();
     let (ctx, mock, client) = setup(&bus).await;
     add_adapter_and_device(&ctx).await;
+    let mut d = ctx.state.lock().await.devices[&(0, addr())].clone();
+    d.paired = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
     let c2 = client.clone();
     let connect = move || {
         let c = c2.clone();
@@ -598,4 +601,33 @@ async fn agent_and_discovery_follow_their_client() {
     assert!(!adapter_prop(&client, "Pairable").await);
     assert!(!adapter_prop(&client, "Discovering").await);
     assert!(mock.calls().contains(&"accept_incoming 0 false".to_string()), "{:?}", mock.calls());
+}
+
+/// Connect on an unpaired BR/EDR device (a phone picked from a scan) pairs
+/// first; Floss would otherwise try the profiles without a bond and give up.
+#[tokio::test]
+async fn connect_pairs_an_unpaired_device_first() {
+    let bus = private_bus();
+    let (ctx, mock, client) = setup(&bus).await;
+    add_adapter_and_device(&ctx).await;
+    let c2 = client.clone();
+    let call = tokio::spawn(async move {
+        c2.call_method(Some("org.bluez"), "/org/bluez/hci0/dev_00_11_22_33_44_55", Some("org.bluez.Device1"),
+            "Connect", &()).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().iter().any(|c| c.starts_with("pair 0")), "{:?}", mock.calls());
+    assert!(!mock.calls().iter().any(|c| c.starts_with("connect ")), "connected before the bond: {:?}", mock.calls());
+
+    let mut d = ctx.state.lock().await.devices[&(0, addr())].clone();
+    d.paired = true;
+    d.bonded = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d.clone() }).await.unwrap();
+    tree::handle_event(&ctx, Event::BondFinished { hci: 0, address: addr(), status: 0 }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mock.calls().iter().any(|c| c.starts_with("connect 0")), "{:?}", mock.calls());
+
+    d.connected = true;
+    tree::handle_event(&ctx, Event::DeviceChanged { hci: 0, device: d }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
 }
