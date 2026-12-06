@@ -1,102 +1,102 @@
 # floss
 
-Replace BlueZ on the Linux desktop with **Floss**, the Bluetooth stack of
-Android and ChromeOS. Everything is built with Nix. A shim written in Rust
-provides the BlueZ D-Bus API (`org.bluez`), so GNOME, KDE, blueman,
-`bluetoothctl` and UPower keep working unchanged, and a small PipeWire client
-turns headsets into ordinary audio devices.
+**Android's Bluetooth stack on the Linux desktop.**
 
-> **Status: experimental.** This replaces your system's Bluetooth stack.
-> It runs daily on one laptop, but expect rough edges, and keep a way back
-> to BlueZ (see [Trying it on other distributions](#trying-it-on-other-distributions)).
+This project replaces BlueZ with **Floss**, the Bluetooth stack of Android
+and ChromeOS, on an ordinary Linux desktop.
+Your desktop does not notice: a Rust shim speaks BlueZ' D-Bus API, a small
+session daemon turns headsets into PipeWire devices and sends files to and
+from your phone, and Nix builds all of it, Floss included, from source.
 
-The detailed state ([STATUS.md](STATUS.md)), the plan ([PLAN.md](PLAN.md))
-and the log of all findings ([docs/journal.md](docs/journal.md)) are in
-German; the reference notes on Floss in [docs/](docs/) are in English.
+```
+blueman, bluetoothctl, UPower ──► org.bluez        ──► floss-bluez-shim ──┐
+PipeWire (headsets, mics)     ──► floss-pipewire                        ├──► Floss ──► your controller
+blueman "Send/receive files"  ──► org.bluez.obex   ──► floss-pipewire ────┘   (btmanagerd, btadapterd)
+```
+
+> **Status: experimental.** This swaps out your system's Bluetooth stack.
+> It runs daily on one laptop and can be tried on any distribution without
+> installing anything, and taken away again with one command
+> ([Try it](#try-it-on-any-distribution)). Expect rough edges.
+
+## What you get
+
+- 🎧 **Headsets as normal PipeWire devices.** One output per headset in AAC
+  (else SBC), the headset's own volume (AVRCP absolute volume), and a steady,
+  reported latency so video stays in sync. Recording from the headset's
+  microphone starts a call (HFP, mSBC or CVSD) by itself.
+- ⌨️ **Keyboards, mice, phones:** discovery, pairing with your desktop's
+  agent (passkey, confirmation), connecting, trusting, removing.
+- 📁 **File transfer with phones**, both ways, from blueman: it talks to us as
+  if we were obexd.
+- 🔋 **Battery levels** of headsets in your panel (UPower).
+- 🔁 **Your pairings come along.** The first start imports BlueZ' pairings,
+  so devices do not need to be paired again.
+- ❄️ **Reproducible:** Floss, its C++ and Rust dependencies, the shim and the
+  bridge are pinned and built by one flake. A NixOS module wires up units,
+  D-Bus policies and the user service.
+
+Tested with blueman and `bluetoothctl` on a MediaTek controller (0e8d:e616):
+Keychron K5 Pro (typing), soundcore P40i (music in AAC, calls with mSBC), and
+a Pixel 9a (pairing, files both ways). GNOME and KDE use the same D-Bus API
+but have not been tried yet.
 
 ## Why Floss?
 
-**For it:**
+- **Battle-tested.** It is the Linux build of the stack in Android phones and
+  the default on ChromeOS. It has met more headsets, car radios, keyboards and
+  watches than any other, and carries an interoperability database of about
+  600 quirks in 74 categories for devices that bend the standard.
+- **All in user space.** Floss opens the controller through the HCI user
+  channel; L2CAP, pairing and the profiles run in the daemon, not in the
+  kernel. A crash takes down `btadapterd`, systemd restarts it, and fixes
+  need no kernel update.
+- **Audio is part of the stack.** A2DP, AVRCP and HFP are built in; Floss
+  encodes the codecs itself and hands out plain PCM, so the PipeWire side
+  needs neither codecs nor profile logic.
+- **Rust where it matters.** Floss' daemons and D-Bus services are Rust, and
+  so is everything in this repository.
 
-- **The stack Android uses.** Floss is the Linux build of Android's
-  Bluetooth stack and the default on ChromeOS. Few stacks have been tested
-  against as many headsets, car radios, keyboards and watches. For devices
-  that bend the standard it carries an interoperability database with about
-  600 quirks in 74 categories (`system/conf/interop_database.conf`).
-- **The whole host stack runs in user space.** Floss opens the controller
-  through the HCI user channel; L2CAP, SMP (pairing) and the profiles run in
-  the daemon, not in the kernel. A crash takes down `btadapterd`, and systemd
-  restarts it. Fixes need no kernel update.
-- **Audio is part of the stack.** A2DP, AVRCP and HFP are built in, the voice
-  codecs mSBC and LC3 are encoded on the host, LE Audio is compiled in.
-  Floss hands out raw PCM over a socket, so the PipeWire side needs neither
-  codecs nor profile logic.
-- **Rust in the services.** `btmanagerd`, the D-Bus services of `btadapterd`
-  and the bridge to the C++ core are Rust, and so is everything in this
-  repository.
-- **Ready-made features:** headset battery levels, admin policies (allowed
-  services, incoming pairing), Bluetooth Quality Reports.
+**What you give up, for now:**
 
-**Against it (for now):**
-
-- **One adapter at a time.** Every `btadapterd` wants the same bus name, a
-  problem for machines with an internal chip and a USB dongle.
-- **Codecs:** A2DP does SBC and AAC (AAC through Floss' MMC daemon with
-  FFmpeg, built by this flake). LDAC and aptX are only stubs in Floss;
-  BlueZ with PipeWire does more here.
-- **The shim does not cover all of BlueZ' API yet.** Adapters, devices,
-  pairing with an agent, discovery and battery levels work. GATT,
-  advertising and the profile API are missing, so programs that talk GATT to
+- One adapter at a time (every `btadapterd` wants the same bus name).
+- A2DP codecs are SBC and AAC; LDAC and aptX are only stubs in Floss.
+- The shim covers adapters, devices, pairing, discovery and battery levels,
+  not yet GATT, advertising or BlueZ' profile API. Programs that talk GATT to
   BLE devices themselves do not work yet.
-- **Built for ChromeOS.** Upstart, powerd and ChromeOS feature flags have to
-  be worked around or replaced on the desktop; [docs/journal.md](docs/journal.md)
-  says where.
+- No tethering, no phone audio on the laptop (A2DP sink, hands-free), no
+  phonebook or messages.
+- File transfer is slow so far (about 66 KB/s, over RFCOMM).
 
-## What works
+Known problems are listed in [STATUS.md](STATUS.md).
 
-| Part | State |
-|---|---|
-| Floss in Nix (`nix build .#floss`) | builds completely (C++ and Rust), with AAC |
-| Shim `org.bluez` (`nix build .#floss-bluez-shim`) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1 |
-| PipeWire bridge `floss-pipewire` (`nix build .#floss-pipewire`) | one output per headset (AAC, else SBC) with hardware volume (AVRCP absolute volume) and a steady latency reported to PipeWire for lip sync; one input per headset with HFP for its microphone (call over SCO, mSBC or CVSD); file transfer with phones (OBEX Object Push, both ways) as obexd's `org.bluez.obex`, so blueman can send and receive |
-| NixOS module `services.floss` | units, D-Bus policy, sysprops, one-time import of BlueZ pairings, shim, codec service, bridge as a user service |
-| VM tests on emulated Bluetooth | adapter and LE pairing with `bluetoothctl`; the same scenario against real bluetoothd shows no core differences; a headset with A2DP, AVRCP and HFP: AAC playback, latency control, volume both ways, calls with sound both ways |
-| Real hardware | MediaTek controller 0e8d:e616 (calls need kernel ≥ 6.16): BlueZ pairings imported, Keychron K5 Pro typing over Bluetooth, soundcore P40i playing AAC, its microphone with mSBC, Pixel 9a sending and receiving files |
-
-Known problems are listed in [STATUS.md](STATUS.md) (German).
-
-## Layout
-
-- [`nix/`](nix/): packages (Floss and all its dependencies,
-  [nix/pkgs/floss.nix](nix/pkgs/floss.nix)), the NixOS module
-  ([nix/module.nix](nix/module.nix)), patches to Floss
-  ([nix/patches/](nix/patches/)) and VM tests ([nix/tests/](nix/tests/))
-- [`shim/`](shim/): `org.bluez` on top of Floss' `org.chromium.bluetooth`
-  (Rust, zbus)
-- [`audio/`](audio/): `floss-pipewire`, headsets as PipeWire outputs and
-  their microphones as inputs, and file transfer (Rust, zbus, pipewire-rs)
-- [`scripts/`](scripts/): VM tests, trying Floss on a running system,
-  incremental Floss builds
-- [`docs/`](docs/): Floss' D-Bus API and audio path, read from its source
-- `upstream/`: Floss sources for reading (not checked in, not needed to
-  build)
-
-## Usage
-
-### Building
+## Try it on any distribution
 
 ```bash
-nix build .#floss
+scripts/gate1.sh up
 ```
+
+`up` builds everything, backs up `/var/lib/bluetooth`, stops and masks
+bluetoothd until the next reboot, and runs Floss and the shim straight from
+the Nix store with units under `/run`. `floss-pipewire` starts as a transient
+unit in your session (`journalctl --user -u floss-pipewire`). Run it as your
+user; it calls `sudo` where it needs root.
+
 ```bash
-nix build .#floss-bluez-shim .#floss-pipewire
+scripts/gate1.sh update
 ```
 
-The first build takes long: abseil, protobuf and Floss itself together
-about an hour and a half. For work on Floss, `scripts/dev-build-floss.sh`
-builds incrementally in `./build-floss`.
+brings in new builds and keeps the pairings made under Floss.
 
-### NixOS
+```bash
+scripts/gate1.sh down
+```
+
+restores BlueZ' state; then `sudo systemctl start bluetooth` brings
+bluetoothd back. Pairings made only under Floss are lost by `down`. The
+script's header lists everything it touches.
+
+## NixOS
 
 ```nix
 {
@@ -109,7 +109,7 @@ builds incrementally in `./build-floss`.
         floss.nixosModules.default
         {
           hardware.bluetooth.enable = false;   # Floss replaces BlueZ
-          services.floss.enable = true;        # shim and audio bridge included
+          services.floss.enable = true;        # shim and session daemon included
           users.users.alice.extraGroups = [ "bluetooth-audio" ];
         }
       ];
@@ -118,41 +118,22 @@ builds incrementally in `./build-floss`.
 }
 ```
 
-Users who want Bluetooth audio need to be in the group `bluetooth-audio`.
-`floss-pipewire` then runs as a user service next to PipeWire.
-`services.floss.audio.enable = false` and `services.floss.bluezShim.enable =
-false` turn the bridge and the shim off; `services.floss.sysprops` sets
-Floss' system properties.
+Members of `bluetooth-audio` get `floss-pipewire` as a user service next to
+PipeWire. `services.floss.audio.enable` and `services.floss.bluezShim.enable`
+switch the two parts off, `services.floss.sysprops` sets Floss' system
+properties, and `services.floss.migrateBluezPairings` controls the one-time
+import of BlueZ' pairings (directories of adapters no longer present move to
+`/var/lib/bluetooth-other-adapters`, because Floss would pick one at random).
 
-On first start the module imports the pairings from `/var/lib/bluetooth`
-(`services.floss.migrateBluezPairings`). Directories of adapters that are no
-longer present move to `/var/lib/bluetooth-other-adapters`, because Floss'
-import would otherwise pick one at random.
-
-### Trying it on other distributions
+## Building and testing
 
 ```bash
-scripts/gate1.sh up
-```
-```bash
-scripts/gate1.sh down
-```
-```bash
-scripts/gate1.sh update
+nix build .#floss .#floss-bluez-shim .#floss-pipewire
 ```
 
-`up` backs up `/var/lib/bluetooth`, masks bluetoothd until the next reboot,
-and starts Floss, its codec service and the shim straight from the Nix store
-with units under `/run`; then it starts `floss-pipewire` as a transient unit
-in your session (`journalctl --user -u floss-pipewire`). `down` restores
-everything but leaves bluetoothd stopped (`sudo systemctl start bluetooth`).
-`update` brings in new builds without touching the pairings. Run the script
-as your user; it calls `sudo` where it needs root. Details are in its
-header.
-Pairings made while Floss runs are lost by `down`, which restores the BlueZ
-backup.
-
-### Tests
+The first build takes about an hour and a half (abseil, protobuf, Floss);
+later Floss builds about 20 minutes. `scripts/dev-build-floss.sh` builds
+Floss incrementally in `./build-floss`.
 
 ```bash
 cd shim && cargo test
@@ -170,15 +151,45 @@ scripts/vm-test.sh differential
 scripts/vm-test.sh audio
 ```
 
-The VM tests emulate the controller and the remote devices with Bumble on
-`/dev/vhci`. `differential` runs the same scenario against real bluetoothd
-and against Floss with the shim and compares the D-Bus state after every
-step (report in `differential-report.txt`). `audio` pairs an emulated
-headset over BR/EDR, plays to its PipeWire output and checks that AAC
-arrives, then records from its microphone: that starts a call, the headset
-sends a 1 kHz tone, and what plays meanwhile has to reach it over SCO. The
-script only builds the test driver and runs the VM as your user through
-`/dev/kvm`, so it needs no `nixos-test` in nix.conf's `system-features`.
+The VM tests emulate the controller and the remote devices with
+[Bumble](https://github.com/google/bumble) on `/dev/vhci`:
+
+- `module`: power, address, alias, LE discovery and pairing, disconnect and
+  removal with an unmodified `bluetoothctl`.
+- `differential`: the same scenario against real bluetoothd and against Floss
+  with the shim, comparing the D-Bus state after every step (report in
+  `differential-report.txt`).
+- `audio`: an emulated headset is paired over BR/EDR. A PipeWire stream has
+  to arrive as AAC, volume has to work both ways. Then a recording from its
+  microphone starts a call, and sound has to flow both ways over SCO.
+
+The script builds only the test driver and runs the VM as your user through
+`/dev/kvm`, so `nixos-test` is not needed in nix.conf's `system-features`.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| [`shim/`](shim/) | `floss-bluez-shim`: `org.bluez` on top of Floss' `org.chromium.bluetooth` (Rust, zbus) |
+| [`audio/`](audio/) | `floss-pipewire`: headsets as PipeWire outputs and microphones, file transfer as `org.bluez.obex` (Rust, zbus, pipewire-rs) |
+| [`nix/`](nix/) | Floss and its dependencies ([floss.nix](nix/pkgs/floss.nix)), the NixOS module ([module.nix](nix/module.nix)), patches to Floss ([patches/](nix/patches/)), VM tests ([tests/](nix/tests/)) |
+| [`scripts/`](scripts/) | trying Floss on a running system, VM tests, incremental Floss builds |
+| [`docs/`](docs/) | Floss' D-Bus API and audio path, read from its source |
+
+`upstream/` holds Floss' sources for reading; it is not checked in and not
+needed to build.
+
+[STATUS.md](STATUS.md) has the detailed state, [PLAN.md](PLAN.md) the
+roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
+
+## What's next
+
+- **One daemon for the desktop:** the shim and the session daemon become
+  `floss-desktop`, with a system role (`org.bluez`) and a session role
+  (audio, files).
+- **Faster file transfer** over L2CAP, as Android and obexd do.
+- GATT and advertising in the shim, for BLE apps.
+- Phone audio on the laptop and tethering, if Floss' Linux build allows.
 
 ## License
 
