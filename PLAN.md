@@ -106,7 +106,8 @@ objects. Floss interface names *(verify)*.
 | ProfileManager1 / Profile1 | SocketManager (RFCOMM/L2CAP, returns fd) | medium–high | obexd, serial, PipeWire HFP backend |
 | MediaControl1, MediaPlayer1 | BluetoothMedia | medium | Bridge to MPRIS |
 | Input1 | in the stack over uhid | not needed | |
-| Network1, NetworkServer1 | unclear *(verify)* | open | NetworkManager tethering |
+| Network1 | PAN socket from `floss-pan.patch` | done | PANU to a phone's NAP; interface `bt-pan` instead of `bnep0` |
+| NetworkServer1 | btif PAN NAP role | open | sharing this machine's network; not needed for tethering |
 | Media1, MediaEndpoint1, MediaTransport1 | BluetoothMedia | cannot be shimmed | see audio |
 
 ### Cross-cutting
@@ -163,7 +164,12 @@ a PipeWire client in Rust ([user/](user/)).
 - [ ] KDE Plasma / bluez-qt (heavy on ObjectManager).
 - [ ] blueman, bluetui, bluetuith, Overskride.
 - [ ] UPower (Battery1).
-- [ ] NetworkManager: PAN/DUN – dropped as long as Floss does not offer it.
+- [x] NetworkManager: PAN (internet over the phone) through Network1 and
+      `floss-pan.patch` (Dec 6, VM test `pan`; see journal). DUN (dial-up
+      over RFCOMM) not done.
+- [ ] PAN with a real phone (Pixel 9a): `floss-pan.patch` into
+      `nix/pkgs/floss.nix`, `try-floss.sh update`, tethering on the phone,
+      `nmcli` / GNOME Settings.
 - [x] OBEX file transfer (OPP) with the phone, in both directions, from
       blueman (Dec 6, in `floss-desktop-user`; see journal).
 - [x] Faster OPP: GOEP 2.0 over L2CAP with SRM and our own SDP record
@@ -173,8 +179,8 @@ a PipeWire client in Rust ([user/](user/)).
 - [ ] VM test for OPP (emulated phone sends and receives).
 - [ ] blueman-applet does not re-register its agent after a restart of the
       shim; pairing requests then go to another agent or nowhere (Dec 6).
-- [ ] blueman: `org.bluez.Network1` is missing, the device menu throws an
-      exception for phones with NAP.
+- [ ] blueman: `org.bluez.Network1` was missing, the device menu threw an
+      exception for phones with NAP. Network1 exists now; check blueman again.
 - [x] GATT client and server, LE advertising in the shim (Dec 6; VM test `gatt`).
 - [ ] AcquireWrite/AcquireNotify (fd passing).
 - [ ] fwupd / DFU over GATT.
@@ -182,8 +188,10 @@ a PipeWire client in Rust ([user/](user/)).
 - [ ] Deliberately leave out Mesh (bluetooth-meshd).
 
 ## 5. Open questions
-- [ ] PAN/tethering in Floss on Linux? (Wish: internet over the Pixel,
+- [x] PAN/tethering in Floss on Linux? (Wish: internet over the Pixel,
       `Network1` in the shim, NetworkManager)
+      → Floss compiles PAN/BNEP and a TAP data path on Linux but never enables
+      them; `floss-pan.patch` does, the shim serves Network1.
 - [x] Phone audio on the laptop: A2DP sink and HFP as a hands-free unit,
       with the phone's battery level (patches `floss-a2dp-sink`,
       `floss-hf-client`; VM test `phone`, Dec 6). Open: real phone.

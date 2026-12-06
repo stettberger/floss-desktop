@@ -43,6 +43,13 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        # Internet over a phone: Network1.Connect("nap") -> Floss PANU ->
+        # emulated NAP; NetworkManager gets an address over DHCP.
+        pan = import ./nix/tests/pan.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+          inherit (self.packages.${system}) floss;
+        };
       };
     };
 }

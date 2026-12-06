@@ -10,7 +10,7 @@ findings: [docs/journal.md](docs/journal.md).
 | Sources | Floss pinned to `android-17.0.0_r2`, helper repos pinned to the revisions from `build.py` and the dpkg scripts ([nix/sources.nix](nix/sources.nix)) | `nix build` |
 | **Floss** (btmanagerd, btadapterd, btclient, MMC codec service) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
 | NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-desktop-user` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
-| Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1; GATT client (GattService1/Characteristic1/Descriptor1 of remote devices: read, write, notify), GattManager1 (GATT server for local apps), LEAdvertisingManager1 | 34 unit tests, VM tests `module`, `differential`, `gatt`, comparison with bluetoothd, hardware |
+| Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1; GATT client (GattService1/Characteristic1/Descriptor1 of remote devices: read, write, notify), GattManager1 (GATT server for local apps), LEAdvertisingManager1; Network1 (internet over a phone, PAN user) with `floss-pan.patch` | 36 unit tests, VM tests `module`, `differential`, `gatt`, `pan`, comparison with bluetoothd, hardware (not PAN yet) |
 | `floss-desktop-user` ([user/](user/)) | one PipeWire output per headset (AAC, else SBC) with fixed, reported latency and hardware volume; one microphone input per headset with HFP (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM) as `org.bluez.obex`; from a phone: music as a playback stream, calls (caller to the default output, default microphone to the phone), battery level to Floss' BatteryProviderManager, incoming-call notification, `org.floss_desktop_user.Phone1` (Answer, HangUp, Dial, SendDtmf, SetAudio, Status) on the session bus | 33 unit tests, VM tests `audio`, `phone`, hardware (headsets) |
 | try-floss ([scripts/try-floss.sh](scripts/try-floss.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
 
@@ -22,7 +22,7 @@ directions).
 ## Tests
 
 - **Unit tests:** `cargo test` in `system/` and `user/`.
-- **VM tests** (`scripts/vm-test.sh [module|differential|audio|phone|gatt]`, log in
+- **VM tests** (`scripts/vm-test.sh [module|differential|audio|phone|gatt|pan]`, log in
   `vm-test-*.log`): Bumble emulates controller and remote devices on
   `/dev/vhci`.
   - `module`: power, address, alias, LE discovery, LE pairing, disconnect,
@@ -48,6 +48,13 @@ directions).
     BlueZ-style GATT server application (`GattManager1`,
     `LEAdvertisingManager1`) are seen, read, written and subscribed by a
     second Bumble device.
+  - `pan`: emulated phone with a BNEP network access point (own NAP in
+    [nix/tests/bumble-nap.py](nix/tests/bumble-nap.py), Bumble has no
+    BNEP); `Network1.Connect("nap")` returns `bt-pan`, ping both ways,
+    Disconnect, then NetworkManager (`bluetooth.type panu`) gets an address
+    over DHCP. Uses Floss with `floss-pan.patch` through
+    [nix/tests/floss-pan.nix](nix/tests/floss-pan.nix) until the patch is in
+    `nix/pkgs/floss.nix`.
 - `nix build .#checks…` does not work here (`nixos-test` is missing from
   the `system-features` in nix.conf); the script only builds the test
   driver and starts the VM through `/dev/kvm`.
@@ -75,6 +82,12 @@ directions).
   `bluetooth`, which does not exist here.
 
 ## Open
+
+- **PAN (tethering):** `nix/patches/floss-pan.patch` is not yet in
+  `nix/pkgs/floss.nix`' patch list (only the VM test applies it), so normal
+  builds and `try-floss.sh` have no PAN yet. Not tried with a real phone.
+  The interface is `bt-pan` (Floss' fixed name), not `bnep0`; one PAN
+  connection at a time. DUN and NetworkServer1 (NAP role) are not done.
 
 - **File transfer:** about 100 KB/s with the Pixel 9a in both directions
   (L2CAP with SRM; was 66 KB/s over RFCOMM). The rest is the radio: the

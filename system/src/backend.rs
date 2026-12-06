@@ -164,6 +164,17 @@ pub struct Advertisement {
     pub secondary_phy: u8,
 }
 
+/// A PAN connection to a device's network access point (Network1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanState {
+    Connecting,
+    /// Up; frames run over this network interface.
+    Connected(String),
+    Disconnecting,
+    /// Gone or failed; `status` is a Floss BtStatus (0 = closed normally).
+    Disconnected { status: u32 },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     AdapterAdded(AdapterInfo),
@@ -197,6 +208,8 @@ pub enum Event {
 
     /// An advertising set ended by itself (timeout) or failed later.
     AdvertisingStopped { hci: i32, id: i32 },
+    /// PAN state of a device (Floss runs one adapter, so no hci).
+    Pan { address: Address, state: PanState },
 }
 
 pub enum PairingReply {
@@ -265,4 +278,8 @@ pub trait Backend: Send + Sync + 'static {
     /// Starts an advertising set; returns its id.
     fn start_advertising(&self, hci: i32, adv: Advertisement) -> BoxFut<'_, i32>;
     fn stop_advertising(&self, hci: i32, id: i32) -> BoxFut<'_, ()>;
+    /// PAN as the user of the device's network access point; the result
+    /// comes as [`Event::Pan`].
+    fn pan_connect(&self, addr: Address) -> BoxFut<'_, ()>;
+    fn pan_disconnect(&self, addr: Address) -> BoxFut<'_, ()>;
 }
