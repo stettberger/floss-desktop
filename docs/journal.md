@@ -4,6 +4,11 @@ Findings and decisions in the order they came up, with dates. Entries are
 not rewritten afterwards; what turned out differently later is further
 down. [STATUS.md](../STATUS.md) summarizes the current state.
 
+Names changed on 2026-12-06; older entries use the old ones:
+`floss-bluez-shim` (`shim/`) is now `floss-desktop-system` (`system/`),
+`floss-pipewire` (`audio/`) is `floss-desktop-user` (`user/`), and
+`scripts/gate1.sh` is `scripts/try-floss.sh`.
+
 ## Findings from the Floss source (2026-12-04)
 
 - **Only one adapter at a time.** Every btadapterd wants the bus name `org.chromium.bluetooth`; a second controller never starts. Irrelevant for desktops with one adapter, not for machines with a USB dongle plus an internal chip.

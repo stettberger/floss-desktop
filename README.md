@@ -4,14 +4,15 @@
 
 This project replaces BlueZ with **Floss**, the Bluetooth stack of Android
 and ChromeOS, on an ordinary Linux desktop.
-Your desktop does not notice: a Rust shim speaks BlueZ' D-Bus API, a small
-session daemon turns headsets into PipeWire devices and sends files to and
-from your phone, and Nix builds all of it, Floss included, from source.
+Your desktop does not notice: `floss-desktop-system`, a Rust shim, speaks
+BlueZ' D-Bus API; `floss-desktop-user`, a small daemon in your session, turns
+headsets into PipeWire devices and sends files to and from your phone. Nix
+builds all of it, Floss included, from source.
 
 ```
-blueman, bluetoothctl, UPower ──► org.bluez        ──► floss-desktop-system ──┐
-PipeWire (headsets, mics)     ──► floss-desktop-user                        ├──► Floss ──► your controller
-blueman "Send/receive files"  ──► org.bluez.obex   ──► floss-desktop-user ────┘   (btmanagerd, btadapterd)
+blueman, bluetoothctl, UPower ──► org.bluez      ──► floss-desktop-system ──┐
+PipeWire (headsets, mics)     ─────────────────────► floss-desktop-user ────┼──► Floss ──► your controller
+blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-user ────┘   (btmanagerd, btadapterd)
 ```
 
 > **Status: experimental.** This swaps out your system's Bluetooth stack.
@@ -34,8 +35,8 @@ blueman "Send/receive files"  ──► org.bluez.obex   ──► floss-desktop
 - 🔋 **Battery levels** of headsets in your panel (UPower).
 - 🔁 **Your pairings come along.** The first start imports BlueZ' pairings,
   so devices do not need to be paired again.
-- ❄️ **Reproducible:** Floss, its C++ and Rust dependencies, the shim and the
-  bridge are pinned and built by one flake. A NixOS module wires up units,
+- ❄️ **Reproducible:** Floss, its C++ and Rust dependencies and both
+  floss-desktop parts are pinned and built by one flake. A NixOS module wires up units,
   D-Bus policies and the user service.
 
 Tested with blueman and `bluetoothctl` on a MediaTek controller (0e8d:e616):
@@ -78,9 +79,10 @@ scripts/try-floss.sh up
 ```
 
 `up` builds everything, backs up `/var/lib/bluetooth`, stops and masks
-bluetoothd until the next reboot, and runs Floss and floss-desktop-system straight from
-the Nix store with units under `/run`. `floss-desktop-user` starts as a transient
-unit in your session (`journalctl --user -u floss-desktop-user`). Run it as your
+bluetoothd until the next reboot, and runs Floss and `floss-desktop-system`
+straight from the Nix store with units under `/run`. `floss-desktop-user`
+starts as a transient unit in your session
+(`journalctl --user -u floss-desktop-user`). Run it as your
 user; it calls `sudo` where it needs root.
 
 ```bash
@@ -110,7 +112,7 @@ script's header lists everything it touches.
         floss.nixosModules.default
         {
           hardware.bluetooth.enable = false;   # Floss replaces BlueZ
-          services.floss.enable = true;        # shim and session daemon included
+          services.floss.enable = true;        # floss-desktop-system and -user included
           users.users.alice.extraGroups = [ "bluetooth-audio" ];
         }
       ];
@@ -185,9 +187,9 @@ roadmap, and [docs/journal.md](docs/journal.md) the log of all findings.
 
 ## What's next
 
-- **One daemon for the desktop:** the shim and the session daemon become
-  `floss-desktop`, with a system role (`org.bluez`) and a session role
-  (audio, files).
+- **One program for the desktop:** `floss-desktop-system` and
+  `floss-desktop-user` become one `floss-desktop`, with a system role
+  (`org.bluez`) and a session role (audio, files).
 - A VM test for file transfer, with an emulated phone.
 - GATT and advertising in the shim, for BLE apps.
 - Phone audio on the laptop and tethering, if Floss' Linux build allows.
