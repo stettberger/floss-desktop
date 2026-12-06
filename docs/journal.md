@@ -246,3 +246,8 @@ The two parts are now named after what they are: floss-bluez-shim became **floss
 - **One link per side:** `AllowedToConnect` of each side counted the other side's peers against one shared limit of 1 (Android's coexist mode allows one A2DP device in total). With the crash gone, the headset was then refused while the phone held the sink. The patch counts only each side's own peers, so a phone can play to the desktop while the desktop plays to a headset.
 - **VM test:** the `phone` test pairs an emulated headset while the phone streams, and the headset opens AVRCP before A2DP. Without the patch btadapterd segfaults in `StateIdle::ProcessEvent`, as on the laptop; with it the headset becomes a PipeWire output, and the phone's A2DP link stays up.
 - **Bumble:** its controller refuses a BR/EDR Create Connection with CONTROLLER_BUSY while an LE connection is pending. Floss keeps an LE background connection to every bonded phone (its battery GATT client), so `bumble-vhci.py` hides the pending LE connection from the classic page, as real controllers allow.
+
+## blueman's agent after a shim restart (2026-12-06)
+
+- blueman-applet watches the `org.bluez` name. When it vanishes, the applet drops its agent without unregistering its D-Bus object ("At this point bluez already called Release on the agent"); the object goes away only in its `Release` handler. When the name returns, exporting a new agent at the same path fails, so the applet had no agent until it was restarted.
+- bluetoothd calls `Agent1.Release` on every agent when it exits. The shim now does the same on SIGTERM and SIGINT (no reply expected). A crash still skips it; then only restarting blueman-applet helps.

@@ -1300,6 +1300,28 @@ async fn update_pan(ctx: &Ctx, addr: Address, state: PanState) -> zbus::Result<(
     Ok(())
 }
 
+/// The shim stops: tell every agent through Release, as bluetoothd does on
+/// exit. blueman-applet frees its agent object only on Release, and without
+/// it cannot export the object again when org.bluez comes back.
+pub async fn release_agents(ctx: &Ctx) {
+    let agents = std::mem::take(&mut ctx.state.lock().await.agents);
+    for a in agents {
+        let msg = zbus::message::Message::method_call(a.path.as_str(), "Release")
+            .and_then(|b| b.destination(UniqueName::from(&a.owner)))
+            .and_then(|b| b.interface("org.bluez.Agent1"))
+            .map(|b| b.with_flags(zbus::message::Flags::NoReplyExpected))
+            .and_then(|b| b?.build(&()));
+        match msg {
+            Ok(m) => {
+                if let Err(e) = ctx.conn.send(&m).await {
+                    debug!("Release to {}{}: {e}", a.owner, a.path);
+                }
+            }
+            Err(e) => debug!("Release to {}{}: {e}", a.owner, a.path),
+        }
+    }
+}
+
 /// Forwards a pairing request to the default (or most recently registered)
 /// BlueZ agent and translates its answer.
 async fn ask_agent(ctx: &Ctx, hci: i32, addr: Address, req: &PairingRequest) -> PairingReply {

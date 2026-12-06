@@ -64,6 +64,7 @@ async fn main() -> anyhow_lite::Result {
         std::process::exit(1);
     });
 
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
@@ -73,9 +74,11 @@ async fn main() -> anyhow_lite::Result {
                 None => break,
             },
             _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
         }
     }
     runner.abort();
+    tree::release_agents(&ctx).await;
     Ok(())
 }
 

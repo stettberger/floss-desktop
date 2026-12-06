@@ -336,9 +336,35 @@ impl TestAgent {
     fn request_authorization(&self, _device: ObjectPath<'_>) {
         *AUTHORIZED.lock().unwrap() += 1;
     }
+    fn release(&self) {
+        *RELEASED.lock().unwrap() += 1;
+    }
 }
 
 static AUTHORIZED: StdMutex<u32> = StdMutex::new(0);
+static RELEASED: StdMutex<u32> = StdMutex::new(0);
+
+/// On exit the shim calls Release on every agent, as bluetoothd does;
+/// blueman-applet needs it to register again when org.bluez returns.
+#[tokio::test]
+async fn agents_are_released_on_exit() {
+    let bus = private_bus();
+    let (ctx, _mock, client) = setup(&bus).await;
+    client.object_server().at("/test/agent", TestAgent).await.unwrap();
+    client.call_method(Some("org.bluez"), "/org/bluez", Some("org.bluez.AgentManager1"), "RegisterAgent",
+        &(ObjectPath::try_from("/test/agent").unwrap(), "KeyboardDisplay")).await.unwrap();
+    tree::release_agents(&ctx).await;
+    let mut released = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if *RELEASED.lock().unwrap() > 0 {
+            released = true;
+            break;
+        }
+    }
+    assert!(released, "Release not called");
+    assert!(ctx.state.lock().await.agents.is_empty());
+}
 
 #[tokio::test]
 async fn pairing_goes_through_agent() {

@@ -176,8 +176,8 @@ a PipeWire client in Rust ([user/](user/)).
 - [ ] OPP throughput test without the keyboard connected / with Wi-Fi off,
       to confirm the radio is the limit.
 - [ ] VM test for OPP (emulated phone sends and receives).
-- [ ] blueman-applet does not re-register its agent after a restart of the
-      shim; pairing requests then go to another agent or nowhere (Dec 6).
+- [x] blueman-applet does not re-register its agent after a restart of the
+      shim: fixed, the shim calls Agent1.Release on exit (Dec 6).
 - [ ] blueman: `org.bluez.Network1` was missing, the device menu threw an
       exception for phones with NAP. Network1 exists now; check blueman again.
 - [x] GATT client and server, LE advertising in the shim (Dec 6; VM test `gatt`).
