@@ -8,8 +8,8 @@ findings: [docs/journal.md](docs/journal.md).
 | Component | Status | Verified by |
 |---|---|---|
 | Sources | Floss pinned to `android-17.0.0_r2`, helper repos pinned to the revisions from `build.py` and the dpkg scripts ([nix/sources.nix](nix/sources.nix)) | `nix build` |
-| **Floss** (btmanagerd, btadapterd, btclient, MMC codec service) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
-| NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, MMC, `floss-desktop-user` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
+| **Floss** (btmanagerd, btadapterd, btclient; codecs in a btadapterd child process `mmc_worker`) | builds in Nix: `nix build .#floss`, with AAC (FFmpeg); about 20 minutes, an hour more the first time for abseil/protobuf | VM tests, hardware |
+| NixOS module `services.floss` | Units, D-Bus policy, sysprops, quirk database, one-time import of the BlueZ pairings, shim, `floss-desktop-user` as a user service ([nix/module.nix](nix/module.nix)) | VM tests |
 | Shim `org.bluez` ([system/](system/)) | ObjectManager, Adapter1, Device1, AgentManager1/Agent1, Battery1; GATT client (GattService1/Characteristic1/Descriptor1 of remote devices: read, write, notify), GattManager1 (GATT server for local apps), AcquireWrite/AcquireNotify, LEAdvertisingManager1; ProfileManager1 (RFCOMM profiles); Network1 (internet over a phone, PAN user) with `floss-pan.patch`; Telephony1 and Call1 (calls of a phone over hands-free) on Floss' HF client socket | 48 unit tests, VM tests `module`, `differential`, `gatt`, `pan`, comparison with bluetoothd, hardware (PAN with a Pixel 9a) |
 | `floss-desktop-user` ([user/](user/)) | one PipeWire device per headset with profiles (A2DP AAC/SBC, HFP, Off), an output (AAC, else SBC) with fixed, reported latency and hardware volume, and with HFP a microphone input (call over SCO, mSBC/CVSD); file transfer (OBEX OPP, both directions, RFCOMM and L2CAP with SRM), the phone's contacts (PBAP) and messages (MAP, new ones as notifications) as `org.bluez.obex`; from a phone: music as a playback stream, calls (caller to the default output, default microphone to the phone), battery level to Floss' BatteryProviderManager, incoming-call notification with the caller's name, `org.floss_desktop_user.Phone1` (Answer, HangUp, Dial, SendDtmf, SetAudio, Status) on the session bus | 49 unit tests, VM tests `audio`, `phone`, hardware (headsets) |
 | try-floss ([scripts/try-floss.sh](scripts/try-floss.sh)) | Floss instead of BlueZ on a normal system, without installation; `up`, `update`, `down`, `status` | MediaTek 0e8d:e616 |
@@ -80,8 +80,6 @@ directions).
   runs the snapshot right after power on showed Floss' own name `Floss`
   instead of the stored alias; the shim sets the alias again after Floss
   enables, and the snapshot can come before that.
-- Harmless: dbus warns when loading the MMC policy about the user
-  `bluetooth`, which does not exist here.
 
 ## Open
 

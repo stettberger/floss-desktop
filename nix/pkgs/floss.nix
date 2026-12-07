@@ -74,6 +74,11 @@ clangStdenv.mkDerivation {
     # its priority was Highest already: SBC starts there, so without this
     # it could never be chosen again after AAC (headset profiles).
     ../patches/floss-a2dp-codec-choice.patch
+    # Codecs (AAC with FFmpeg, LC3 for HFP) in a child process of
+    # btadapterd (mmc_worker) instead of the MMC daemon over D-Bus: no
+    # service of its own, and a codec that hangs is killed after 100 ms
+    # (logged with a count) instead of holding up btadapterd.
+    ../patches/floss-mmc-worker.patch
   ];
 
   postPatch = ''
@@ -133,12 +138,9 @@ clangStdenv.mkDerivation {
     install -Dm755 $output/release/btadapterd $out/libexec/bluetooth/btadapterd
     install -Dm755 $output/release/btmanagerd $out/libexec/bluetooth/btmanagerd
     install -Dm755 $output/release/btclient   $out/bin/btclient
-    # MMC: codecs out of process (AAC with FFmpeg, LC3 for HFP). btadapterd
-    # asks it over the system bus (org.chromium.mmc.CodecManager). Its unit
-    # comes from the NixOS module (and gate1.sh).
-    install -Dm755 $output/out/Default/mmc_service $out/libexec/bluetooth/mmc_service
-    install -Dm644 floss/mmc/dbus_permissions/org.chromium.mmc.CodecManager.conf \
-      $out/share/dbus-1/system.d/org.chromium.mmc.CodecManager.conf
+    # Codecs out of process (AAC with FFmpeg, LC3 for HFP): btadapterd
+    # starts it from beside its own binary (floss-mmc-worker.patch).
+    install -Dm755 $output/out/Default/mmc_worker $out/libexec/bluetooth/mmc_worker
 
     # D-Bus policy and systemd units from floss/build/dpkg/floss/package.
     # btmanagerd starts adapters via `systemctl start btadapterd@<v>_<r>`, so

@@ -1,0 +1,720 @@
+diff -ruN a/floss/mmc/BUILD.gn b/floss/mmc/BUILD.gn
+--- a/floss/mmc/BUILD.gn	2026-12-07 19:03:27.036681099 +0100
++++ b/floss/mmc/BUILD.gn	2026-12-07 19:05:24.471976646 +0100
+@@ -23,7 +23,7 @@
+     ":install_minijail_config",
+     ":install_system_service",
+     ":install_tmpfiles_config",
+-    ":mmc_service",
++    ":mmc_worker",
+     "codec_client:libcodec_client",
+     "proto:mmc_config_proto",
+   ]
+@@ -97,6 +97,25 @@
+   }
+ }
+ 
++# One codec in a process of its own, started by CodecClient (no daemon).
++executable("mmc_worker") {
++  configs += [
++    ":target_defaults",
++    "//bt/system/log:log_defaults",
++  ]
++  deps = [
++    "codec_server:libcodec_server_hfp_lc3",
++    "proto:mmc_config_proto",
++    "//bt/system/common",
++    "//bt/system/log:libbluetooth_log",
++  ]
++  if (defined(use.bt_nonstandard_codecs) && use.bt_nonstandard_codecs) {
++    deps += [ "codec_server:libcodec_server_a2dp_aac" ]
++  }
++  libs = [ "fmt" ]
++  sources = [ "worker/main.cc" ]
++}
++
+ executable("mmc_service") {
+   configs += [
+     ":target_defaults",
+diff -ruN a/floss/mmc/codec_client/codec_client.cc b/floss/mmc/codec_client/codec_client.cc
+--- a/floss/mmc/codec_client/codec_client.cc	2026-12-07 19:03:27.024680564 +0100
++++ b/floss/mmc/codec_client/codec_client.cc	2026-12-07 19:05:06.748573322 +0100
+@@ -18,22 +18,28 @@
+ 
+ #include <base/timer/elapsed_timer.h>
+ #include <bluetooth/log.h>
+-#include <dbus/bus.h>
+-#include <dbus/message.h>
+-#include <dbus/object_proxy.h>
++#include <fcntl.h>
++#include <limits.h>
+ #include <poll.h>
++#include <signal.h>
++#include <spawn.h>
+ #include <sys/socket.h>
+-#include <sys/un.h>
++#include <sys/wait.h>
++#include <time.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <atomic>
+ #include <cerrno>
+ #include <cstring>
++#include <string>
+ #include <utility>
+ 
+-#include "mmc/daemon/constants.h"
+ #include "mmc/metrics/mmc_rtt_logger.h"
+ #include "mmc/proto/mmc_config.pb.h"
+-#include "mmc/proto/mmc_service.pb.h"
++#include "mmc/worker/protocol.h"
++
++extern char** environ;
+ 
+ namespace mmc {
+ namespace {
+@@ -46,6 +52,18 @@
+ const int kHfpLc3DecoderId = 2;
+ const int kA2dpAacEncoderId = 5;
+ 
++// A frame takes well under a millisecond; an AAC frame lasts 21 ms.
++constexpr int kTranscodeTimeoutMs = 100;
++// Starting a worker and setting up its codec.
++constexpr int kInitTimeoutMs = 2000;
++// A worker that ended on its own gets this long before it is killed.
++constexpr int kExitGraceMs = 200;
++// After a failure, a new worker is started no sooner than this.
++constexpr int64_t kRespawnIntervalMs = 1000;
++
++// Failed workers since this process started, of all codecs.
++std::atomic<int> g_failures{0};
++
+ // Maps |ConfigParam| proto field to int, because proto-lite does not support
+ // reflection.
+ int CodecId(const ConfigParam& config) {
+@@ -60,134 +78,209 @@
+     return kUnsupportedType;
+   }
+ }
+-}  // namespace
+ 
+-CodecClient::CodecClient() {
+-  skt_fd_ = -1;
+-  codec_manager_ = nullptr;
+-  record_logger_ = nullptr;
+-
+-  // Set up DBus connection.
+-  dbus::Bus::Options options;
+-  options.bus_type = dbus::Bus::SYSTEM;
+-  bus_ = new dbus::Bus(std::move(options));
+-
+-  if (!bus_->Connect()) {
+-    log::error("Failed to connect system bus");
+-    return;
++const char* CodecName(const ConfigParam& config) {
++  switch (CodecId(config)) {
++    case kHfpLc3EncoderId:
++      return "LC3 encoder";
++    case kHfpLc3DecoderId:
++      return "LC3 decoder";
++    case kA2dpAacEncoderId:
++      return "AAC encoder";
++    default:
++      return "codec";
+   }
++}
+ 
+-  // Get proxy to send DBus method call.
+-  codec_manager_ =
+-          bus_->GetObjectProxy(mmc::kMmcServiceName, dbus::ObjectPath(mmc::kMmcServicePath));
+-  if (!codec_manager_) {
+-    log::error("Failed to get object proxy");
+-    return;
++int64_t NowMs() {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
++}
++
++// mmc_worker lies beside the binary of this process.
++std::string WorkerPath() {
++  char exe[PATH_MAX];
++  ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
++  if (n <= 0) {
++    return std::string("/usr/libexec/bluetooth/") + kWorkerName;
+   }
++  std::string path(exe, n);
++  return path.substr(0, path.rfind('/') + 1) + kWorkerName;
+ }
+ 
+-CodecClient::~CodecClient() {
+-  cleanup();
+-  if (bus_) {
+-    bus_->ShutdownAndBlock();
++// Waits up to |timeout_ms| for |fd| to be readable. Returns 1 if it is, 0 on
++// timeout, a negative errno if the socket failed or was closed by the peer.
++int WaitReadable(int fd, int timeout_ms) {
++  struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
++  int64_t deadline = NowMs() + timeout_ms;
++  while (true) {
++    int rc = poll(&pfd, 1, std::max<int64_t>(0, deadline - NowMs()));
++    if (rc < 0 && errno == EINTR) {
++      continue;
++    }
++    if (rc < 0) {
++      return -errno;
++    }
++    if (rc == 0) {
++      return 0;
++    }
++    if (pfd.revents & POLLIN) {
++      return 1;
++    }
++    return -EPIPE;
+   }
+ }
+ 
++}  // namespace
++
++CodecClient::CodecClient()
++    : skt_fd_(-1),
++      pid_(-1),
++      has_config_(false),
++      frame_size_(0),
++      session_failures_(0),
++      last_spawn_ms_(0),
++      record_logger_(nullptr) {}
++
++CodecClient::~CodecClient() { cleanup(); }
++
+ int CodecClient::init(const ConfigParam config) {
+   cleanup();
+ 
+   // Set up record logger.
+   record_logger_ = std::make_unique<MmcRttLogger>(CodecId(config));
+ 
+-  dbus::MethodCall method_call(mmc::kMmcServiceInterface, mmc::kCodecInitMethod);
+-  dbus::MessageWriter writer(&method_call);
+-
+-  mmc::CodecInitRequest request;
+-  *request.mutable_config() = config;
+-  if (!writer.AppendProtoAsArrayOfBytes(request)) {
+-    log::error("Failed to encode CodecInitRequest protobuf");
+-    return -EINVAL;
++  config_ = config;
++  has_config_ = true;
++  int rc = spawn();
++  if (rc < 0) {
++    log::error("Cannot set up the {}: {}", CodecName(config_), strerror(-rc));
++    has_config_ = false;
++    return rc;
+   }
++  frame_size_ = rc;
++  return rc;
++}
+ 
+-  std::unique_ptr<dbus::Response> dbus_response =
+-          codec_manager_
+-                  ->CallMethodAndBlock(&method_call, dbus::ObjectProxy::TIMEOUT_USE_DEFAULT)
+-// TODO(b/297976471): remove the build flag once libchrome uprev is done.
+-#if BASE_VER >= 1170299
+-                  .value_or(nullptr)
+-#endif
+-          ;
+-
+-  if (!dbus_response) {
+-    log::error("CodecInit failed");
+-    return -ECOMM;
+-  }
+-
+-  dbus::MessageReader reader(dbus_response.get());
+-  mmc::CodecInitResponse response;
+-  if (!reader.PopArrayOfBytesAsProto(&response)) {
+-    log::error("Failed to parse response protobuf");
++int CodecClient::spawn() {
++  last_spawn_ms_ = NowMs();
++
++  int sv[2];
++  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
++    return -errno;
++  }
++  // dup2 onto the same number would leave close-on-exec set.
++  if (sv[1] == kWorkerFd) {
++    int fd = fcntl(sv[1], F_DUPFD_CLOEXEC, kWorkerFd + 1);
++    close(sv[1]);
++    if (fd < 0) {
++      int err = errno;
++      close(sv[0]);
++      return -err;
++    }
++    sv[1] = fd;
++  }
++
++  std::string path = WorkerPath();
++  posix_spawn_file_actions_t actions;
++  posix_spawn_file_actions_init(&actions);
++  posix_spawn_file_actions_adddup2(&actions, sv[1], kWorkerFd);
++  // Not the signal mask of whichever stack thread starts it.
++  posix_spawnattr_t attr;
++  posix_spawnattr_init(&attr);
++  sigset_t none;
++  sigemptyset(&none);
++  posix_spawnattr_setsigmask(&attr, &none);
++  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
++  char* argv[] = {const_cast<char*>(path.c_str()), nullptr};
++  pid_t pid;
++  int rc = posix_spawn(&pid, path.c_str(), &actions, &attr, argv, environ);
++  posix_spawnattr_destroy(&attr);
++  posix_spawn_file_actions_destroy(&actions);
++  close(sv[1]);
++  if (rc != 0) {
++    close(sv[0]);
++    log::error("Cannot start {}: {}", path, strerror(rc));
++    return -rc;
++  }
++  skt_fd_ = sv[0];
++  pid_ = pid;
++
++  std::string msg;
++  if (!config_.SerializeToString(&msg)) {
++    reap(true);
+     return -EINVAL;
+   }
+-
+-  if (response.socket_token().empty()) {
+-    log::error("CodecInit returned empty socket token");
+-    return -EBADMSG;
++  if (send(skt_fd_, msg.data(), msg.size(), MSG_NOSIGNAL) != (ssize_t)msg.size()) {
++    int err = errno ? errno : EIO;
++    reap(true);
++    return -err;
++  }
++  rc = WaitReadable(skt_fd_, kInitTimeoutMs);
++  int32_t frame_size = 0;
++  if (rc <= 0 || recv(skt_fd_, &frame_size, sizeof(frame_size), 0) != sizeof(frame_size)) {
++    log::error("{} (pid {}) did not set up the {}", kWorkerName, pid_, CodecName(config_));
++    reap(true);
++    return rc == 0 ? -ETIMEDOUT : -EIO;
++  }
++  if (frame_size < 0) {
++    reap(false);
++    return frame_size;
+   }
++  return frame_size;
++}
+ 
+-  if (response.input_frame_size() < 0) {
+-    log::error("CodecInit returned negative frame size");
+-    return -EBADMSG;
++void CodecClient::reap(bool kill_it) {
++  if (skt_fd_ >= 0) {
++    close(skt_fd_);
++    skt_fd_ = -1;
+   }
+-
+-  // Create socket.
+-  skt_fd_ = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+-  if (skt_fd_ < 0) {
+-    log::error("Failed to create socket: {}", strerror(errno));
+-    return -errno;
++  if (pid_ <= 0) {
++    return;
+   }
+-
+-  struct sockaddr_un addr = {};
+-  addr.sun_family = AF_UNIX;
+-  strncpy(addr.sun_path, response.socket_token().c_str(), sizeof(addr.sun_path) - 1);
+-
+-  // Connect to socket for transcoding.
+-  int rc = connect(skt_fd_, (struct sockaddr*)&addr, sizeof(struct sockaddr_un));
+-  if (rc < 0) {
+-    log::error("Failed to connect socket: {}", strerror(errno));
+-    return -errno;
++  // The worker exits once its socket is closed, unless a codec is stuck.
++  int64_t deadline = NowMs() + (kill_it ? 0 : kExitGraceMs);
++  while (true) {
++    pid_t r = waitpid(pid_, nullptr, WNOHANG);
++    if (r == pid_ || (r < 0 && errno != EINTR)) {
++      pid_ = -1;  // Ended (or reaped elsewhere).
++      return;
++    }
++    if (NowMs() >= deadline) {
++      break;
++    }
++    usleep(5000);
+   }
+-  unlink(addr.sun_path);
+-  return response.input_frame_size();
++  kill(pid_, SIGKILL);
++  while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {
++  }
++  pid_ = -1;
++}
++
++void CodecClient::fail(const char* what) {
++  ++session_failures_;
++  int total = ++g_failures;
++  log::error("{} (pid {}, {}) {}; killed it, {} time(s) this session, {} since start", kWorkerName,
++             pid_, CodecName(config_), what, session_failures_, total);
++  reap(true);
+ }
+ 
+ void CodecClient::cleanup() {
+-  if (skt_fd_ >= 0) {
+-    close(skt_fd_);
+-    skt_fd_ = -1;
++  reap(false);
++
++  if (has_config_ && session_failures_ > 0) {
++    log::warn("{} session ended; its worker failed {} time(s), {} since start",
++              CodecName(config_), session_failures_, g_failures.load());
+   }
++  has_config_ = false;
++  session_failures_ = 0;
+ 
+   // Upload Rtt statics when the session ends.
+   if (record_logger_.get() != nullptr) {
+     record_logger_->UploadTranscodeRttStatics();
+     record_logger_.release();
+   }
+-
+-  dbus::MethodCall method_call(mmc::kMmcServiceInterface, mmc::kCodecCleanUpMethod);
+-
+-  std::unique_ptr<dbus::Response> dbus_response =
+-          codec_manager_
+-                  ->CallMethodAndBlock(&method_call, dbus::ObjectProxy::TIMEOUT_USE_DEFAULT)
+-// TODO(b/297976471): remove the build flag once libchrome uprev is done.
+-#if BASE_VER >= 1170299
+-                  .value_or(nullptr)
+-#endif
+-          ;
+-
+-  if (!dbus_response) {
+-    log::warn("CodecCleanUp failed");
+-  }
+-  return;
+ }
+ 
+ int CodecClient::transcode(uint8_t* i_buf, int i_len, uint8_t* o_buf, int o_len) {
+@@ -205,43 +298,45 @@
+     return -EINVAL;
+   }
+ 
+-  // Use MSG_NOSIGNAL to ignore SIGPIPE.
+-  int rc = send(skt_fd_, i_buf, i_len, MSG_NOSIGNAL);
+-
+-  if (rc < 0) {
+-    log::error("Failed to send data: {}", strerror(errno));
+-    return -errno;
++  if (pid_ <= 0) {
++    if (!has_config_) {
++      return -ENOENT;
++    }
++    // Frames in the meantime are lost.
++    if (NowMs() - last_spawn_ms_ < kRespawnIntervalMs) {
++      return -ENOTCONN;
++    }
++    int rc = spawn();
++    if (rc < 0) {
++      log::error("Cannot start the {} again: {}", CodecName(config_), strerror(-rc));
++      return rc;
++    }
++    if (rc != frame_size_) {
++      log::warn("The new {} takes frames of {}, not {}", CodecName(config_), rc, frame_size_);
++    }
++    log::info("Started the {} again ({}, pid {})", CodecName(config_), kWorkerName, pid_);
+   }
+-  // Full packet should be sent under SOCK_SEQPACKET setting.
++
++  // Use MSG_NOSIGNAL to ignore SIGPIPE.
++  int rc = send(skt_fd_, i_buf, i_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+   if (rc < i_len) {
+-    log::error("Failed to send full packet");
++    fail(rc < 0 && errno != EAGAIN ? "is gone" : "does not take data");
+     return -EIO;
+   }
+ 
+-  struct pollfd pfd;
+-  pfd.fd = skt_fd_;
+-  pfd.events = POLLIN;
+-
+-  int pollret = poll(&pfd, 1, -1);
+-  if (pollret < 0) {
+-    log::error("Failed to poll: {}", strerror(errno));
+-    return -errno;
++  rc = WaitReadable(skt_fd_, kTranscodeTimeoutMs);
++  if (rc == 0) {
++    fail("did not answer within 100 ms");
++    return -ETIMEDOUT;
+   }
+-
+-  if (pfd.revents & (POLLHUP | POLLNVAL)) {
+-    log::error("Socket closed remotely.");
++  if (rc < 0) {
++    fail("is gone");
+     return -EIO;
+   }
+ 
+-  // POLLIN is returned..
+   rc = recv(skt_fd_, o_buf, o_len, MSG_NOSIGNAL);
+-  if (rc < 0) {
+-    log::error("Failed to recv data: {}", strerror(errno));
+-    return -errno;
+-  }
+-  // Should be able to recv data when POLLIN is returned.
+-  if (rc == 0) {
+-    log::error("Failed to recv data");
++  if (rc <= 0) {
++    fail("is gone");
+     return -EIO;
+   }
+ 
+diff -ruN a/floss/mmc/codec_client/codec_client.h b/floss/mmc/codec_client/codec_client.h
+--- a/floss/mmc/codec_client/codec_client.h	2026-12-07 19:03:27.012680030 +0100
++++ b/floss/mmc/codec_client/codec_client.h	2026-12-07 19:03:38.093239152 +0100
+@@ -17,22 +17,26 @@
+ #ifndef MMC_CODEC_CLIENT_CODEC_CLIENT_H_
+ #define MMC_CODEC_CLIENT_CODEC_CLIENT_H_
+ 
+-#include <dbus/object_proxy.h>
+ #include <stdint.h>
++#include <sys/types.h>
+ 
+ #include <memory>
+ 
+ #include "mmc/metrics/mmc_rtt_logger.h"
+ #include "mmc/mmc_interface/mmc_interface.h"
+-#include "mmc/proto/mmc_service.pb.h"
++#include "mmc/proto/mmc_config.pb.h"
+ 
+ namespace mmc {
+ 
+ // Implementation of MmcInterface.
+ // CodecClient serves as proxy of MMC codec service.
++// Runs a codec in a child process (mmc_worker, beside the binary of this
++// process), so that a codec that hangs is killed and started again rather
++// than holding up the caller: transcode() waits at most |kTranscodeTimeout|.
++// (Upstream asks the MMC daemon over D-Bus; on the desktop there is no such
++// daemon.)
+ class CodecClient : public MmcInterface {
+ public:
+-  // Connects to DBus.
+   explicit CodecClient();
+ 
+   // Calls |cleanup|.
+@@ -42,18 +46,19 @@
+   CodecClient(const CodecClient&) = delete;
+   CodecClient& operator=(const CodecClient&) = delete;
+ 
+-  // Calls MMC DBus method |CodecInit| with |CodecInitRequest|, opens the socket
+-  // for transcoding.
++  // Starts a worker for |config|.
+   //
+   // Returns:
+   //   Input frame size accepted by the transcoder, if init succeeded.
+   //   Negative errno on error, otherwise.
+   int init(const ConfigParam config) override;
+ 
+-  // Closes the socket, and calls MMC DBus method |CodecCleanUp|.
++  // Ends the worker.
+   void cleanup() override;
+ 
+-  // Transfers PCM data between caller and the MMC codec service.
++  // Transfers data to the worker and back. A worker that does not answer in
++  // time is killed (and logged with how often that happened); the next call
++  // starts a new one.
+   //
+   // Returns:
+   //   Transcoded data length, if transcode succeeded.
+@@ -61,9 +66,21 @@
+   int transcode(uint8_t* i_buf, int i_len, uint8_t* o_buf, int o_len) override;
+ 
+ private:
++  // Starts a worker and initializes its codec; returns the frame size.
++  int spawn();
++  // Kills the worker (if |kill_it|, else lets it end on its own first).
++  void reap(bool kill_it);
++  // A worker failed: counts and logs it, and gets rid of it.
++  void fail(const char* what);
++
+   int skt_fd_;
+-  dbus::ObjectProxy* codec_manager_;  // Owned by the Bus object.
+-  scoped_refptr<dbus::Bus> bus_;
++  pid_t pid_;
++  bool has_config_;
++  ConfigParam config_;
++  int frame_size_;
++  // Failures of this session's workers, and when the last one started.
++  int session_failures_;
++  int64_t last_spawn_ms_;
+   std::unique_ptr<MmcRttLogger> record_logger_;
+ };
+ 
+diff -ruN a/floss/mmc/worker/main.cc b/floss/mmc/worker/main.cc
+--- a/floss/mmc/worker/main.cc	1970-01-01 01:00:00.000000000 +0100
++++ b/floss/mmc/worker/main.cc	2026-12-07 19:05:13.770128177 +0100
+@@ -0,0 +1,122 @@
++/*
++ * Copyright 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// One codec for CodecClient, in a process of its own (see protocol.h).
++
++#include <bluetooth/log.h>
++#include <errno.h>
++#include <poll.h>
++#include <sched.h>
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <array>
++#include <cstring>
++#include <memory>
++#include <thread>
++
++#include "mmc/codec_server/hfp_lc3_mmc_decoder.h"
++#include "mmc/codec_server/hfp_lc3_mmc_encoder.h"
++#include "mmc/daemon/constants.h"
++#include "mmc/mmc_interface/mmc_interface.h"
++#include "mmc/proto/mmc_config.pb.h"
++#include "mmc/worker/protocol.h"
++#if !defined(EXCLUDE_NONSTANDARD_CODECS)
++#include "mmc/codec_server/a2dp_aac_mmc_encoder.h"
++#endif
++
++using namespace bluetooth;
++
++namespace {
++
++std::unique_ptr<mmc::MmcInterface> MakeCodec(const mmc::ConfigParam& config) {
++  if (config.has_hfp_lc3_decoder_param()) {
++    return std::make_unique<mmc::HfpLc3Decoder>();
++  } else if (config.has_hfp_lc3_encoder_param()) {
++    return std::make_unique<mmc::HfpLc3Encoder>();
++  }
++#if !defined(EXCLUDE_NONSTANDARD_CODECS)
++  else if (config.has_a2dp_aac_encoder_param()) {
++    return std::make_unique<mmc::A2dpAacEncoder>();
++  }
++#endif
++  return nullptr;
++}
++
++void Answer(int fd, int32_t value) { send(fd, &value, sizeof(value), MSG_NOSIGNAL); }
++
++}  // namespace
++
++int main() {
++  const int fd = mmc::kWorkerFd;
++  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++  // As the MMC daemon's worker threads; without it (no CAP_SYS_NICE) the
++  // codec still works.
++  struct sched_param rt = {.sched_priority = 1};
++  sched_setscheduler(0, SCHED_FIFO, &rt);
++
++  // Ends with the client's end of the socket, even while a codec is stuck.
++  std::thread([fd] {
++    struct pollfd pfd = {.fd = fd, .events = 0, .revents = 0};
++    while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {
++    }
++    _exit(0);
++  }).detach();
++
++  std::array<uint8_t, mmc::kMaximumBufferSize> i_buf = {};
++  std::array<uint8_t, mmc::kMaximumBufferSize> o_buf = {};
++
++  int len = recv(fd, i_buf.data(), i_buf.size(), 0);
++  mmc::ConfigParam config;
++  if (len <= 0 || !config.ParseFromArray(i_buf.data(), len)) {
++    log::error("{}: no codec configuration", mmc::kWorkerName);
++    Answer(fd, -EINVAL);
++    return 1;
++  }
++  std::unique_ptr<mmc::MmcInterface> codec = MakeCodec(config);
++  if (!codec) {
++    log::error("{}: codec type must be specified", mmc::kWorkerName);
++    Answer(fd, -EINVAL);
++    return 1;
++  }
++  int frame_size = codec->init(config);
++  Answer(fd, frame_size);
++  if (frame_size < 0) {
++    log::error("{}: init codec failed: {}", mmc::kWorkerName, strerror(-frame_size));
++    return 1;
++  }
++
++  while (true) {
++    int i_len = recv(fd, i_buf.data(), i_buf.size(), 0);
++    if (i_len < 0 && errno == EINTR) {
++      continue;
++    }
++    if (i_len <= 0) {
++      break;  // The client is done.
++    }
++    int o_len = codec->transcode(i_buf.data(), i_len, o_buf.data(), o_buf.size());
++    if (o_len < 0) {
++      log::error("{}: failed to transcode: {}", mmc::kWorkerName, strerror(-o_len));
++      return 1;
++    }
++    if (send(fd, o_buf.data(), o_len, MSG_NOSIGNAL) <= 0) {
++      break;
++    }
++    o_buf.fill(0);
++  }
++  return 0;
++}
+diff -ruN a/floss/mmc/worker/protocol.h b/floss/mmc/worker/protocol.h
+--- a/floss/mmc/worker/protocol.h	1970-01-01 01:00:00.000000000 +0100
++++ b/floss/mmc/worker/protocol.h	2026-12-07 19:04:14.636229260 +0100
+@@ -0,0 +1,37 @@
++/*
++ * Copyright 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef MMC_WORKER_PROTOCOL_H_
++#define MMC_WORKER_PROTOCOL_H_
++
++// mmc_worker runs one codec for CodecClient, in a process of its own. It is
++// started with one end of a SOCK_SEQPACKET socket pair as |kWorkerFd|:
++//   1. CodecClient sends the ConfigParam, serialized.
++//   2. The worker answers with an int32_t: the input frame size, or a
++//      negative errno if the codec could not be set up (and then exits).
++//   3. Each packet that follows is transcoded and answered with one packet,
++//      as by the MMC daemon's codec sockets.
++// The worker exits when CodecClient closes its end, even while a codec is
++// busy.
++
++namespace mmc {
++
++constexpr char kWorkerName[] = "mmc_worker";
++constexpr int kWorkerFd = 3;
++
++}  // namespace mmc
++
++#endif  // MMC_WORKER_PROTOCOL_H_

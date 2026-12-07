@@ -16,7 +16,7 @@
 #   scripts/try-floss.sh status  (as you) what runs, what org.bluez shows
 #
 # What "up" touches:
-#   /run/systemd/system/{btmanagerd,btadapterd@,floss-desktop-system,floss-mmc}.service
+#   /run/systemd/system/{btmanagerd,btadapterd@,floss-desktop-system}.service
 #   /run/bluetooth/audio                            (Floss' PCM sockets; group
 #                                                    of the calling user)
 #   systemctl mask --runtime bluetooth.service     (both gone after a reboot)
@@ -82,6 +82,14 @@ migrate_old_names() {
         systemctl reset-failed floss-bluez-shim 2>/dev/null || true
     fi
     rm -f "$POLICY"/floss-gate1-*.conf
+    # Codecs ran in a service of their own; now btadapterd starts them.
+    if [ -e "$UNITS/floss-mmc.service" ]; then
+        say "removing floss-mmc (codecs now run under btadapterd)"
+        systemctl stop floss-mmc.service 2>/dev/null || true
+        rm -f "$UNITS/floss-mmc.service"
+        systemctl reset-failed floss-mmc 2>/dev/null || true
+    fi
+    rm -f "$POLICY/try-floss-mmc.conf"
     if [ -d "$OLD_STATE" ] && [ ! -e "$STATE" ]; then
         say "moving $OLD_STATE to $STATE"
         mv "$OLD_STATE" "$STATE"
@@ -92,7 +100,6 @@ migrate_old_names() {
 stop_floss() {
     systemctl stop floss-desktop-system.service btmanagerd.service 2>/dev/null || true
     systemctl stop 'btadapterd@*.service' 2>/dev/null || true
-    systemctl stop floss-mmc.service 2>/dev/null || true
 }
 
 # D-Bus policies, units and the audio directory for these store paths.
@@ -134,18 +141,6 @@ EOF
   </policy>
 </busconfig>
 EOF
-    # MMC: Floss' out-of-process codecs (AAC). Root here, so try-floss needs no
-    # system user; the NixOS module runs it as its own user.
-    cat > "$POLICY/try-floss-mmc.conf" <<'EOF'
-<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <policy user="root">
-    <allow own="org.chromium.mmc.CodecManager"/>
-    <allow send_destination="org.chromium.mmc.CodecManager"/>
-  </policy>
-</busconfig>
-EOF
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     say "units in $UNITS"
@@ -166,18 +161,6 @@ BusName=org.bluez
 ExecStart=$sys/bin/floss-desktop-system
 Environment=RUST_LOG=floss_desktop_system=debug,info
 Environment=STATE_DIRECTORY=$STATE/system
-Restart=on-failure
-EOF
-    cat > "$UNITS/floss-mmc.service" <<EOF
-[Unit]
-Description=Floss media codecs (MMC, try-floss)
-Conflicts=bluetooth.service
-
-[Service]
-Type=dbus
-BusName=org.chromium.mmc.CodecManager
-ExecStart=$floss/libexec/bluetooth/mmc_service
-RuntimeDirectory=mmc/sockets
 Restart=on-failure
 EOF
     install -d -m 0700 "$STATE/system"
@@ -245,8 +228,7 @@ do_up() {
         migrate=1
     fi
 
-    say "starting the codec service and btmanagerd"
-    systemctl start floss-mmc.service
+    say "starting btmanagerd"
     systemctl start btmanagerd.service
     if [ -n "$migrate" ]; then
         say "importing BlueZ pairings (SetFlossEnabled)"
@@ -262,14 +244,13 @@ do_up() {
 do_down() {
     say "stopping Floss and floss-desktop-system"
     stop_floss
-    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-desktop-system.service" \
-        "$UNITS/floss-mmc.service"
+    rm -f "$UNITS/btmanagerd.service" "$UNITS/btadapterd@.service" "$UNITS/floss-desktop-system.service"
     rm -rf /run/bluetooth/audio
     systemctl daemon-reload
-    systemctl reset-failed 'btadapterd@*' btmanagerd floss-desktop-system floss-mmc 2>/dev/null || true
+    systemctl reset-failed 'btadapterd@*' btmanagerd floss-desktop-system 2>/dev/null || true
 
     rm -f "$POLICY/try-floss-org.chromium.bluetooth.conf" "$POLICY/try-floss-system.conf" \
-        "$POLICY/try-floss-user.conf" "$POLICY/try-floss-mmc.conf"
+        "$POLICY/try-floss-user.conf"
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
     if [ -e "$BACKUP" ]; then
@@ -300,15 +281,14 @@ do_update() {
     say "stopping Floss and floss-desktop-system"
     stop_floss
     install_floss "$floss" "$sys" "$group" "$src"
-    say "starting the codec service, btmanagerd and floss-desktop-system"
-    systemctl start floss-mmc.service
+    say "starting btmanagerd and floss-desktop-system"
     systemctl start btmanagerd.service
     systemctl start floss-desktop-system.service
     say "updated to $floss"
 }
 
 do_status() {
-    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-desktop-system floss-mmc bluetooth 2>/dev/null \
+    systemctl --no-pager --lines=0 status btmanagerd 'btadapterd@*' floss-desktop-system bluetooth 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true
     systemctl --user --no-pager --lines=0 status floss-desktop-user 2>/dev/null \
         | grep -E '^[●○×]|Active:' || true

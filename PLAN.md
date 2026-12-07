@@ -141,7 +141,7 @@ a PipeWire client in Rust ([user/](user/)).
       → as a PipeWire client in Rust (`floss-desktop-user`), no SPA plugin.
 - [x] Codec coverage in the Linux build (AAC/LDAC licenses, aptX probably
       not) *(verify)*.
-      → SBC and AAC (MMC + FFmpeg); aptX, LDAC, Opus only stubs.
+      → SBC and AAC (`mmc_worker` + FFmpeg); aptX, LDAC, Opus only stubs.
 - [ ] Codec choice in the UI through the Floss API.
 - [x] Test the A2DP sink role (VM test `phone`).
 - [x] Absolute volume (AVRCP) ↔ PipeWire volume.

@@ -133,9 +133,6 @@ in
     systemd.packages = [ cfg.package ];
 
     users.groups.bluetooth = { };
-    # Floss' codec service (MMC: AAC); owns org.chromium.mmc.CodecManager.
-    users.users.mmc_service = { isSystemUser = true; group = "mmc_service"; };
-    users.groups.mmc_service = { };
     # Floss gives its PCM sockets to this group if it exists
     # (audio_hal_interface/a2dp_encoding_uipc.cc).
     users.groups.bluetooth-audio = lib.mkIf cfg.desktopUser.enable { };
@@ -242,8 +239,7 @@ in
       '';
     };
 
-    # The package brings Floss' policies, MMC's included (mmc_service owns
-    # its name, root and bluetooth may call it).
+    # The package brings Floss' D-Bus policies.
     services.dbus.packages = [ cfg.package ] ++ lib.optional cfg.desktopUser.enable
       # btadapterd (root) calls back into floss-desktop-user, a user's
       # connection; the default policy forbids method calls to it.
@@ -310,38 +306,8 @@ in
       };
     };
 
-    # btadapterd asks it for an AAC encoder when a headset takes AAC; without
-    # it, Floss stays with SBC.
-    systemd.services.floss-mmc = {
-      description = "Floss media codecs (MMC)";
-      wantedBy = [ "bluetooth.target" ];
-      before = [ "btmanagerd.service" ];
-      unitConfig.Conflicts = [ "bluetooth.service" ];
-      serviceConfig = {
-        Type = "dbus";
-        BusName = "org.chromium.mmc.CodecManager";
-        ExecStart = "${cfg.package}/libexec/bluetooth/mmc_service";
-        User = "mmc_service";
-        Group = "mmc_service";
-        # Codec sockets; btadapterd connects to them as group mmc_service.
-        RuntimeDirectory = "mmc/sockets";
-        RuntimeDirectoryMode = "0770";
-        Restart = "on-failure";
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        PrivateNetwork = true;
-        NoNewPrivileges = true;
-      };
-    };
-
     systemd.services."btadapterd@" = {
       unitConfig.Conflicts = [ "bluetooth.service" ];
-      # The MMC codec sockets are mmc_service:mmc_service 0770, and the unit
-      # drops CAP_DAC_OVERRIDE, so root alone does not get in (as on ChromeOS,
-      # the group does).
-      serviceConfig.SupplementaryGroups = [ "mmc_service" ];
     };
   };
 }

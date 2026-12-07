@@ -123,9 +123,9 @@ pkgs.testers.runNixOSTest {
             )
             machine.wait_until_succeeds("journalctl -u bumble-vhci | grep -q 'a2dp: stream started'", timeout=30)
             # Floss prefers AAC when the headset takes it; the encoder runs in
-            # floss-mmc (FFmpeg).
+            # mmc_worker (FFmpeg), a child process of btadapterd.
             machine.succeed("grep -qx AAC /run/bumble-a2dp-codec")
-            machine.succeed("systemctl is-active floss-mmc.service")
+            machine.succeed("pgrep -x -P $(pgrep -o -x btadapterd) mmc_worker")
             machine.wait_until_succeeds("test $(cat /run/bumble-a2dp-packets) -ge 300", timeout=60)
             print(machine.succeed("cat /run/bumble-a2dp-packets"))
 
@@ -156,6 +156,24 @@ pkgs.testers.runNixOSTest {
             ns = int(out.split("Long ")[-1].split()[0])
             print(f"ProcessLatency {ns / 1e6:.1f} ms")
             assert 260e6 <= ns <= 330e6, f"ProcessLatency {ns / 1e6} ms"
+
+        with subtest("a codec that hangs is killed and started again"):
+            # A stopped worker answers nothing, as an encoder stuck in a loop:
+            # btadapterd kills it after 100 ms, counts it, starts a new one a
+            # second later, and the music goes on.
+            old = machine.succeed("pgrep -x -P $(pgrep -o -x btadapterd) mmc_worker").strip()
+            machine.succeed(f"kill -STOP {old}")
+            machine.wait_until_succeeds(
+                f"journalctl -b | grep -q 'mmc_worker (pid {old}, AAC encoder) did not answer"
+                " within 100 ms; killed it, 1 time(s) this session, 1 since start'",
+                timeout=30,
+            )
+            machine.wait_until_succeeds("journalctl -b | grep -q 'Started the AAC encoder again'", timeout=30)
+            new = machine.succeed("pgrep -x -P $(pgrep -o -x btadapterd) mmc_worker").strip()
+            assert new != old, (old, new)
+            machine.fail(f"kill -0 {old}")
+            before = int(machine.succeed("cat /run/bumble-a2dp-packets"))
+            machine.wait_until_succeeds(f"test $(cat /run/bumble-a2dp-packets) -ge {before + 200}", timeout=30)
 
         with subtest("idle sink lets the headset rest"):
             user("systemctl --user stop play.service || true")
