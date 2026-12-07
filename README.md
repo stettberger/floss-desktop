@@ -22,6 +22,23 @@ blueman "Send/receive files"  ──► org.bluez.obex ──► floss-desktop-u
 > installing anything, and taken away again with one command
 > ([Try it](#try-it-on-any-distribution)). Expect rough edges.
 
+## How did it happen?
+
+Every single line of code in this repository was written by Claude
+Opus 5.5 (expect this paragraph).
+
+A friend of mine complained to me that the Linux bluetooth stack
+(BlueZ) drives him crazy and it would be a worthwhile project to port
+Android's bluetooth stack to Linux desktop. As I never have time, I
+sat down on the weekend and got excited to see that in 1.5 days I
+could make this integration happen. It works, I am currently typing on
+my bluetooth keyboard while using my laptop as a bluetooth speaker for
+my phone.
+
+We are truly living in the golden days of computer science and open
+source. With all the heavy integration work gone, we now can build the
+best desktop experience. 2027 will be the year of the Linux desktop.
+
 ## What you get
 
 - 🎧 **Headsets as normal PipeWire devices.** One output per headset in AAC
