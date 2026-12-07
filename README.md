@@ -150,7 +150,7 @@ script's header lists everything it touches.
 
 ```nix
 {
-  inputs.floss.url = "git+https://…/floss";   # this repository
+  inputs.floss.url = "git+https://github.com/stettberger/floss-desktop";
 
   outputs = { nixpkgs, floss, ... }: {
     nixosConfigurations.laptop = nixpkgs.lib.nixosSystem {
