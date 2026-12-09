@@ -278,6 +278,12 @@ do_update() {
     [ -x "$floss/libexec/bluetooth/btmanagerd" ] || die "no btmanagerd in $floss"
     [ -x "$sys/bin/floss-desktop-system" ] || die "no floss-desktop-system in $sys"
     [ -e "$BACKUP" ] || die "not up; use 'up'"
+    # After a reboot the runtime mask is gone and bluetoothd runs again; its
+    # BusName=org.bluez then keeps floss-desktop-system from loading
+    # ("Two services allocated for the same bus name").
+    say "blocking bluetoothd (runtime mask, until down or reboot)"
+    systemctl mask --runtime bluetooth.service
+    systemctl stop bluetooth.service 2>/dev/null || true
     say "stopping Floss and floss-desktop-system"
     stop_floss
     install_floss "$floss" "$sys" "$group" "$src"
