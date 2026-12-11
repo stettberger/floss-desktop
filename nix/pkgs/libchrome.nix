@@ -41,6 +41,9 @@ clangStdenv.mkDerivation {
     done
 
     patchShebangs common-mk libchrome
+    # .gn runs every GN action via script_executable = "/usr/bin/env", which
+    # does not exist in the build sandbox (patchShebangs cannot reach it).
+    substituteInPlace .gn --replace-fail '"/usr/bin/env"' "\"$(command -v env)\""
     gn gen out/Release --args='
       pkg_config="pkg-config"
       libbase_ver="${basever}"

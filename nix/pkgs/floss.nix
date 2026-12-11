@@ -96,6 +96,9 @@ clangStdenv.mkDerivation {
     cp -r ${sources.proto_logging} $staging/external/proto_logging
     chmod -R u+w $staging
     patchShebangs $staging/common-mk
+    # .gn runs every GN action via script_executable = "/usr/bin/env", which
+    # does not exist in the build sandbox (patchShebangs cannot reach it).
+    substituteInPlace $staging/.gn --replace-fail '"/usr/bin/env"' "\"$(command -v env)\""
     ln -s $PWD $staging/bt
 
     gn gen --root=$staging $output/out/Default --args='

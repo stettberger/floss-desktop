@@ -20,6 +20,9 @@ clangStdenv.mkDerivation {
     cp -r ${sources.modp_b64} modp_b64
     chmod -R u+w .
     patchShebangs common-mk
+    # .gn runs every GN action via script_executable = "/usr/bin/env", which
+    # does not exist in the build sandbox (patchShebangs cannot reach it).
+    substituteInPlace .gn --replace-fail '"/usr/bin/env"' "\"$(command -v env)\""
     gn gen out/Release --args='
       pkg_config="pkg-config"
       platform2_root="'"$PWD"'/"
